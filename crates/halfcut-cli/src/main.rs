@@ -192,10 +192,48 @@ fn parse_bench(args: &[String]) -> Result<Command, String> {
     Ok(Command::Bench { model, iters })
 }
 
+fn discover_default_model_path() -> Option<std::path::PathBuf> {
+    if let Ok(env_path) = env::var("HALFCUT_MODEL")
+        && !env_path.is_empty()
+    {
+        let p = std::path::PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let rel_candidates = [
+        "models/galois_03a_mini8m_i8.hcpt",
+        "models/galois_03a_mini8m_bf16.hcpt",
+    ];
+    for rel in rel_candidates {
+        let p = Path::new(rel);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            for rel in rel_candidates {
+                let p = ancestor.join(rel);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn load_engine(model: Option<&str>) -> Result<HalfcutEngine, String> {
     match model {
         Some(path) => HalfcutEngine::load_hcpt_file(Path::new(path)),
-        None => Ok(HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED)),
+        None => {
+            if let Some(default_path) = discover_default_model_path() {
+                HalfcutEngine::load_hcpt_file(&default_path)
+            } else {
+                Ok(HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED))
+            }
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Shared deterministic RNG, tensor loading/saving, and math helpers.
 
-use halfcut_format::{HcptBundle, TensorRecord};
-use halfcut_tensor::{WeightMatrix, dot_f32, softmax_inplace};
+use halfcut_format::{DType, HcptBundle, TensorRecord};
+use halfcut_tensor::{MatrixStorage, WeightMatrix, dot_f32, softmax_inplace};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rng64 {
@@ -73,8 +73,37 @@ pub(crate) fn load_mat(
     rows: usize,
     cols: usize,
 ) -> Result<WeightMatrix, String> {
-    let vals = load_vec(bundle, name, rows * cols)?;
-    Ok(WeightMatrix::from_f32(rows, cols, vals))
+    let rec = bundle
+        .get(name)
+        .ok_or_else(|| format!("missing tensor: {name}"))?;
+    if rec.numel() != rows * cols {
+        return Err(format!(
+            "tensor {name} numel mismatch: expected {}x{}={}, got {:?}",
+            rows,
+            cols,
+            rows * cols,
+            rec.shape
+        ));
+    }
+    match rec.dtype {
+        DType::F32 => {
+            let vals = rec.decode_to_f32().map_err(|e| e.to_string())?;
+            Ok(WeightMatrix::from_f32(rows, cols, vals))
+        }
+        DType::BF16 => {
+            if rec.data.len() != rows * cols * 2 {
+                return Err(format!("tensor {name} bf16 byte length mismatch"));
+            }
+            Ok(WeightMatrix::from_bf16_bytes(rows, cols, &rec.data))
+        }
+        DType::I8RowScale => {
+            if rec.data.len() != rows * 4 + rows * cols {
+                let vals = rec.decode_to_f32().map_err(|e| e.to_string())?;
+                return Ok(WeightMatrix::from_f32(rows, cols, vals));
+            }
+            Ok(WeightMatrix::from_i8_rowwise_bytes(rows, cols, &rec.data))
+        }
+    }
 }
 
 pub(crate) fn push_vec(
@@ -91,12 +120,40 @@ pub(crate) fn push_mat(
     name: impl Into<String>,
     mat: &WeightMatrix,
 ) {
-    let vals = mat.to_f32_vec();
-    tensors.push(TensorRecord::from_f32(
-        name,
-        vec![mat.rows(), mat.cols()],
-        &vals,
-    ));
+    let rows = mat.rows();
+    let cols = mat.cols();
+    match mat.storage() {
+        MatrixStorage::F32(vals) => {
+            tensors.push(TensorRecord::from_f32(name, vec![rows, cols], vals));
+        }
+        MatrixStorage::Bf16(words) => {
+            let mut data = Vec::with_capacity(words.len() * 2);
+            for &w in words {
+                data.extend_from_slice(&w.to_le_bytes());
+            }
+            tensors.push(TensorRecord {
+                name: name.into(),
+                shape: vec![rows, cols],
+                dtype: DType::BF16,
+                data,
+            });
+        }
+        MatrixStorage::I8RowScale { scales, quants } => {
+            let mut data = Vec::with_capacity(scales.len() * 4 + quants.len());
+            for &s in scales {
+                data.extend_from_slice(&s.to_le_bytes());
+            }
+            for &q in quants {
+                data.push(q as u8);
+            }
+            tensors.push(TensorRecord {
+                name: name.into(),
+                shape: vec![rows, cols],
+                dtype: DType::I8RowScale,
+                data,
+            });
+        }
+    }
 }
 
 #[inline]
@@ -108,6 +165,16 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
         let z = x.exp();
         z / (1.0 + z)
     }
+}
+
+#[inline]
+pub(crate) fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+#[inline]
+pub(crate) fn gated_lerp_weight(alpha_raw: f32) -> f32 {
+    0.15 + 0.85 * sigmoid(alpha_raw)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,4 +212,4 @@ pub(crate) fn ring_swa_attend(
     }
 }
 
-pub(crate) const RMS_EPS: f32 = 1e-5;
+pub(crate) const RMS_EPS: f32 = 1e-6;

@@ -158,6 +158,7 @@ impl ImeSession {
             KeyInput::Char(_) => ImeOutcome::PassThrough,
             KeyInput::Space | KeyInput::Tab => {
                 self.phase = ImePhase::Selecting;
+                self.refresh_candidates();
                 if !self.candidates.is_empty() {
                     self.selected_idx = (self.selected_idx + 1) % self.candidates.len();
                 }
@@ -271,9 +272,17 @@ impl ImeSession {
             return;
         }
 
+        let active_opts = if self.phase == ImePhase::Composing {
+            ConvertOptions {
+                top_k: 1,
+                ..self.opts.clone()
+            }
+        } else {
+            self.opts.clone()
+        };
         let neural = self
             .engine
-            .convert_preedit(self.raw_preedit.as_bytes(), &self.opts);
+            .convert_preedit(self.raw_preedit.as_bytes(), &active_opts);
         self.candidates = build_ranked_candidates(&self.raw_preedit, &neural);
 
         if self.phase == ImePhase::Composing {

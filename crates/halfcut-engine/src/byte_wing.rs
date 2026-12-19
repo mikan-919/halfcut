@@ -1,22 +1,75 @@
-//! `ByteWing`: Left byte encoder (window 4), delayed 128-slot U-MES-KV Copy Bridge,
-//! and Right byte decoder (window 6) with 4-order causal Engram and split nibble head.
+//! `ByteWing`: Left byte encoder (window 4), delayed `m' <= M - 2` 128-slot `U-MES-KV`
+//! Copy Bridge, and Right byte decoder (window 6) with 4-order 64-bit causal Engram and
+//! hierarchical full-rank `16 x 16` UTF-8 DFA nibble log-prob head (`Galois-03a` 1:1 parity).
 
-use halfcut_dfa::{MAX_B_PER_WORD, fnv1a_bytes};
+use halfcut_dfa::{MAX_B_PER_WORD, UTF8_DFA};
 use halfcut_format::{Galois03aArchSpec, HcptBundle, TensorRecord};
 use halfcut_tensor::{
-    WeightMatrix, axpy_inplace, dot_f32, relu2_inplace, rmsnorm, rope_inplace, softmax_inplace,
+    WeightMatrix, axpy_inplace, dot_f32, log_softmax_16, relu2_inplace, rmsnorm, rope_inplace,
+    softmax_inplace,
 };
 
 use crate::helpers::{
     RMS_EPS, Rng64, load_mat, load_vec, push_mat, push_vec, ring_swa_attend, sigmoid,
 };
 use crate::state::{
-    ByteWingState, RingKvCache, UMES_BANK_LEN, UMES_HD, UMES_HEADS, UMES_SLOTS, UMES_TOTAL_DIM,
+    ByteWingState, RingKvCache, UMES_BANK_LEN, UMES_HD, UMES_HEADS, UMES_MACRO_Q_CAP, UMES_SLOTS,
+    UMES_TOTAL_DIM, UmesKvState, UmesWordWrite,
 };
+use crate::zbt::ZbtState;
 
 const ENGRAM_BUCKETS: usize = 4096;
-const ENGRAM_ORDERS: [usize; 4] = [2, 3, 4, 6];
+const ENGRAM_MASK: u64 = (ENGRAM_BUCKETS as u64) - 1;
 const PREFIX_VOCAB: usize = 257;
+
+#[inline]
+fn g02_engram4_slots(hist_bytes: &[u16; 6]) -> [usize; 4] {
+    let b1 = hist_bytes[0] as u64;
+    let b2 = hist_bytes[1] as u64;
+    let b3 = hist_bytes[2] as u64;
+    let b4 = hist_bytes[3] as u64;
+    let b5 = hist_bytes[4] as u64;
+    let b6 = hist_bytes[5] as u64;
+
+    let h2 = (b2
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    .wrapping_mul(0x94D0_49BB_1331_11EB);
+    let h3 = (b3.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ b2.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    .wrapping_mul(0x94D0_49BB_1331_11EB);
+    let h4 = (b4.wrapping_mul(0xA076_1D64_78BD_642F)
+        ^ b3.wrapping_mul(0xE703_7ED1_A0B4_28DB)
+        ^ b2.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    .wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let h6 = (b6.wrapping_mul(0x8EBC_6AF0_9C88_C6E3)
+        ^ b5.wrapping_mul(0x5899_65CC_7537_4CC3)
+        ^ b4.wrapping_mul(0xA076_1D64_78BD_642F)
+        ^ b3.wrapping_mul(0xE703_7ED1_A0B4_28DB)
+        ^ b2.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    .wrapping_mul(0x94D0_49BB_1331_11EB);
+
+    [
+        ((h2 >> 32) & ENGRAM_MASK) as usize,
+        ((h3 >> 32) & ENGRAM_MASK) as usize,
+        ((h4 >> 32) & ENGRAM_MASK) as usize,
+        ((h6 >> 32) & ENGRAM_MASK) as usize,
+    ]
+}
+
+#[inline]
+fn utf8_dfa_valid_hi(state: u8, hi: usize) -> bool {
+    let base = (hi << 4) as u8;
+    for lo in 0u8..16u8 {
+        if UTF8_DFA.is_valid(state, base | lo) {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Clone, Debug)]
 pub struct ByteBlockWeights {
@@ -372,162 +425,174 @@ impl ByteWing {
         push_mat(tensors, "bw.w_lo", &self.w_lo);
     }
 
-    fn embed_row(mat: &WeightMatrix, row: usize, out: &mut [f32]) {
-        let cols = mat.cols();
-        let data = mat.to_f32_vec();
-        let r = row.min(mat.rows().saturating_sub(1));
-        out.copy_from_slice(&data[r * cols..(r + 1) * cols]);
-    }
-
-    pub fn step_left_byte(&self, byte: u8, state: &mut ByteWingState) -> Option<Vec<f32>> {
+    /// Computes `u_word_ctx[w] = q_src[w] + w_umes_out * read_umes(q_src[w])`
+    /// where `q_src[w] = z_word_d2[w] + w_prev_word * rmsnorm(prev_w_left, norm_prev_word, 1e-6)`.
+    pub fn compute_u_word_ctx(
+        &self,
+        z_word_d2: &[f32],
+        prev_w_left: &[f32],
+        umes: &UmesKvState,
+        out_u: &mut [f32],
+    ) {
         let d = self.d_byte;
-        let mut x = vec![0.0; d];
-        Self::embed_row(&self.byte_emb, byte as usize, &mut x);
+        let mut w_prev_n = vec![0.0; d];
+        rmsnorm(prev_w_left, &self.norm_prev_word, RMS_EPS, &mut w_prev_n);
 
-        let pos = state.left_pos;
-        for (i, blk) in self.left.iter().enumerate() {
-            blk.forward_step(
-                &mut x,
-                &mut state.left_caches[i],
-                pos,
-                self.h_byte,
-                self.rope_base,
-            );
-        }
-        state.left_pos = state.left_pos.wrapping_add(1);
+        let mut q_src = z_word_d2.to_vec();
+        self.w_prev_word.gemv_add(&w_prev_n, &mut q_src);
 
-        self.write_umes(&x, state);
+        let mut q_n = vec![0.0; d];
+        rmsnorm(&q_src, &self.norm_umes_q, RMS_EPS, &mut q_n);
+        let mut q_read = [0.0f32; UMES_TOTAL_DIM];
+        self.w_umes_q.gemv(&q_n, &mut q_read);
 
-        if state.word_buf_len < MAX_B_PER_WORD {
-            let off = state.word_buf_len * d;
-            state.word_buf[off..off + d].copy_from_slice(&x);
-            state.word_buf_len += 1;
-        }
-
-        if state.cutter.push_byte(byte).is_some() {
-            Some(self.flush_word(state))
-        } else {
-            None
-        }
-    }
-
-    pub fn flush_word(&self, state: &mut ByteWingState) -> Vec<f32> {
-        let d = self.d_byte;
-        let mut packed_out = vec![0.0; d];
-        if state.word_buf_len == 0 {
-            let _ = state.cutter.flush_tail();
-            packed_out.copy_from_slice(&self.w_bos);
-            return packed_out;
-        }
-        let _ = state.cutter.flush_tail();
-        let mut tmp = vec![0.0; d];
-        self.w_word_pack.gemv(&state.word_buf, &mut tmp);
-        rmsnorm(&tmp, &self.norm_word_left, RMS_EPS, &mut packed_out);
-
-        state.prev_word_vec.copy_from_slice(&packed_out);
-        state.word_buf.fill(0.0);
-        state.word_buf_len = 0;
-        packed_out
-    }
-
-    fn write_umes(&self, x: &[f32], state: &mut ByteWingState) {
-        let d = self.d_byte;
-        let mut xn = vec![0.0; d];
-        rmsnorm(x, &self.norm_umes_w, RMS_EPS, &mut xn);
-
-        let mut k = vec![0.0; UMES_TOTAL_DIM];
-        let mut v = vec![0.0; UMES_TOTAL_DIM];
-        let mut beta_raw = vec![0.0; UMES_HEADS];
-        self.w_umes_k.gemv(&xn, &mut k);
-        self.w_umes_v.gemv(&xn, &mut v);
-        self.w_umes_beta.gemv(&xn, &mut beta_raw);
-
-        for h in 0..UMES_HEADS {
-            let beta = sigmoid(beta_raw[h]);
-            let slot = state.umes.write_slot[h];
-            let bank_off = (h * UMES_SLOTS + slot) * UMES_HD;
-            let h_off = h * UMES_HD;
-            for i in 0..UMES_HD {
-                let idx = bank_off + i;
-                state.umes.k[idx] = (1.0 - beta) * state.umes.k[idx]
-                    + beta * (k[h_off + i] + self.umes_proto[idx]);
-                state.umes.v[idx] = (1.0 - beta) * state.umes.v[idx] + beta * v[h_off + i];
-            }
-            state.umes.write_slot[h] = (slot + 1) % UMES_SLOTS;
-        }
-    }
-
-    fn read_umes(&self, query_x: &[f32], state: &ByteWingState, out: &mut [f32]) {
-        let d = self.d_byte;
-        let mut qn = vec![0.0; d];
-        rmsnorm(query_x, &self.norm_umes_q, RMS_EPS, &mut qn);
-        let mut q = vec![0.0; UMES_TOTAL_DIM];
-        self.w_umes_q.gemv(&qn, &mut q);
-
-        let scale = 1.0 / (UMES_HD as f32).sqrt();
-        let mut read = vec![0.0; UMES_TOTAL_DIM];
+        let scale = 1.0 / (UMES_HD as f32).sqrt(); // 0.25
+        let mut y_copy = [0.0f32; UMES_TOTAL_DIM];
         let mut scores = [0.0f32; UMES_SLOTS];
         for h in 0..UMES_HEADS {
             let h_off = h * UMES_HD;
-            let q_h = &q[h_off..h_off + UMES_HD];
+            let q_h = &q_read[h_off..h_off + UMES_HD];
             for (s, sc) in scores.iter_mut().enumerate() {
                 let off = (h * UMES_SLOTS + s) * UMES_HD;
-                *sc = dot_f32(q_h, &state.umes.k[off..off + UMES_HD]) * scale;
+                *sc = dot_f32(q_h, &umes.k[off..off + UMES_HD]) * scale;
             }
             softmax_inplace(&mut scores);
             for (s, &w) in scores.iter().enumerate() {
                 let off = (h * UMES_SLOTS + s) * UMES_HD;
                 for i in 0..UMES_HD {
-                    read[h_off + i] += w * state.umes.v[off + i];
+                    y_copy[h_off + i] += w * umes.v[off + i];
                 }
             }
         }
-        self.w_umes_out.gemv(&read, out);
+
+        out_u.copy_from_slice(&q_src);
+        self.w_umes_out.gemv_add(&y_copy, out_u);
     }
 
-    pub fn step_right_hidden(&self, state: &mut ByteWingState) -> Vec<f32> {
+    /// Computes a word-level U-MES write entry `(kw, vw, beta_raw)` from completed `w_left`.
+    pub fn build_umes_word_write(&self, w_left: &[f32]) -> UmesWordWrite {
         let d = self.d_byte;
-        let mut x = state.active_byte_ctx.clone();
+        let mut wn = vec![0.0; d];
+        rmsnorm(w_left, &self.norm_umes_w, RMS_EPS, &mut wn);
+        let mut entry = UmesWordWrite::default();
+        self.w_umes_k.gemv(&wn, &mut entry.kw);
+        self.w_umes_v.gemv(&wn, &mut entry.vw);
+        self.w_umes_beta.gemv(&wn, &mut entry.beta_raw);
+        entry
+    }
 
-        if state.right_pos == 0 {
-            axpy_inplace(&mut x, &self.byte_bos, 1.0);
+    /// Commits a single `UmesWordWrite` into `umes.k` / `umes.v` using prototype content addressing
+    /// (`k_g02_delayed_umes_fwd_f32`).
+    pub fn commit_umes_word_write(&self, entry: &UmesWordWrite, umes: &mut UmesKvState) {
+        let scale = 1.0 / (UMES_HD as f32).sqrt(); // 0.25
+        let mut scores = [0.0f32; UMES_SLOTS];
+        for h in 0..UMES_HEADS {
+            let beta = sigmoid(entry.beta_raw[h]);
+            let h_off = h * UMES_HD;
+            let kw_h = &entry.kw[h_off..h_off + UMES_HD];
+            let vw_h = &entry.vw[h_off..h_off + UMES_HD];
+            for (s, sc) in scores.iter_mut().enumerate() {
+                let p_off = (h * UMES_SLOTS + s) * UMES_HD;
+                *sc = dot_f32(&self.umes_proto[p_off..p_off + UMES_HD], kw_h) * scale;
+            }
+            softmax_inplace(&mut scores);
+            for (s, &a_s) in scores.iter().enumerate() {
+                let eta = beta * a_s;
+                let keep = 1.0 - eta;
+                let b_off = (h * UMES_SLOTS + s) * UMES_HD;
+                for i in 0..UMES_HD {
+                    umes.k[b_off + i] = keep * umes.k[b_off + i] + eta * kw_h[i];
+                    umes.v[b_off + i] = keep * umes.v[b_off + i] + eta * vw_h[i];
+                }
+            }
         }
-        let mut pw_norm = vec![0.0; d];
-        rmsnorm(&state.prev_word_vec, &self.norm_prev_word, RMS_EPS, &mut pw_norm);
-        self.w_prev_word.gemv_add(&pw_norm, &mut x);
+    }
+
+    /// Enqueues a completed word into the current macro and rotates/commits `m - 2` when `macro_completed`.
+    pub fn on_word_and_macro_boundary(
+        &self,
+        w_left: &[f32],
+        macro_completed: bool,
+        umes: &mut UmesKvState,
+    ) {
+        let entry = self.build_umes_word_write(w_left);
+        if umes.cur_macro_len < UMES_MACRO_Q_CAP {
+            umes.cur_macro[umes.cur_macro_len] = entry;
+            umes.cur_macro_len += 1;
+        }
+        if macro_completed {
+            if umes.has_prev_macro {
+                let n = umes.prev_macro_len;
+                let prev_copy = umes.prev_macro;
+                for item in prev_copy.iter().take(n) {
+                    self.commit_umes_word_write(item, umes);
+                }
+            }
+            umes.prev_macro = umes.cur_macro;
+            umes.prev_macro_len = umes.cur_macro_len;
+            umes.has_prev_macro = true;
+            umes.cur_macro_len = 0;
+        }
+    }
+
+    fn build_dec_in(&self, state: &ByteWingState, out: &mut [f32]) {
+        let d = self.d_byte;
+        out.copy_from_slice(&state.last_x_byte_left);
+        axpy_inplace(out, &state.active_u_word_ctx, 1.0);
 
         let mut emb_tmp = vec![0.0; d];
-        Self::embed_row(&self.prefix_emb0, state.hist_bytes[0] as usize, &mut emb_tmp);
-        axpy_inplace(&mut x, &emb_tmp, 1.0);
-        Self::embed_row(&self.prefix_emb1, state.hist_bytes[1] as usize, &mut emb_tmp);
-        axpy_inplace(&mut x, &emb_tmp, 1.0);
-        Self::embed_row(&self.prefix_emb2, state.hist_bytes[2] as usize, &mut emb_tmp);
-        axpy_inplace(&mut x, &emb_tmp, 1.0);
+        let p0 = (state.hist_bytes[0] as usize).min(256);
+        let p1 = (state.hist_bytes[1] as usize).min(256);
+        let p2 = (state.hist_bytes[2] as usize).min(256);
+        self.prefix_emb0.copy_row_to_f32(p0, &mut emb_tmp);
+        axpy_inplace(out, &emb_tmp, 1.0);
+        self.prefix_emb1.copy_row_to_f32(p1, &mut emb_tmp);
+        axpy_inplace(out, &emb_tmp, 1.0);
+        self.prefix_emb2.copy_row_to_f32(p2, &mut emb_tmp);
+        axpy_inplace(out, &emb_tmp, 1.0);
 
-        let mut eng_concat = vec![0.0; 4 * self.hd_eng];
-        let mut hist_u8 = [0u8; 6];
-        let n_hist = state.hist_len.min(6);
-        for (i, slot) in hist_u8.iter_mut().enumerate().take(n_hist) {
-            *slot = (state.hist_bytes[i] & 0xFF) as u8;
+        let slots = g02_engram4_slots(&state.hist_bytes);
+        let mut eng_cat = vec![0.0; 4 * self.hd_eng];
+        for (oi, &slot) in slots.iter().enumerate() {
+            self.engram[oi].copy_row_to_f32(
+                slot,
+                &mut eng_cat[oi * self.hd_eng..(oi + 1) * self.hd_eng],
+            );
         }
-        for (oi, &order) in ENGRAM_ORDERS.iter().enumerate() {
-            let take = order.min(n_hist);
-            let h = fnv1a_bytes(0x5A3C_9E17 ^ (oi as u32).wrapping_mul(0x9E37), &hist_u8[..take]);
-            let bucket = (h as usize) % ENGRAM_BUCKETS;
-            let row = self.engram[oi].to_f32_vec();
-            let off = bucket * self.hd_eng;
-            eng_concat[oi * self.hd_eng..(oi + 1) * self.hd_eng]
-                .copy_from_slice(&row[off..off + self.hd_eng]);
+        self.w_engram_proj.gemv_add(&eng_cat, out);
+
+        if state.word_byte_slot < MAX_B_PER_WORD {
+            let slot = state.word_byte_slot;
+            self.byte_word_slot_emb.copy_row_to_f32(slot, &mut emb_tmp);
+            axpy_inplace(out, &emb_tmp, 1.0);
+            let s_off = slot * d;
+            axpy_inplace(out, &state.active_word_slots[s_off..s_off + d], 1.0);
         }
-        self.w_engram_proj.gemv_add(&eng_concat, &mut x);
+    }
 
-        let slot = state.word_byte_slot.min(MAX_B_PER_WORD - 1);
-        Self::embed_row(&self.byte_word_slot_emb, slot, &mut emb_tmp);
-        axpy_inplace(&mut x, &emb_tmp, 1.0);
-        let slot_off = slot * d;
-        axpy_inplace(&mut x, &state.active_word_slots[slot_off..slot_off + d], 1.0);
+    /// Evaluates `s_byte[t]` at `state.byte_pos` without mutating `state.right_caches`.
+    pub fn peek_right_hidden(&self, state: &ByteWingState) -> Vec<f32> {
+        let d = self.d_byte;
+        let mut x = vec![0.0; d];
+        self.build_dec_in(state, &mut x);
 
-        let pos = state.right_pos;
+        let pos = state.byte_pos;
+        let mut caches = state.right_caches.clone();
+        for (i, blk) in self.right.iter().enumerate() {
+            blk.forward_step(&mut x, &mut caches[i], pos, self.h_byte, self.rope_base);
+        }
+        let mut s_byte = vec![0.0; d];
+        rmsnorm(&x, &self.norm_head, RMS_EPS, &mut s_byte);
+        s_byte
+    }
+
+    /// Advances `state.right_caches` at `state.byte_pos` and returns `s_byte[t]`.
+    pub fn advance_right_hidden(&self, state: &mut ByteWingState) -> Vec<f32> {
+        let d = self.d_byte;
+        let mut x = vec![0.0; d];
+        self.build_dec_in(state, &mut x);
+
+        let pos = state.byte_pos;
         for (i, blk) in self.right.iter().enumerate() {
             blk.forward_step(
                 &mut x,
@@ -537,31 +602,91 @@ impl ByteWing {
                 self.rope_base,
             );
         }
-        state.right_pos = state.right_pos.wrapping_add(1);
-        state.word_byte_slot = (state.word_byte_slot + 1) % MAX_B_PER_WORD;
-
-        let mut umes_res = vec![0.0; d];
-        self.read_umes(&x, state, &mut umes_res);
-        axpy_inplace(&mut x, &umes_res, 1.0);
-
-        let mut h_out = vec![0.0; d];
-        rmsnorm(&x, &self.norm_head, RMS_EPS, &mut h_out);
-        h_out
+        let mut s_byte = vec![0.0; d];
+        rmsnorm(&x, &self.norm_head, RMS_EPS, &mut s_byte);
+        s_byte
     }
 
-    pub fn split_nibble_logits(
+    /// Steps the Left byte encoder on observed `byte` at `state.byte_pos`, packing into `word_pack_buf`.
+    pub fn step_left_only(&self, byte: u8, state: &mut ByteWingState) {
+        let d = self.d_byte;
+        let mut x = vec![0.0; d];
+        self.byte_emb.copy_row_to_f32(byte as usize, &mut x);
+
+        let pos = state.byte_pos;
+        for (i, blk) in self.left.iter().enumerate() {
+            blk.forward_step(
+                &mut x,
+                &mut state.left_caches[i],
+                pos,
+                self.h_byte,
+                self.rope_base,
+            );
+        }
+
+        if state.word_byte_slot < MAX_B_PER_WORD {
+            let off = state.word_byte_slot * d;
+            state.word_pack_buf[off..off + d].copy_from_slice(&x);
+        }
+        state.word_byte_slot += 1;
+        state.last_x_byte_left.copy_from_slice(&x);
+        state.push_hist_byte(byte as u16);
+        state.byte_pos = state.byte_pos.wrapping_add(1);
+    }
+
+    /// Packs `state.word_pack_buf` into `w_left = rmsnorm(w_word_pack * word_pack_buf, norm_word_left, 1e-6)`
+    /// and resets `word_pack_buf` and `word_byte_slot` to `0`.
+    pub fn pack_completed_word(&self, state: &mut ByteWingState) -> Vec<f32> {
+        let d = self.d_byte;
+        let mut raw = vec![0.0; d];
+        self.w_word_pack.gemv(&state.word_pack_buf, &mut raw);
+        let mut w_left = vec![0.0; d];
+        rmsnorm(&raw, &self.norm_word_left, RMS_EPS, &mut w_left);
+        state.word_pack_buf.fill(0.0);
+        state.word_byte_slot = 0;
+        w_left
+    }
+
+    /// Exact hierarchical full-rank `16 x 16` UTF-8 DFA log-probabilities (`k_g02_nibble_dfa_logprobs256_f32`).
+    pub fn nibble_dfa_logprobs256(
         &self,
-        h_out: &[f32],
-        hi_out: &mut [f32; 16],
-        lo_out: &mut [f32; 256],
+        s_byte: &[f32],
+        dfa_state: u8,
+        dfa_penalty: f32,
+        zbt: &ZbtState,
+        out_logp256: &mut [f32; 256],
     ) {
-        self.w_hi.gemv(h_out, hi_out);
-        self.w_lo.gemv(h_out, lo_out);
-    }
+        let mut l_hi = [0.0f32; 16];
+        let mut l_lo_all = [0.0f32; 256];
+        self.w_hi.gemv(s_byte, &mut l_hi);
+        self.w_lo.gemv(s_byte, &mut l_lo_all);
+        zbt.apply_nibble_delta(s_byte, &mut l_hi, &mut l_lo_all);
 
-    pub fn combine_nibbles(hi: &[f32; 16], lo: &[f32; 256], logits: &mut [f32; 256]) {
-        for (b, l) in logits.iter_mut().enumerate() {
-            *l = hi[b >> 4] + lo[b];
+        let mut valid_hi = [false; 16];
+        for h in 0..16 {
+            valid_hi[h] = utf8_dfa_valid_hi(dfa_state, h);
+            if dfa_penalty > 0.0 && !valid_hi[h] {
+                l_hi[h] -= dfa_penalty;
+            }
+        }
+        let logp_hi = log_softmax_16(&l_hi);
+
+        for h in 0..16 {
+            let any_lo_valid = valid_hi[h];
+            let mut l_lo = [0.0f32; 16];
+            l_lo.copy_from_slice(&l_lo_all[h * 16..(h + 1) * 16]);
+            if dfa_penalty > 0.0 && any_lo_valid {
+                for (l, val) in l_lo.iter_mut().enumerate() {
+                    let b = ((h << 4) | l) as u8;
+                    if !UTF8_DFA.is_valid(dfa_state, b) {
+                        *val -= dfa_penalty;
+                    }
+                }
+            }
+            let logp_lo = log_softmax_16(&l_lo);
+            for l in 0..16 {
+                out_logp256[(h << 4) | l] = logp_hi[h] + logp_lo[l];
+            }
         }
     }
 }

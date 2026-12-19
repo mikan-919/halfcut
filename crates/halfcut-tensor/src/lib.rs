@@ -133,6 +133,40 @@ impl WeightMatrix {
         self.cols
     }
 
+    #[inline]
+    pub fn storage(&self) -> &MatrixStorage {
+        &self.storage
+    }
+
+    /// Copies a single row (clamped to `0..rows-1`) into `out` without allocating the full matrix.
+    pub fn copy_row_to_f32(&self, row: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.cols, "copy_row_to_f32 output length mismatch");
+        if self.rows == 0 || self.cols == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let r = row.min(self.rows - 1);
+        let cols = self.cols;
+        match &self.storage {
+            MatrixStorage::F32(data) => {
+                out.copy_from_slice(&data[r * cols..(r + 1) * cols]);
+            }
+            MatrixStorage::Bf16(data) => {
+                let slice = &data[r * cols..(r + 1) * cols];
+                for (dst, &bits) in out.iter_mut().zip(slice.iter()) {
+                    *dst = bf16_to_f32(bits);
+                }
+            }
+            MatrixStorage::I8RowScale { scales, quants } => {
+                let s = scales[r];
+                let slice = &quants[r * cols..(r + 1) * cols];
+                for (dst, &q) in out.iter_mut().zip(slice.iter()) {
+                    *dst = (q as f32) * s;
+                }
+            }
+        }
+    }
+
     pub fn gemv(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols, "gemv input length mismatch");
         assert_eq!(out.len(), self.rows, "gemv output length mismatch");
@@ -371,6 +405,26 @@ pub fn log_softmax(logits: &[f32], out: &mut [f32]) {
     }
 }
 
+#[inline]
+pub fn log_softmax_16(logits: &[f32; 16]) -> [f32; 16] {
+    let mut mx = logits[0];
+    for &v in &logits[1..] {
+        if v > mx {
+            mx = v;
+        }
+    }
+    let mut sum = 0.0_f32;
+    for &v in logits {
+        sum += (v - mx).exp();
+    }
+    let lse = mx + sum.ln();
+    let mut out = [0.0_f32; 16];
+    for i in 0..16 {
+        out[i] = logits[i] - lse;
+    }
+    out
+}
+
 pub fn rope_inplace(vec: &mut [f32], head_dim: usize, pos: usize, base: f32) {
     assert!(
         head_dim >= 2 && head_dim % 2 == 0,
@@ -442,6 +496,90 @@ fn quat_exp_half(omega: &[f32; 3]) -> [f32; 4] {
         omega[0] * sinc_half,
         omega[1] * sinc_half,
         omega[2] * sinc_half,
+    ]
+}
+
+#[inline]
+pub fn quat_conj_f32(a: [f32; 4]) -> [f32; 4] {
+    [a[0], -a[1], -a[2], -a[3]]
+}
+
+#[inline]
+pub fn quat_mul_f32(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    quat_mul(a, b)
+}
+
+#[inline]
+pub fn quat_normalize_f32(a: [f32; 4]) -> [f32; 4] {
+    let n2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3];
+    let inv = 1.0 / n2.max(1e-30).sqrt();
+    [a[0] * inv, a[1] * inv, a[2] * inv, a[3] * inv]
+}
+
+/// Exact `q_exp_su2(wx, wy, wz)` matching `kernels/00/spin_rope/rotor_elementwise.cuh`.
+#[inline]
+pub fn quat_exp_su2_f32(wx: f32, wy: f32, wz: f32) -> [f32; 4] {
+    let phi2 = wx * wx + wy * wy + wz * wz;
+    let (cs, sinc) = if phi2 < 1e-6 {
+        (
+            1.0 - 0.5 * phi2 + (1.0 / 24.0) * phi2 * phi2,
+            1.0 - (1.0 / 6.0) * phi2 + (1.0 / 120.0) * phi2 * phi2,
+        )
+    } else {
+        let phi = phi2.sqrt();
+        let (sn, c) = phi.sin_cos();
+        (c, sn / phi)
+    };
+    [cs, sinc * wx, sinc * wy, sinc * wz]
+}
+
+/// Exact `k_gopa_spin4_operator_fwd_f32` block action in `f64` matching `kernels/next/gopa/spin_operator.cuh`.
+#[inline]
+pub fn gopa_spin4_op_block(
+    z: &[f32; 4],
+    omega_l: &[f32; 3],
+    omega_r: &[f32; 3],
+    dv: &[f32; 4],
+    gamma: f32,
+) -> [f32; 4] {
+    fn exp_su2_d(wx: f64, wy: f64, wz: f64) -> [f64; 4] {
+        let phi2 = wx * wx + wy * wy + wz * wz;
+        let (cs, sinc) = if phi2 < 1e-8 {
+            (
+                1.0 - 0.5 * phi2 + (1.0 / 24.0) * phi2 * phi2,
+                1.0 - (1.0 / 6.0) * phi2 + (1.0 / 120.0) * phi2 * phi2,
+            )
+        } else {
+            let phi = phi2.sqrt();
+            (phi.cos(), phi.sin() / phi)
+        };
+        [cs, sinc * wx, sinc * wy, sinc * wz]
+    }
+    fn qmul_d(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+        [
+            a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+            a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+            a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+            a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+        ]
+    }
+    let zd = [z[0] as f64, z[1] as f64, z[2] as f64, z[3] as f64];
+    let ul = exp_su2_d(omega_l[0] as f64, omega_l[1] as f64, omega_l[2] as f64);
+    let ur = exp_su2_d(omega_r[0] as f64, omega_r[1] as f64, omega_r[2] as f64);
+    let ur_c = [ur[0], -ur[1], -ur[2], -ur[3]];
+    let rot = qmul_d(qmul_d(ul, zd), ur_c);
+    let g = gamma as f64;
+    let t0 = rot[0] + g * (dv[0] as f64);
+    let t1 = rot[1] + g * (dv[1] as f64);
+    let t2 = rot[2] + g * (dv[2] as f64);
+    let t3 = rot[3] + g * (dv[3] as f64);
+    let r2 = t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3 + 1e-12;
+    let sc = 2.0 / r2.sqrt();
+    [
+        (sc * t0) as f32,
+        (sc * t1) as f32,
+        (sc * t2) as f32,
+        (sc * t3) as f32,
     ]
 }
 

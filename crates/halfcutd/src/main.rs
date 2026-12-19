@@ -84,6 +84,27 @@ fn print_usage() {
     );
 }
 
+fn discover_default_model_path() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("HALFCUT_MODEL")
+        && !env_path.is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for rel in [
+        "models/galois_03a_mini8m_i8.hcpt",
+        "models/galois_03a_mini8m_bf16.hcpt",
+    ] {
+        let p = PathBuf::from(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args(std::env::args().skip(1))?;
     if cli.help {
@@ -91,10 +112,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut engine = if cli.micro || cli.model.is_none() {
+    let mut engine = if cli.micro {
         HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED)
     } else if let Some(ref model_path) = cli.model {
         HalfcutEngine::load_hcpt_file(model_path)?
+    } else if let Some(default_path) = discover_default_model_path() {
+        HalfcutEngine::load_hcpt_file(&default_path)?
     } else {
         HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED)
     };

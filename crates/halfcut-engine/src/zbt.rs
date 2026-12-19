@@ -265,6 +265,28 @@ impl ZbtState {
         matches
     }
 
+    pub fn episodic_hits(&self, raw_keys: &[u8], target_utf8: &str) -> u32 {
+        let target_bytes = target_utf8.as_bytes();
+        if raw_keys.is_empty()
+            || target_bytes.is_empty()
+            || raw_keys.len() > EPISODIC_KEY_CAP
+            || target_bytes.len() > EPISODIC_VAL_CAP
+        {
+            return 0;
+        }
+        for slot in &self.episodic_ring {
+            if slot.hits > 0
+                && slot.key_len as usize == raw_keys.len()
+                && &slot.key[..raw_keys.len()] == raw_keys
+                && slot.val_len as usize == target_bytes.len()
+                && &slot.val[..target_bytes.len()] == target_bytes
+            {
+                return slot.hits;
+            }
+        }
+        0
+    }
+
     pub fn update_on_commit(
         &mut self,
         raw_keys: &[u8],

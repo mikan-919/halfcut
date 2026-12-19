@@ -163,11 +163,15 @@ pub fn sample_romaji_options(rng: &mut Xorshift64Star) -> RomajiOptions {
         _ => None,
     };
     let wo_as_o = rng.chance_percent(15);
+    let single_n_before_n = !double_n && rng.chance_percent(55);
+    let trailing_ha_as_wa = rng.chance_percent(45);
     RomajiOptions {
         scheme,
         double_n,
         sokuon_explicit,
         wo_as_o,
+        single_n_before_n,
+        trailing_ha_as_wa,
     }
 }
 
@@ -208,6 +212,7 @@ pub fn apply_partial_vowel_omission(morae: &[String], rng: &mut Xorshift64Star) 
 /// `n -> q` and sokuon `-> x` shortcuts at 20% probability.
 pub fn apply_consonant_skeleton(morae: &[String], rng: &mut Xorshift64Star) -> String {
     let keep_a = rng.chance_percent(30);
+    let keep_initial_vowel = rng.chance_percent(65);
     let n_to_q = rng.chance_percent(20);
     let sokuon_to_x = rng.chance_percent(20);
     let mut out = String::new();
@@ -227,7 +232,7 @@ pub fn apply_consonant_skeleton(morae: &[String], rng: &mut Xorshift64Star) -> S
         for (c_idx, ch) in mora.chars().enumerate() {
             let is_initial = m_idx == 0 && c_idx == 0;
             if ch.is_ascii() && is_ascii_vowel(ch as u8) {
-                let keep = is_initial || (keep_a && ch == 'a');
+                let keep = (is_initial && keep_initial_vowel) || (keep_a && ch == 'a');
                 if !keep {
                     continue;
                 }

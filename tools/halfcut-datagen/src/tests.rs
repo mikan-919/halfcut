@@ -19,6 +19,16 @@ fn test_romaji_hepburn_and_kunrei() {
     assert_eq!(kana_to_romaji("しゃちゅちょ", kun), "syatyutyo");
     assert_eq!(kana_to_romaji("ふじさん", hep), "fujisan");
     assert_eq!(kana_to_romaji("ふじさん", kun), "huzisan");
+
+    let phonetic_hep = RomajiOptions {
+        scheme: RomajiScheme::Hepburn,
+        single_n_before_n: true,
+        trailing_ha_as_wa: true,
+        ..RomajiOptions::default()
+    };
+    assert_eq!(kana_to_romaji("こんにちは", phonetic_hep), "konnichiwa");
+    assert_eq!(kana_to_romaji("あんない", phonetic_hep), "annai");
+    assert_eq!(kana_to_romaji("は", phonetic_hep), "ha");
 }
 
 #[test]

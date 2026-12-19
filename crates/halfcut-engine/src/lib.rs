@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! `halfcut-engine`: O(1)-memory streaming inference engine for the `Galois-03a`
-//! neural Japanese IME architecture (`ByteWing` + `WordTrunk` + `GOPA` + `ARL` + `ZBT`).
+//! neural Japanese IME architecture (`ByteWing` + `WordTrunk` + `GOPA` + `ARL` + `ZBT`),
+//! aligned 1-to-1 with the `Galois-03a` CUDA forward graph.
 
 mod byte_wing;
 mod helpers;
@@ -18,7 +19,7 @@ use halfcut_tensor::log_softmax;
 use crate::byte_wing::ByteWing;
 use crate::helpers::Rng64;
 use crate::state::{ByteWingState, WordTrunkState};
-use crate::word_trunk::{TrunkOutput, WordTrunk};
+use crate::word_trunk::WordTrunk;
 use crate::zbt::ZbtState;
 
 pub use crate::state::SessionSnapshot;
@@ -78,11 +79,16 @@ impl HalfcutEngine {
         let byte_wing = ByteWing::from_hcpt(bundle)?;
         let word_trunk = WordTrunk::from_hcpt(bundle)?;
         let zbt = ZbtState::from_hcpt(bundle)?;
-        let bw_state =
-            ByteWingState::new(&bundle.spec, &byte_wing.umes_init_k, &byte_wing.umes_init_v);
-        let tr_state = WordTrunkState::new(&bundle.spec, &word_trunk.z_bos_raw);
+        let bw_state = ByteWingState::new(
+            &bundle.spec,
+            &byte_wing.umes_init_k,
+            &byte_wing.umes_init_v,
+            &byte_wing.byte_bos,
+            &byte_wing.w_bos,
+        );
+        let tr_state = WordTrunkState::new(&bundle.spec);
 
-        Ok(Self {
+        let mut eng = Self {
             spec: bundle.spec.clone(),
             step: bundle.step,
             val_bpb: bundle.val_bpb,
@@ -94,7 +100,9 @@ impl HalfcutEngine {
             committed_clauses: 0,
             zbt_updates: 0,
             last_latency_us: 0,
-        })
+        };
+        eng.prime_initial_word();
+        Ok(eng)
     }
 
     pub fn load_hcpt_file(path: &Path) -> Result<Self, String> {
@@ -108,10 +116,16 @@ impl HalfcutEngine {
         let byte_wing = ByteWing::new_random(&spec, &mut rng);
         let word_trunk = WordTrunk::new_random(&spec, &mut rng);
         let zbt = ZbtState::new(&spec);
-        let bw_state = ByteWingState::new(&spec, &byte_wing.umes_init_k, &byte_wing.umes_init_v);
-        let tr_state = WordTrunkState::new(&spec, &word_trunk.z_bos_raw);
+        let bw_state = ByteWingState::new(
+            &spec,
+            &byte_wing.umes_init_k,
+            &byte_wing.umes_init_v,
+            &byte_wing.byte_bos,
+            &byte_wing.w_bos,
+        );
+        let tr_state = WordTrunkState::new(&spec);
 
-        Self {
+        let mut eng = Self {
             spec,
             step: 0,
             val_bpb: 0.0,
@@ -123,7 +137,31 @@ impl HalfcutEngine {
             committed_clauses: 0,
             zbt_updates: 0,
             last_latency_us: 0,
-        }
+        };
+        eng.prime_initial_word();
+        eng
+    }
+
+    /// Primes word `0` of the session using `z_prev[0] = z_bos_spherical`.
+    fn prime_initial_word(&mut self) {
+        let z_bos = self.word_trunk.z_bos_spherical();
+        let d_byte = self.spec.d_byte as usize;
+        let mut byte_ctx = vec![0.0; d_byte];
+        self.word_trunk.step_z_prev(
+            &z_bos,
+            &mut self.tr_state,
+            &mut self.bw_state.active_plan,
+            &mut self.bw_state.active_word_slots,
+            &mut byte_ctx,
+        );
+        self.zbt
+            .apply_ctx_delta(&self.bw_state.active_plan.h_plan, &mut byte_ctx);
+        self.byte_wing.compute_u_word_ctx(
+            &byte_ctx,
+            &self.bw_state.prev_w_left,
+            &self.bw_state.umes,
+            &mut self.bw_state.active_u_word_ctx,
+        );
     }
 
     pub fn to_hcpt(&self) -> HcptBundle {
@@ -170,92 +208,197 @@ impl HalfcutEngine {
     }
 
     pub fn reset_session(&mut self) {
-        self.bw_state
-            .reset(&self.byte_wing.umes_init_k, &self.byte_wing.umes_init_v);
-        self.tr_state.reset(&self.word_trunk.z_bos_raw);
+        self.bw_state.reset(
+            &self.byte_wing.umes_init_k,
+            &self.byte_wing.umes_init_v,
+            &self.byte_wing.byte_bos,
+            &self.byte_wing.w_bos,
+        );
+        self.tr_state.reset();
+        self.prime_initial_word();
         self.committed_clauses = 0;
         self.last_latency_us = 0;
     }
 
-    fn next_byte_logits(
-        &self,
-        bw_state: &mut ByteWingState,
-        allow_commit: bool,
-    ) -> (Vec<f32>, [f32; 256]) {
-        let h_out = self.byte_wing.step_right_hidden(bw_state);
-        let mut hi = [0.0f32; 16];
-        let mut lo = [0.0f32; 256];
-        self.byte_wing.split_nibble_logits(&h_out, &mut hi, &mut lo);
-        self.zbt.apply_nibble_delta(&h_out, &mut hi, &mut lo);
-
-        let mut logits = [0.0f32; 256];
-        ByteWing::combine_nibbles(&hi, &lo, &mut logits);
-
-        let mask = UTF8_DFA.allowed_output_mask(bw_state.utf8_state, allow_commit);
-        let penalty = self.spec.dfa_penalty;
-        for (b, l) in logits.iter_mut().enumerate() {
-            if !mask[b] {
-                *l -= penalty;
-            }
-        }
-        (h_out, logits)
+    /// Evaluates next-byte log-probabilities at the current cursor without mutating state.
+    fn peek_next_byte_logprobs(&self, bw: &ByteWingState, out_logp256: &mut [f32; 256]) {
+        let s_byte = self.byte_wing.peek_right_hidden(bw);
+        self.byte_wing.nibble_dfa_logprobs256(
+            &s_byte,
+            bw.cutter.dfa_state,
+            self.spec.dfa_penalty,
+            &self.zbt,
+            out_logp256,
+        );
     }
 
-    fn encode_preedit(
+    /// Observes a single byte `b`, advancing Right KV, Left encoder, 3-Tier Causal Cutter,
+    /// Delayed `m' <= M - 2` `U-MES-KV`, and `WordTrunk` (when `step.word_completed` fires).
+    /// Returns `s_byte[t]` at the position where `b` was observed.
+    fn observe_byte(
+        &self,
+        b: u8,
+        bw: &mut ByteWingState,
+        tr: &mut WordTrunkState,
+    ) -> Vec<f32> {
+        let s_byte = self.byte_wing.advance_right_hidden(bw);
+        self.byte_wing.step_left_only(b, bw);
+
+        let step = bw.cutter.push_byte(b);
+        bw.utf8_state = bw.cutter.dfa_state;
+
+        if step.word_completed {
+            let w_left = self.byte_wing.pack_completed_word(bw);
+            self.byte_wing
+                .on_word_and_macro_boundary(&w_left, step.macro_completed, &mut bw.umes);
+            bw.prev_w_left.copy_from_slice(&w_left);
+
+            let e_true = self.word_trunk.encode_word_fiber(&w_left);
+            let mut byte_ctx = vec![0.0; self.spec.d_byte as usize];
+            self.word_trunk.step_z_prev(
+                &e_true,
+                tr,
+                &mut bw.active_plan,
+                &mut bw.active_word_slots,
+                &mut byte_ctx,
+            );
+            self.zbt
+                .apply_ctx_delta(&bw.active_plan.h_plan, &mut byte_ctx);
+            self.byte_wing.compute_u_word_ctx(
+                &byte_ctx,
+                &bw.prev_w_left,
+                &bw.umes,
+                &mut bw.active_u_word_ctx,
+            );
+        }
+
+        s_byte
+    }
+
+    /// Streams `<IN>{raw_keys}<OUT>` through the exact `Galois-03a` causal graph.
+    fn observe_preedit(
         &self,
         raw_keys: &[u8],
-        bw_state: &mut ByteWingState,
-        tr_state: &mut WordTrunkState,
-        arl_tau: f32,
-        write_trunk_state: bool,
-    ) -> TrunkOutput {
-        if let Some(wv) = self.byte_wing.step_left_byte(TOK_IN, bw_state) {
-            let _ = self
-                .word_trunk
-                .forward_word(&wv, tr_state, arl_tau, write_trunk_state);
-        }
+        bw: &mut ByteWingState,
+        tr: &mut WordTrunkState,
+    ) {
+        let _ = self.observe_byte(TOK_IN, bw, tr);
         for &b in raw_keys {
-            if let Some(wv) = self.byte_wing.step_left_byte(b, bw_state) {
-                let _ = self
-                    .word_trunk
-                    .forward_word(&wv, tr_state, arl_tau, write_trunk_state);
+            if !(TOK_IN..=0x1F).contains(&b) {
+                let _ = self.observe_byte(b, bw, tr);
             }
         }
-        let wv_final = self.byte_wing.flush_word(bw_state);
-        let mut out = self
-            .word_trunk
-            .forward_word(&wv_final, tr_state, arl_tau, write_trunk_state);
-        let _ = self.byte_wing.step_left_byte(TOK_OUT, bw_state);
-        bw_state.push_hist_byte(TOK_OUT as u16);
+        let _ = self.observe_byte(TOK_OUT, bw, tr);
+    }
 
-        self.zbt.apply_ctx_delta(&out.primary_z, &mut out.byte_ctx);
-        out
+    /// Applies an explicit GOPA Spin(4) mode `mode_idx` to the active open target word.
+    fn apply_mode_override(&self, bw: &mut ByteWingState, mode_idx: usize) {
+        let mut byte_ctx = vec![0.0; self.spec.d_byte as usize];
+        let h_plan = self.word_trunk.project_plan_mode(
+            &bw.active_plan,
+            mode_idx,
+            &mut bw.active_word_slots,
+            &mut byte_ctx,
+        );
+        self.zbt.apply_ctx_delta(&h_plan, &mut byte_ctx);
+        self.byte_wing.compute_u_word_ctx(
+            &byte_ctx,
+            &bw.prev_w_left,
+            &bw.umes,
+            &mut bw.active_u_word_ctx,
+        );
+    }
+
+    /// Greedy autoregressive decode from `(bw, tr)` under RFC-3629 `UTF8_DFA`,
+    /// optionally forcing `forced_first_byte` at `step_i == 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_branch(
+        &self,
+        mut bw: ByteWingState,
+        mut tr: WordTrunkState,
+        max_bytes: usize,
+        temp: f32,
+        allow_empty: bool,
+        prior_score: f32,
+        forced_first_byte: Option<(u8, f32)>,
+    ) -> (String, f32) {
+        let mut out_bytes = Vec::<u8>::new();
+        let mut score = prior_score;
+        let mut out_dfa: u8 = 0;
+        let mut log_probs = [0.0f32; 256];
+        let mut scaled = [0.0f32; 256];
+
+        for step_i in 0..max_bytes {
+            let allow_commit = out_dfa == 0 && (step_i > 0 || allow_empty);
+            let chosen = if step_i == 0
+                && let Some((fb, flp)) = forced_first_byte
+            {
+                Some((fb, flp))
+            } else {
+                self.peek_next_byte_logprobs(&bw, &mut log_probs);
+                if (temp - 1.0).abs() > 1e-4 {
+                    for i in 0..256 {
+                        scaled[i] = log_probs[i] / temp;
+                    }
+                    log_softmax(&scaled, &mut log_probs);
+                }
+                let mask = UTF8_DFA.allowed_output_mask(out_dfa, allow_commit);
+                let mut best_b: Option<u8> = None;
+                let mut best_lp = f32::NEG_INFINITY;
+                for (b, &allowed) in mask.iter().enumerate() {
+                    if allowed && log_probs[b] > best_lp {
+                        best_lp = log_probs[b];
+                        best_b = Some(b as u8);
+                    }
+                }
+                best_b.map(|b| (b, best_lp))
+            };
+
+            let Some((b, lp)) = chosen else {
+                break;
+            };
+            if b == TOK_COMMIT {
+                score += lp;
+                break;
+            }
+            let Some(next_dfa) = UTF8_DFA.step_strict(out_dfa, b) else {
+                break;
+            };
+            out_dfa = next_dfa;
+            out_bytes.push(b);
+            score += lp;
+            let _ = self.observe_byte(b, &mut bw, &mut tr);
+        }
+
+        let text = match String::from_utf8(out_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let valid_up_to = e.utf8_error().valid_up_to();
+                String::from_utf8(e.into_bytes()[..valid_up_to].to_vec()).unwrap_or_default()
+            }
+        };
+        (text, score)
     }
 
     pub fn score_sequence(&self, raw_keys: &[u8], target_utf8: &str) -> f32 {
         let mut bw = self.bw_state.clone();
         let mut tr = self.tr_state.clone();
-        let trunk_out = self.encode_preedit(raw_keys, &mut bw, &mut tr, 0.35, false);
-
-        bw.active_byte_ctx.copy_from_slice(&trunk_out.byte_ctx);
-        bw.active_word_slots
-            .copy_from_slice(&trunk_out.word_to_byte_slots);
-        bw.word_byte_slot = 0;
+        self.observe_preedit(raw_keys, &mut bw, &mut tr);
 
         let mut total_lp = 0.0f32;
         let mut log_probs = [0.0f32; 256];
-        let bytes = target_utf8.as_bytes();
-
-        for &tb in bytes {
-            let (_h, logits) = self.next_byte_logits(&mut bw, false);
-            log_softmax(&logits, &mut log_probs);
+        for &tb in target_utf8.as_bytes() {
+            self.peek_next_byte_logprobs(&bw, &mut log_probs);
             total_lp += log_probs[tb as usize];
-            bw.utf8_state = UTF8_DFA.step(bw.utf8_state, tb);
-            bw.push_hist_byte(tb as u16);
+            let _ = self.observe_byte(tb, &mut bw, &mut tr);
         }
-        let (_h, logits) = self.next_byte_logits(&mut bw, true);
-        log_softmax(&logits, &mut log_probs);
+        self.peek_next_byte_logprobs(&bw, &mut log_probs);
         total_lp += log_probs[TOK_COMMIT as usize];
+
+        let hits = self.zbt.episodic_hits(raw_keys, target_utf8);
+        if hits > 0 {
+            total_lp += 4.0 + (hits as f32).ln() * 2.0;
+        }
         total_lp
     }
 
@@ -267,16 +410,28 @@ impl HalfcutEngine {
         let t0 = Instant::now();
         let mut bw_base = self.bw_state.clone();
         let mut tr_base = self.tr_state.clone();
+        self.observe_preedit(raw_keys, &mut bw_base, &mut tr_base);
 
-        let trunk_out =
-            self.encode_preedit(raw_keys, &mut bw_base, &mut tr_base, opts.arl_tau, false);
-        let loops_used = trunk_out.loops_used;
+        let loops_used = bw_base.active_plan.loops_used;
+        let k_star = bw_base.active_plan.k_star;
+        let k_hyp = bw_base.active_plan.modes.len();
         let k_limit = opts.top_k.max(1);
-        let max_bytes = opts.max_output_bytes.max(1);
+        let max_bytes = raw_keys
+            .len()
+            .saturating_mul(3)
+            .saturating_add(12)
+            .clamp(12, opts.max_output_bytes.max(1));
+        let allow_empty = raw_keys.is_empty();
+        let temp = if opts.temperature > 1e-4 {
+            opts.temperature
+        } else {
+            1.0
+        };
 
         let mut candidates: Vec<ConversionCandidate> = Vec::new();
         let mut seen = Vec::<String>::new();
 
+        // 1. ZBT Clock-1 Episodic Fast Memory candidates
         for (ep_text, hits) in self.zbt.lookup_episodic(raw_keys) {
             if !seen.contains(&ep_text) {
                 let neural_lp = self.score_sequence(raw_keys, &ep_text);
@@ -286,96 +441,104 @@ impl HalfcutEngine {
                 candidates.push(ConversionCandidate {
                     text: ep_text,
                     score,
-                    mode_idx: 0,
+                    mode_idx: k_star,
                     loops_used,
                 });
             }
         }
 
-        let mut mode_order: Vec<usize> = (0..trunk_out.modes.len()).collect();
-        mode_order.sort_by(|&a, &b| {
-            trunk_out.mode_probs[b]
-                .partial_cmp(&trunk_out.mode_probs[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // 2. Primary Hard 1-Hot Mode (`k_star` — exact 1:1 parity with GPU `Galois03aModel::convert_ime`)
+        let (primary_text, primary_score) = self.decode_branch(
+            bw_base.clone(),
+            tr_base.clone(),
+            max_bytes,
+            temp,
+            allow_empty,
+            0.0,
+            None,
+        );
+        if !seen.contains(&primary_text) {
+            seen.push(primary_text.clone());
+            candidates.push(ConversionCandidate {
+                text: primary_text,
+                score: primary_score,
+                mode_idx: k_star,
+                loops_used,
+            });
+        }
 
-        let temp = if opts.temperature > 1e-4 {
-            opts.temperature
-        } else {
-            1.0
-        };
+        // 3. Alternative GOPA Spin(4) Multi-Mode hypotheses (`mode_idx != k_star`), ordered by `mode_probs`
+        if candidates.len() < k_limit && k_hyp > 1 {
+            let p_star = bw_base.active_plan.mode_probs[k_star].max(1e-6);
+            let mut alt_modes: Vec<usize> = (0..k_hyp).filter(|&m| m != k_star).collect();
+            alt_modes.sort_by(|&a, &b| {
+                bw_base.active_plan.mode_probs[b]
+                    .partial_cmp(&bw_base.active_plan.mode_probs[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
 
-        for mode_idx in mode_order {
-            let mut bw = bw_base.clone();
-            let (slots, mut ctx) = self
-                .word_trunk
-                .project_mode_to_byte_ctx(&trunk_out.modes[mode_idx]);
-            self.zbt
-                .apply_ctx_delta(&trunk_out.modes[mode_idx], &mut ctx);
-            bw.active_word_slots.copy_from_slice(&slots);
-            bw.active_byte_ctx.copy_from_slice(&ctx);
-            bw.word_byte_slot = 0;
-
-            let mut out_bytes = Vec::<u8>::new();
-            let mut score = trunk_out.mode_probs[mode_idx].max(1e-6).ln();
-            let mut log_probs = [0.0f32; 256];
-
-            for step_i in 0..max_bytes {
-                let allow_commit = bw.utf8_state == 0 && step_i > 0;
-                let (_h, mut logits) = self.next_byte_logits(&mut bw, allow_commit);
-                if (temp - 1.0).abs() > 1e-4 {
-                    for l in &mut logits {
-                        *l /= temp;
-                    }
+            for mode_idx in alt_modes {
+                let mut bw_alt = bw_base.clone();
+                self.apply_mode_override(&mut bw_alt, mode_idx);
+                let rel_prior =
+                    (bw_base.active_plan.mode_probs[mode_idx].max(1e-6) / p_star).ln() - 0.05;
+                let (text, score) = self.decode_branch(
+                    bw_alt,
+                    tr_base.clone(),
+                    max_bytes,
+                    temp,
+                    allow_empty,
+                    rel_prior,
+                    None,
+                );
+                if !seen.contains(&text) {
+                    seen.push(text.clone());
+                    candidates.push(ConversionCandidate {
+                        text,
+                        score,
+                        mode_idx,
+                        loops_used,
+                    });
                 }
-                log_softmax(&logits, &mut log_probs);
-
-                let mask = UTF8_DFA.allowed_output_mask(bw.utf8_state, allow_commit);
-                let mut best_b: Option<u8> = None;
-                let mut best_lp = f32::NEG_INFINITY;
-                for (b, &allowed) in mask.iter().enumerate() {
-                    if allowed && log_probs[b] > best_lp {
-                        best_lp = log_probs[b];
-                        best_b = Some(b as u8);
-                    }
-                }
-
-                let Some(b) = best_b else {
-                    break;
-                };
-                if b == TOK_COMMIT {
-                    score += best_lp;
+                if candidates.len() >= k_limit {
                     break;
                 }
-
-                let Some(next_state) = UTF8_DFA.step_strict(bw.utf8_state, b) else {
-                    break;
-                };
-                bw.utf8_state = next_state;
-                bw.push_hist_byte(b as u16);
-                out_bytes.push(b);
-                score += best_lp;
             }
+        }
 
-            let text = match String::from_utf8(out_bytes) {
-                Ok(s) => s,
-                Err(e) => {
-                    let valid_up_to = e.utf8_error().valid_up_to();
-                    String::from_utf8(e.into_bytes()[..valid_up_to].to_vec()).unwrap_or_default()
+        // 4. First-byte beam diversity fallback if `top_k` asks for additional distinct candidates
+        if candidates.len() < k_limit {
+            let mut lp0 = [0.0f32; 256];
+            self.peek_next_byte_logprobs(&bw_base, &mut lp0);
+            let mask0 = UTF8_DFA.allowed_output_mask(0, allow_empty);
+            let mut ranked_b0: Vec<(u8, f32)> = (0..256usize)
+                .filter(|&b| mask0[b] && b != TOK_COMMIT as usize)
+                .map(|b| (b as u8, lp0[b]))
+                .collect();
+            ranked_b0.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            for (fb, flp) in ranked_b0.into_iter().skip(1).take(k_limit * 2) {
+                let (text, score) = self.decode_branch(
+                    bw_base.clone(),
+                    tr_base.clone(),
+                    max_bytes,
+                    temp,
+                    allow_empty,
+                    -0.05,
+                    Some((fb, flp)),
+                );
+                if !seen.contains(&text) {
+                    seen.push(text.clone());
+                    candidates.push(ConversionCandidate {
+                        text,
+                        score,
+                        mode_idx: k_star,
+                        loops_used,
+                    });
                 }
-            };
-
-            if !seen.contains(&text) {
-                seen.push(text.clone());
-                candidates.push(ConversionCandidate {
-                    text,
-                    score,
-                    mode_idx,
-                    loops_used,
-                });
-            }
-            if candidates.len() >= k_limit {
-                break;
+                if candidates.len() >= k_limit {
+                    break;
+                }
             }
         }
 
@@ -394,48 +557,42 @@ impl HalfcutEngine {
         let mut bw = self.bw_state.clone();
         let mut tr = self.tr_state.clone();
 
-        let trunk_out = self.encode_preedit(raw_keys, &mut bw, &mut tr, 0.35, true);
-
-        bw.active_byte_ctx.copy_from_slice(&trunk_out.byte_ctx);
-        bw.active_word_slots
-            .copy_from_slice(&trunk_out.word_to_byte_slots);
-        bw.word_byte_slot = 0;
+        self.observe_preedit(raw_keys, &mut bw, &mut tr);
+        let z_trunk_for_zbt = bw.active_plan.h_plan.clone();
 
         let chosen_bytes = chosen_utf8.as_bytes();
         let mut hidden_states = Vec::with_capacity(chosen_bytes.len() + 1);
         let mut targets = Vec::with_capacity(chosen_bytes.len() + 1);
 
         for &b in chosen_bytes {
-            let h = self.byte_wing.step_right_hidden(&mut bw);
-            hidden_states.push(h);
+            let s_byte = self.observe_byte(b, &mut bw, &mut tr);
+            hidden_states.push(s_byte);
             targets.push(b);
-
-            bw.utf8_state = UTF8_DFA.step(bw.utf8_state, b);
-            bw.push_hist_byte(b as u16);
-
-            if let Some(wv) = self.byte_wing.step_left_byte(b, &mut bw) {
-                let _ = self.word_trunk.forward_word(&wv, &mut tr, 0.35, true);
-            }
         }
-
-        let h_commit = self.byte_wing.step_right_hidden(&mut bw);
-        hidden_states.push(h_commit);
+        let s_commit = self.observe_byte(TOK_COMMIT, &mut bw, &mut tr);
+        hidden_states.push(s_commit);
         targets.push(TOK_COMMIT);
-        let _ = self.byte_wing.step_left_byte(TOK_COMMIT, &mut bw);
-        bw.utf8_state = 0;
-        bw.push_hist_byte(TOK_COMMIT as u16);
 
+        let zbt_lr = 0.015 * (32.0 / (self.spec.d_byte.max(32) as f32));
         self.zbt.update_on_commit(
             raw_keys,
             chosen_utf8,
-            &trunk_out.primary_z,
+            &z_trunk_for_zbt,
             &hidden_states,
             &targets,
-            0.35,
+            zbt_lr,
         );
 
-        self.bw_state = bw;
-        self.tr_state = tr;
+        // Reset per-clause streaming cursor to clean `<IN>` boundary while preserving
+        // session-wide O(1) ZBT fast adapters and episodic user dictionary memory.
+        self.bw_state.reset(
+            &self.byte_wing.umes_init_k,
+            &self.byte_wing.umes_init_v,
+            &self.byte_wing.byte_bos,
+            &self.byte_wing.w_bos,
+        );
+        self.tr_state.reset();
+        self.prime_initial_word();
         self.committed_clauses += 1;
         self.zbt_updates += 1;
         self.last_latency_us = t0.elapsed().as_micros() as u64;

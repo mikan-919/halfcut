@@ -17,6 +17,10 @@ pub struct RomajiOptions {
     pub sokuon_explicit: Option<&'static str>,
     /// Use `wo` (false) or `o` (true) for `を`/`ヲ`.
     pub wo_as_o: bool,
+    /// Use single `n` (Hepburn `konnichi`, `annai`) instead of `nn` (`konnnichi`) for `ん` before `な`-row (`n*`).
+    pub single_n_before_n: bool,
+    /// Romanize word/clause-final `は`/`ハ` (after >= 1 preceding kana) as phonetic `wa` (e.g., `こんにちは` -> `konnichiwa`, `私は` -> `watashiwa`).
+    pub trailing_ha_as_wa: bool,
 }
 
 impl Default for RomajiOptions {
@@ -26,6 +30,8 @@ impl Default for RomajiOptions {
             double_n: false,
             sokuon_explicit: None,
             wo_as_o: false,
+            single_n_before_n: false,
+            trailing_ha_as_wa: false,
         }
     }
 }
@@ -348,7 +354,9 @@ pub fn kana_to_romaji(input: &str, opts: RomajiOptions) -> String {
                 match next_romaji {
                     Some(nr) => {
                         let first = nr.as_bytes()[0];
-                        is_vowel_byte(first) || first == b'y' || first == b'n'
+                        is_vowel_byte(first)
+                            || first == b'y'
+                            || (first == b'n' && !opts.single_n_before_n)
                     }
                     None => next == 'ん' || next == 'ー',
                 }
@@ -375,6 +383,11 @@ pub fn kana_to_romaji(input: &str, opts: RomajiOptions) -> String {
         }
 
         // Try monograph (1-char)
+        if opts.trailing_ha_as_wa && c == 'は' && i >= 1 && i + 1 == hira.len() {
+            out.push_str("wa");
+            i += 1;
+            continue;
+        }
         if let Some(m) = monograph_romaji(c, opts) {
             out.push_str(m);
             i += 1;
@@ -452,7 +465,9 @@ pub fn kana_to_morae(input: &str, opts: RomajiOptions) -> Vec<String> {
                 match next_romaji {
                     Some(nr) => {
                         let first = nr.as_bytes()[0];
-                        is_vowel_byte(first) || first == b'y' || first == b'n'
+                        is_vowel_byte(first)
+                            || first == b'y'
+                            || (first == b'n' && !opts.single_n_before_n)
                     }
                     None => next == 'ん' || next == 'ー',
                 }
@@ -472,6 +487,11 @@ pub fn kana_to_morae(input: &str, opts: RomajiOptions) -> Vec<String> {
             }
         }
 
+        if opts.trailing_ha_as_wa && c == 'は' && i >= 1 && i + 1 == hira.len() {
+            morae.push("wa".to_string());
+            i += 1;
+            continue;
+        }
         if let Some(m) = monograph_romaji(c, opts) {
             morae.push(m.to_string());
             i += 1;
