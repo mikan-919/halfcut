@@ -1,0 +1,16 @@
+[package]
+name = "halfcut-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "halfcut"
+path = "src/main.rs"
+
+[dependencies]
+halfcut-dfa = { path = "../halfcut-dfa" }
+halfcut-format = { path = "../halfcut-format" }
+halfcut-engine = { path = "../halfcut-engine" }
+halfcut-ime = { path = "../halfcut-ime" }
+halfcut-ipc = { path = "../halfcut-ipc" }

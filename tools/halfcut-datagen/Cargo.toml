@@ -1,0 +1,8 @@
+[package]
+name = "halfcut-datagen"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Zero-dependency deterministic training stream generator for Halfcut neural Japanese IME"
+
+[dependencies]

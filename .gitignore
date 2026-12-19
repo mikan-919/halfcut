@@ -1,0 +1,18 @@
+# Cargo build outputs
+/target/
+/tools/halfcut-datagen/target/
+
+# Bazel artifacts
+/bazel-*
+
+# Local bootstrapped Rattle toolchain worktree & logs
+/.toolchain/
+
+# Checkpoints & generated IME streams
+*.hcpt
+*.hczbt
+*.hcstream
+
+# Editor / OS
+.DS_Store
+*.swp

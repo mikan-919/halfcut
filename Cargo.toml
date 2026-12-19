@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/halfcut-dfa",
+    "crates/halfcut-format",
+    "crates/halfcut-tensor",
+    "crates/halfcut-engine",
+    "crates/halfcut-ime",
+    "crates/halfcut-ipc",
+    "crates/halfcutd",
+    "crates/halfcut-win-tsf",
+    "crates/halfcut-linux-bridge",
+    "crates/halfcut-cli",
+]
+exclude = [
+    "tools/halfcut-datagen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mikan-919/Halfcut"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

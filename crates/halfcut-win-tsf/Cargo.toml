@@ -1,0 +1,14 @@
+[package]
+name = "halfcut-win-tsf"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Windows Text Services Framework (TSF) TIP frontend for Halfcut IME"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "halfcut_win_tsf"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+halfcut-ipc = { path = "../halfcut-ipc" }

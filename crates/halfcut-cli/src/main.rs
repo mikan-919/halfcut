@@ -1,0 +1,410 @@
+//! `halfcut` CLI: convert, verify (5 gates), bench (4 categories), and dump-micro.
+
+#![forbid(unsafe_code)]
+
+mod bench;
+mod metrics;
+mod verify;
+
+use std::env;
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use halfcut_engine::{ConvertOptions, HalfcutEngine};
+use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse};
+
+const DEFAULT_MICRO_SEED: u64 = 0x4841_4c46_4355_5431; // "HALFCUT1"
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Command {
+    Convert {
+        model: Option<String>,
+        daemon: Option<String>,
+        top_k: usize,
+        commit: bool,
+        clauses: Vec<String>,
+    },
+    Verify {
+        model: Option<String>,
+    },
+    Bench {
+        model: Option<String>,
+        iters: usize,
+    },
+    DumpMicro {
+        out_path: String,
+    },
+    Help,
+}
+
+fn usage() -> &'static str {
+    "halfcut - Zero-dependency O(1)-memory neural Japanese IME CLI
+
+USAGE:
+  halfcut convert [--model <path.hcpt>] [--daemon <endpoint>] [--top-k 4] [--commit] <raw_keys...>
+  halfcut verify  [--model <path.hcpt>]
+  halfcut bench   [--model <path.hcpt>] [--iters 20]
+  halfcut dump-micro <out.hcpt>
+"
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Help);
+    }
+
+    match args[0].as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "convert" => parse_convert(&args[1..]),
+        "verify" => parse_verify(&args[1..]),
+        "bench" => parse_bench(&args[1..]),
+        "dump-micro" => {
+            if args.len() != 2 {
+                return Err("dump-micro requires exactly one <out.hcpt> argument".to_string());
+            }
+            Ok(Command::DumpMicro {
+                out_path: args[1].clone(),
+            })
+        }
+        other => Err(format!("unknown subcommand: {other}")),
+    }
+}
+
+fn parse_convert(args: &[String]) -> Result<Command, String> {
+    let mut model = None;
+    let mut daemon = None;
+    let mut top_k = 4usize;
+    let mut commit = false;
+    let mut clauses = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--model requires a path".to_string())?
+                        .clone(),
+                );
+            }
+            "--daemon" => {
+                i += 1;
+                daemon = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--daemon requires an endpoint".to_string())?
+                        .clone(),
+                );
+            }
+            "--top-k" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--top-k requires a positive integer".to_string())?;
+                top_k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --top-k value: {raw}"))?;
+                if top_k == 0 {
+                    return Err("--top-k must be >= 1".to_string());
+                }
+            }
+            "--commit" => commit = true,
+            "--" => {
+                clauses.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag for convert: {flag}"));
+            }
+            clause => clauses.push(clause.to_string()),
+        }
+        i += 1;
+    }
+
+    if clauses.is_empty() {
+        return Err("convert requires at least one <raw_keys> clause".to_string());
+    }
+
+    Ok(Command::Convert {
+        model,
+        daemon,
+        top_k,
+        commit,
+        clauses,
+    })
+}
+
+fn parse_verify(args: &[String]) -> Result<Command, String> {
+    let mut model = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--model requires a path".to_string())?
+                        .clone(),
+                );
+            }
+            other => return Err(format!("unknown argument for verify: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(Command::Verify { model })
+}
+
+fn parse_bench(args: &[String]) -> Result<Command, String> {
+    let mut model = None;
+    let mut iters = 20usize;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--model requires a path".to_string())?
+                        .clone(),
+                );
+            }
+            "--iters" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--iters requires a positive integer".to_string())?;
+                iters = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iters value: {raw}"))?;
+                if iters == 0 {
+                    return Err("--iters must be >= 1".to_string());
+                }
+            }
+            other => return Err(format!("unknown argument for bench: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(Command::Bench { model, iters })
+}
+
+fn load_engine(model: Option<&str>) -> Result<HalfcutEngine, String> {
+    match model {
+        Some(path) => HalfcutEngine::load_hcpt_file(Path::new(path)),
+        None => Ok(HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED)),
+    }
+}
+
+fn run_convert(
+    model: Option<&str>,
+    daemon: Option<&str>,
+    top_k: usize,
+    commit: bool,
+    clauses: &[String],
+) -> Result<(), String> {
+    if let Some(endpoint) = daemon {
+        let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
+        let top_k_u8 = top_k.min(u8::MAX as usize) as u8;
+        for clause in clauses {
+            let start = Instant::now();
+            let resp = client.call(&IpcRequest::ConvertOnce {
+                raw_keys: clause.clone(),
+                top_k: top_k_u8,
+            })?;
+            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+            match resp {
+                IpcResponse::Candidates(cands) => {
+                    println!("clause: {clause} (daemon={endpoint}, latency={latency_ms:.3} ms)");
+                    for (idx, c) in cands.iter().enumerate() {
+                        println!("  [{}] {}", idx + 1, c);
+                    }
+                    if commit && let Some(top) = cands.first() {
+                        let _ = client.call(&IpcRequest::CommitExplicit {
+                            raw_keys: clause.clone(),
+                            committed_text: top.clone(),
+                        })?;
+                    }
+                }
+                IpcResponse::Error(msg) => return Err(format!("daemon error: {msg}")),
+                other => return Err(format!("unexpected daemon response: {other:?}")),
+            }
+        }
+        return Ok(());
+    }
+
+    let mut engine = load_engine(model)?;
+    let opts = ConvertOptions {
+        top_k,
+        ..ConvertOptions::default()
+    };
+
+    for clause in clauses {
+        let start = Instant::now();
+        let cands = engine.convert_preedit(clause.as_bytes(), &opts);
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        println!("clause: {clause} (standalone, latency={latency_ms:.3} ms)");
+        for (idx, c) in cands.iter().enumerate() {
+            println!(
+                "  [{}] {}  (score={:.4}, loops={})",
+                idx + 1,
+                c.text,
+                c.score,
+                c.loops_used
+            );
+        }
+
+        if commit && let Some(top) = cands.first() {
+            engine.commit_clause(clause.as_bytes(), &top.text);
+        }
+    }
+
+    Ok(())
+}
+
+fn run_verify(model: Option<&str>) -> Result<bool, String> {
+    let engine = load_engine(model)?;
+    let results = verify::run_all_gates(&engine);
+    let mut all_passed = true;
+
+    for gate in &results {
+        let status = if gate.passed { "PASS" } else { "FAIL" };
+        if !gate.passed {
+            all_passed = false;
+        }
+        println!("[{status}] {} {} -- {}", gate.id, gate.name, gate.detail);
+    }
+
+    Ok(all_passed)
+}
+
+fn run_bench(model: Option<&str>, iters: usize) -> Result<(), String> {
+    let engine = load_engine(model)?;
+    let reports = bench::run_benchmark(&engine, iters, 4);
+
+    println!("Halfcut Benchmark (iters={iters}, per-keystroke latency in ms)");
+    println!(
+        "{:<26} {:>5} {:>8} {:>10} {:>10} {:>10}",
+        "Category", "Cases", "CER", "p50 ms", "p95 ms", "p99 ms"
+    );
+    for r in reports {
+        println!(
+            "{:<26} {:>5} {:>7.2}% {:>10.4} {:>10.4} {:>10.4}",
+            r.name,
+            r.cases,
+            r.cer * 100.0,
+            r.latency.p50_ms,
+            r.latency.p95_ms,
+            r.latency.p99_ms
+        );
+    }
+    Ok(())
+}
+
+fn run_dump_micro(out_path: &str) -> Result<(), String> {
+    let engine = HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED);
+    let bundle = engine.to_hcpt();
+    bundle
+        .save_to_file(Path::new(out_path))
+        .map_err(|e| e.to_string())?;
+    println!("wrote deterministic micro checkpoint to {out_path}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = match parse_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    let res = match cmd {
+        Command::Help => {
+            print!("{}", usage());
+            Ok(true)
+        }
+        Command::Convert {
+            model,
+            daemon,
+            top_k,
+            commit,
+            clauses,
+        } => run_convert(model.as_deref(), daemon.as_deref(), top_k, commit, &clauses)
+            .map(|()| true),
+        Command::Verify { model } => run_verify(model.as_deref()),
+        Command::Bench { model, iters } => run_bench(model.as_deref(), iters).map(|()| true),
+        Command::DumpMicro { out_path } => run_dump_micro(&out_path).map(|()| true),
+    };
+
+    match res {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_str(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_arg_parsing_covers_all_subcommands() {
+        assert_eq!(parse_args(&[]), Ok(Command::Help));
+        assert_eq!(
+            parse_args(&vec_str(&["convert", "--top-k", "3", "--commit", "kntw"])),
+            Ok(Command::Convert {
+                model: None,
+                daemon: None,
+                top_k: 3,
+                commit: true,
+                clauses: vec_str(&["kntw"]),
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&["verify", "--model", "a.hcpt"])),
+            Ok(Command::Verify {
+                model: Some("a.hcpt".to_string())
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&["bench", "--iters", "5"])),
+            Ok(Command::Bench {
+                model: None,
+                iters: 5
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&["dump-micro", "/tmp/m.hcpt"])),
+            Ok(Command::DumpMicro {
+                out_path: "/tmp/m.hcpt".to_string()
+            })
+        );
+        assert!(parse_args(&vec_str(&["convert"])).is_err());
+        assert!(parse_args(&vec_str(&["unknown"])).is_err());
+    }
+
+    #[test]
+    fn all_five_verify_gates_pass_on_default_micro() {
+        let engine = HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED);
+        let gates = verify::run_all_gates(&engine);
+        assert_eq!(gates.len(), 5);
+        for g in gates {
+            assert!(g.passed, "gate {} failed: {}", g.id, g.detail);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "halfcutd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "halfcutd"
+path = "src/main.rs"
+
+[dependencies]
+halfcut-ipc = { path = "../halfcut-ipc" }
+halfcut-ime = { path = "../halfcut-ime" }
+halfcut-engine = { path = "../halfcut-engine" }
+halfcut-format = { path = "../halfcut-format" }

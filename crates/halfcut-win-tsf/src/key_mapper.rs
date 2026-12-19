@@ -1,0 +1,229 @@
+use halfcut_ipc::WireKey;
+
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_CAPITAL: u16 = 0x14;
+pub const VK_KANJI: u16 = 0x19;
+pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_SPACE: u16 = 0x20;
+
+pub const VK_0: u16 = 0x30;
+pub const VK_1: u16 = 0x31;
+pub const VK_9: u16 = 0x39;
+pub const VK_A: u16 = 0x41;
+pub const VK_Z: u16 = 0x5A;
+
+pub const VK_OEM_1: u16 = 0xBA; // ';:'
+pub const VK_OEM_PLUS: u16 = 0xBB; // '=+'
+pub const VK_OEM_COMMA: u16 = 0xBC; // ',<'
+pub const VK_OEM_MINUS: u16 = 0xBD; // '-_'
+pub const VK_OEM_PERIOD: u16 = 0xBE; // '.>'
+pub const VK_OEM_2: u16 = 0xBF; // '/?'
+pub const VK_OEM_3: u16 = 0xC0; // '`~'
+pub const VK_OEM_4: u16 = 0xDB; // '[{'
+pub const VK_OEM_5: u16 = 0xDC; // '\|'
+pub const VK_OEM_6: u16 = 0xDD; // ']}'
+pub const VK_OEM_7: u16 = 0xDE; // ''"'
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub caps_lock: bool,
+}
+
+impl KeyModifiers {
+    pub const fn none() -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            caps_lock: false,
+        }
+    }
+
+    pub const fn shift() -> Self {
+        Self {
+            shift: true,
+            ctrl: false,
+            alt: false,
+            caps_lock: false,
+        }
+    }
+
+    pub const fn ctrl() -> Self {
+        Self {
+            shift: false,
+            ctrl: true,
+            alt: false,
+            caps_lock: false,
+        }
+    }
+
+    pub const fn alt() -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            alt: true,
+            caps_lock: false,
+        }
+    }
+
+    /// Reads Win32 keyboard state array (`GetKeyboardState`, 256 bytes) into `KeyModifiers`.
+    pub fn from_keyboard_state(state: &[u8; 256]) -> Self {
+        Self {
+            shift: (state[VK_SHIFT as usize] & 0x80) != 0,
+            ctrl: (state[VK_CONTROL as usize] & 0x80) != 0,
+            alt: (state[VK_MENU as usize] & 0x80) != 0,
+            caps_lock: (state[VK_CAPITAL as usize] & 0x01) != 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyContext {
+    pub ime_enabled: bool,
+    pub composing: bool,
+    pub selecting: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    ToggleIme,
+    PassThrough,
+    Handle(WireKey),
+}
+
+impl KeyAction {
+    pub const fn should_eat(self) -> bool {
+        !matches!(self, Self::PassThrough)
+    }
+}
+
+/// Returns true when the key chord toggles Japanese IME mode on/off:
+/// - `VK_KANJI` (Hankaku/Zenkaku / Kanji key)
+/// - `Alt + ~` (`Alt + VK_OEM_3`)
+/// - `Ctrl + Space` (`Ctrl + VK_SPACE`)
+pub const fn is_ime_toggle(vk: u16, mods: KeyModifiers) -> bool {
+    if vk == VK_KANJI {
+        return true;
+    }
+    if vk == VK_OEM_3 && mods.alt && !mods.ctrl {
+        return true;
+    }
+    if vk == VK_SPACE && mods.ctrl && !mods.alt {
+        return true;
+    }
+    false
+}
+
+/// Maps a Windows virtual-key code and modifier state into a TSF `KeyAction`.
+///
+/// During candidate selection (`ctx.selecting == true`), digit keys `VK_1..=VK_9`
+/// map to `WireKey::Select(0..=8)` (0-based candidate index).
+pub fn map_vk_to_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> KeyAction {
+    if is_ime_toggle(vk, mods) {
+        return KeyAction::ToggleIme;
+    }
+
+    if !ctx.ime_enabled {
+        return KeyAction::PassThrough;
+    }
+
+    if mods.ctrl || mods.alt {
+        return KeyAction::PassThrough;
+    }
+
+    if ctx.selecting && !mods.shift && (VK_1..=VK_9).contains(&vk) {
+        return KeyAction::Handle(WireKey::Select((vk - VK_1) as u8));
+    }
+
+    match vk {
+        VK_BACK => {
+            if ctx.composing {
+                KeyAction::Handle(WireKey::Backspace)
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_SPACE => {
+            if ctx.composing {
+                KeyAction::Handle(WireKey::Space)
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_TAB => {
+            if ctx.composing {
+                KeyAction::Handle(WireKey::Tab)
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_RETURN => {
+            if ctx.composing {
+                KeyAction::Handle(WireKey::Enter)
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_ESCAPE => {
+            if ctx.composing {
+                KeyAction::Handle(WireKey::Escape)
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_A..=VK_Z => {
+            let uppercase = mods.shift ^ mods.caps_lock;
+            let base = if uppercase { b'A' } else { b'a' };
+            let ch = (base + (vk - VK_A) as u8) as char;
+            KeyAction::Handle(WireKey::Char(ch))
+        }
+        VK_0..=VK_9 => {
+            let ch = if mods.shift {
+                match vk - VK_0 {
+                    0 => ')',
+                    1 => '!',
+                    2 => '@',
+                    3 => '#',
+                    4 => '$',
+                    5 => '%',
+                    6 => '^',
+                    7 => '&',
+                    8 => '*',
+                    9 => '(',
+                    _ => unreachable!(),
+                }
+            } else {
+                (b'0' + (vk - VK_0) as u8) as char
+            };
+            KeyAction::Handle(WireKey::Char(ch))
+        }
+        VK_OEM_1 => KeyAction::Handle(WireKey::Char(if mods.shift { ':' } else { ';' })),
+        VK_OEM_PLUS => KeyAction::Handle(WireKey::Char(if mods.shift { '+' } else { '=' })),
+        VK_OEM_COMMA => KeyAction::Handle(WireKey::Char(if mods.shift { '<' } else { ',' })),
+        VK_OEM_MINUS => KeyAction::Handle(WireKey::Char(if mods.shift { '_' } else { '-' })),
+        VK_OEM_PERIOD => KeyAction::Handle(WireKey::Char(if mods.shift { '>' } else { '.' })),
+        VK_OEM_2 => KeyAction::Handle(WireKey::Char(if mods.shift { '?' } else { '/' })),
+        VK_OEM_3 => KeyAction::Handle(WireKey::Char(if mods.shift { '~' } else { '`' })),
+        VK_OEM_4 => KeyAction::Handle(WireKey::Char(if mods.shift { '{' } else { '[' })),
+        VK_OEM_5 => KeyAction::Handle(WireKey::Char(if mods.shift { '|' } else { '\\' })),
+        VK_OEM_6 => KeyAction::Handle(WireKey::Char(if mods.shift { '}' } else { ']' })),
+        VK_OEM_7 => KeyAction::Handle(WireKey::Char(if mods.shift { '"' } else { '\'' })),
+        _ => KeyAction::PassThrough,
+    }
+}
+
+/// Convenience helper returning only `Option<WireKey>` for callers that handle IME toggle separately.
+pub fn map_vk_to_wire_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> Option<WireKey> {
+    match map_vk_to_key(vk, mods, ctx) {
+        KeyAction::Handle(key) => Some(key),
+        KeyAction::ToggleIme | KeyAction::PassThrough => None,
+    }
+}
