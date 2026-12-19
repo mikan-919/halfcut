@@ -211,10 +211,10 @@ pub fn apply_partial_vowel_omission(morae: &[String], rng: &mut Xorshift64Star) 
 /// keeping `a` at 30% probability or dropping all internal vowels), with optional
 /// `n -> q` and sokuon `-> x` shortcuts at 20% probability.
 pub fn apply_consonant_skeleton(morae: &[String], rng: &mut Xorshift64Star) -> String {
-    let keep_a = rng.chance_percent(30);
-    let keep_initial_vowel = rng.chance_percent(65);
-    let n_to_q = rng.chance_percent(20);
-    let sokuon_to_x = rng.chance_percent(20);
+    let keep_a = rng.chance_percent(15);
+    let keep_initial_vowel = rng.chance_percent(30);
+    let n_to_q = rng.chance_percent(10);
+    let sokuon_to_x = rng.chance_percent(10);
     let mut out = String::new();
 
     for (m_idx, mora) in morae.iter().enumerate() {

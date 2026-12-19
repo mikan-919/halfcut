@@ -79,7 +79,7 @@ pub const BENCH_CATEGORIES: &[(&str, &[BenchCase])] = &[
                 expected: "東京",
             },
             BenchCase {
-                raw_keys: "rgtn",
+                raw_keys: "rgt",
                 expected: "ありがとう",
             },
         ],
