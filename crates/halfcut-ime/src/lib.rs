@@ -950,6 +950,16 @@ impl ImeSession {
             }
         }
 
+        // 1.5. SKK / Google Japanese Input `z`-prefix arrow & symbol shortcuts (`zl` -> `→`, `⇒`, `➔`, `⟶`, `->`):
+        //      Immediately rank the primary symbol #1 and populate rich directional/typographic variants!
+        if let Some(variants) = z_symbol_variants(raw_preedit) {
+            for &sym in variants {
+                push_unique(&mut deduped, sym.to_string());
+            }
+            push_unique(&mut deduped, raw_preedit.to_string());
+            return deduped;
+        }
+
         // 2. Pure English / URL / CLI flag / spaced English sentence:
         //    Rank exact typed ASCII #1, Titlecase/UPPER variants if single word, plus Hiragana/Katakana
         //    transliterations when forced via `Shift+Space` / `Tab`!
@@ -1151,7 +1161,13 @@ impl ImeSession {
         }
 
         let yomi_chars = yomi.chars().count();
-        if yomi_chars <= 11 && raw_preedit.len() <= 26 {
+        let has_clause_symbol = yomi.chars().any(|c| {
+            matches!(
+                c,
+                '←' | '↓' | '↑' | '→' | '『' | '』' | '‥' | '…' | '・' | '〜'
+            )
+        });
+        if !has_clause_symbol && yomi_chars <= 11 && raw_preedit.len() <= 26 {
             if paths.len() == 1 {
                 if apply_hysteresis {
                     self.last_live_segments = vec![(yomi.to_string(), paths[0].surface.clone())];
@@ -1204,8 +1220,26 @@ impl ImeSession {
         let mut runner_ups: Vec<(usize, String, f32)> = Vec::new();
 
         for (c_idx, (c_yomi, c_default_surf)) in base_chunks.iter().enumerate() {
-            // Pure ASCII chunk (e.g. inline English `"google"`, `"meeting"`) needs zero neural scoring!
-            if c_yomi.is_ascii() {
+            // Pure ASCII chunk (e.g. inline English `"google"`, `"meeting"`) or isolated symbol (`"→"`) needs zero neural scoring!
+            let is_single_sym = c_yomi == c_default_surf
+                && c_yomi.chars().count() == 1
+                && matches!(
+                    c_yomi.chars().next(),
+                    Some(
+                        '←' | '↓'
+                            | '↑'
+                            | '→'
+                            | '⇒'
+                            | '⇐'
+                            | '『'
+                            | '』'
+                            | '‥'
+                            | '…'
+                            | '・'
+                            | '〜'
+                    )
+                );
+            if c_yomi.is_ascii() || is_single_sym {
                 new_live_segments.push((c_yomi.clone(), c_default_surf.clone()));
                 winning_chunks.push(c_default_surf.clone());
                 continue;
@@ -1306,6 +1340,29 @@ impl ImeSession {
     }
 }
 
+fn z_symbol_variants(raw: &str) -> Option<&'static [&'static str]> {
+    if raw.len() != 2 {
+        return None;
+    }
+    let b = raw.as_bytes();
+    if !b[0].eq_ignore_ascii_case(&b'z') {
+        return None;
+    }
+    match (b[1] as char).to_ascii_lowercase() {
+        'h' => Some(&["←", "⇐", "⟵", "◀", "<-"]),
+        'j' => Some(&["↓", "⇓", "▼", "⬇"]),
+        'k' => Some(&["↑", "⇑", "▲", "⬆"]),
+        'l' => Some(&["→", "⇒", "➔", "⟶", "▶", "->"]),
+        '[' => Some(&["『", "【", "《", "〔", "「"]),
+        ']' => Some(&["』", "】", "》", "〕", "」"]),
+        ',' => Some(&["‥", "・・", ".."]),
+        '.' => Some(&["…", "・・・", "..."]),
+        '/' => Some(&["・", "／", "･"]),
+        '-' => Some(&["〜", "～", "ー", "―", "─"]),
+        _ => None,
+    }
+}
+
 fn canonical_brand_casing(raw_lower: &str) -> Option<&'static str> {
     match raw_lower.to_ascii_lowercase().as_str() {
         "github" => Some("GitHub"),
@@ -1344,9 +1401,27 @@ fn group_segments_into_chunks(
     let mut cur_chars = 0usize;
 
     for seg in segments {
-        // Keep ASCII/English segments isolated in their own chunk so surrounding Japanese clauses
-        // score cleanly in pure Hiragana -> Kanji space!
-        if seg.reading.is_ascii() {
+        // Keep ASCII/English segments AND standalone symbol boundaries (`→`, `←`, `『`, `…`)
+        // isolated in their own chunk so surrounding Japanese clauses score cleanly in pure Hiragana -> Kanji space!
+        let is_isolated_symbol = seg.reading == seg.surface
+            && seg.reading.chars().count() == 1
+            && matches!(
+                seg.reading.chars().next(),
+                Some(
+                    '←' | '↓'
+                        | '↑'
+                        | '→'
+                        | '⇒'
+                        | '⇐'
+                        | '『'
+                        | '』'
+                        | '‥'
+                        | '…'
+                        | '・'
+                        | '〜'
+                )
+            );
+        if seg.reading.is_ascii() || is_isolated_symbol {
             if !cur_yomi.is_empty() {
                 chunks.push((std::mem::take(&mut cur_yomi), std::mem::take(&mut cur_surf)));
                 cur_chars = 0;
@@ -1726,5 +1801,22 @@ mod tests {
             panic!("expected Committed");
         };
         assert_eq!(forced_jp, "マイン");
+
+        // 5. `zh` / `zj` / `zk` / `zl` live-display arrows (`←` / `↓` / `↑` / `→`) and cycle `⇒` on Space!
+        for ch in "zl".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(session.view().display_preedit, "→");
+        session.handle_key(KeyInput::Space);
+        assert_eq!(session.view().display_preedit, "→");
+        session.handle_key(KeyInput::Space);
+        assert_eq!(session.view().display_preedit, "⇒");
+        let ImeOutcome::Committed {
+            text: dbl_arrow, ..
+        } = session.handle_key(KeyInput::Enter)
+        else {
+            panic!("expected Committed");
+        };
+        assert_eq!(dbl_arrow, "⇒");
     }
 }

@@ -18,7 +18,8 @@ pub fn romaji_to_hiragana_for_convert(input: &str) -> String {
     convert_romaji_impl(input, true)
 }
 
-/// Returns `true` when `raw_input` is an all-lowercase consonant-only skeleton (`"nhng"`, `"rgt"`, `"kntw"`).
+/// Returns `true` when `raw_input` is an all-lowercase consonant-only skeleton (`"nhng"`, `"rgt"`, `"kntw"`),
+/// excluding standard SKK / Google Japanese Input `z`-prefix symbol shortcuts (`zh`/`zj`/`zk`/`zl`).
 pub fn is_pure_consonant_skeleton(raw_input: &str) -> bool {
     let bytes = raw_input.as_bytes();
     if bytes.len() < 2 {
@@ -27,12 +28,55 @@ pub fn is_pure_consonant_skeleton(raw_input: &str) -> bool {
     if !bytes.iter().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
-    if raw_input == "nn" {
+    if raw_input == "nn" || is_z_symbol_shortcut(raw_input) {
+        return false;
+    }
+    // Only return `false` if the ENTIRE string is composed exclusively of `z`-symbol pairs (`zhzjzkzl`);
+    // mixed consonant shorthand + `z`-arrow (`nhngzl` -> `日本語→`) stays `true` so `convert_shorthand_nbest`
+    // converts both the shorthand word and the `z`-arrow!
+    if bytes.len().is_multiple_of(2)
+        && bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|w| match_z_symbol(w[0] as char, w[1] as char).is_some())
+    {
         return false;
     }
     !bytes
         .iter()
         .any(|&b| matches!(b, b'a' | b'i' | b'u' | b'e' | b'o'))
+}
+
+/// Returns `true` if `s` is an exact 2-byte `z`-prefix symbol shortcut (`zh`/`zj`/`zk`/`zl`/`z-`/`z.`/`z,`/`z/`/`z[`/`z]`).
+#[inline]
+pub fn is_z_symbol_shortcut(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && match_z_symbol(b[0] as char, b[1] as char).is_some()
+}
+
+/// SKK / Google Japanese Input / Mozc 10 standard `z`-prefix arrow & symbol shortcuts:
+/// - `zh` -> `←`, `zj` -> `↓`, `zk` -> `↑`, `zl` -> `→`
+/// - `z[` -> `『`, `z]` -> `』`
+/// - `z,` -> `‥`, `z.` -> `…`, `z/` -> `・`, `z-` -> `〜`
+#[inline]
+pub fn match_z_symbol(a: char, b: char) -> Option<&'static str> {
+    if !a.eq_ignore_ascii_case(&'z') {
+        return None;
+    }
+    match b.to_ascii_lowercase() {
+        'h' => Some("←"),
+        'j' => Some("↓"),
+        'k' => Some("↑"),
+        'l' => Some("→"),
+        '[' => Some("『"),
+        ']' => Some("』"),
+        ',' => Some("‥"),
+        '.' => Some("…"),
+        '/' => Some("・"),
+        '-' => Some("〜"),
+        _ => None,
+    }
 }
 
 /// Returns `true` when `raw_input` contains no uppercase English letters (i.e. not intentional
@@ -59,10 +103,14 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
     let chars: Vec<char> = input.chars().collect();
     let has_any_lower_vowel_or_punct = chars.iter().any(|&c| {
         (c.is_ascii_lowercase() && is_vowel(c))
-            || matches!(c, '-' | '.' | ',' | '[' | ']' | '\'' | '?' | '!' | '/')
-    }) || chars
-        .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case(&'n') && w[1].eq_ignore_ascii_case(&'n'));
+            || matches!(
+                c,
+                '-' | '.' | ',' | '[' | ']' | '\'' | '?' | '!' | '/' | '~'
+            )
+    }) || chars.windows(2).any(|w| {
+        (w[0].eq_ignore_ascii_case(&'n') && w[1].eq_ignore_ascii_case(&'n'))
+            || match_z_symbol(w[0], w[1]).is_some()
+    });
 
     if !has_any_lower_vowel_or_punct {
         return input.to_string();
@@ -122,6 +170,11 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
             }
             '/' => {
                 out.push('・');
+                i += 1;
+                continue;
+            }
+            '~' => {
+                out.push('〜');
                 i += 1;
                 continue;
             }
@@ -422,6 +475,16 @@ fn single_kana_romaji(c: char) -> &'static str {
         'ー' => "-",
         '。' => ".",
         '、' => ",",
+        '←' => "←",
+        '↓' => "↓",
+        '↑' => "↑",
+        '→' => "→",
+        '『' => "『",
+        '』' => "』",
+        '‥' => "‥",
+        '…' => "…",
+        '・' => "・",
+        '〜' => "〜",
         'ぁ' => "xa",
         'ぃ' => "xi",
         'ぅ' => "xu",
@@ -553,6 +616,9 @@ fn match_3(a: char, b: char, c: char) -> Option<&'static str> {
 }
 
 fn match_2(a: char, b: char) -> Option<&'static str> {
+    if let Some(sym) = match_z_symbol(a, b) {
+        return Some(sym);
+    }
     match (a, b) {
         ('k', 'a') | ('c', 'a') => Some("か"),
         ('k', 'i') => Some("き"),
@@ -707,5 +773,25 @@ mod tests {
         let yomi = "いったことのないことまでいってくるのとたんにせいどがわるい";
         let rom = hiragana_to_canonical_romaji(yomi);
         assert_eq!(romaji_to_hiragana_for_convert(&rom), yomi);
+    }
+
+    #[test]
+    fn converts_skk_mozc_z_arrow_and_symbol_shortcuts() {
+        assert_eq!(romaji_to_hiragana_best_effort("zh"), "←");
+        assert_eq!(romaji_to_hiragana_best_effort("zj"), "↓");
+        assert_eq!(romaji_to_hiragana_best_effort("zk"), "↑");
+        assert_eq!(romaji_to_hiragana_best_effort("zl"), "→");
+        assert_eq!(romaji_to_hiragana_best_effort("z["), "『");
+        assert_eq!(romaji_to_hiragana_best_effort("z]"), "』");
+        assert_eq!(romaji_to_hiragana_best_effort("z,"), "‥");
+        assert_eq!(romaji_to_hiragana_best_effort("z."), "…");
+        assert_eq!(romaji_to_hiragana_best_effort("z/"), "・");
+        assert_eq!(romaji_to_hiragana_best_effort("z-"), "〜");
+        assert_eq!(
+            romaji_to_hiragana_best_effort("migizlhidarizh"),
+            "みぎ→ひだり←"
+        );
+        assert!(!is_pure_consonant_skeleton("zl"));
+        assert!(!is_pure_consonant_skeleton("zhzjzkzl"));
     }
 }

@@ -12,6 +12,7 @@ Conventional Japanese IMEs (and two-stage neural rerankers) rely on a static dic
    - **Automatic JP/EN Recognition (`自動日英認識`)**: Type inline English words, multi-word English sentences (`I want to go`, `git commit --amend`), URLs, CLI flags, `camelCase`, and mixed Japanese clauses (`kyouhagoogledekensaku` → `今日はgoogleで検索`, `ashitanomeetingwotsuika` → `明日のmeetingを追加`) without toggling `半角/全角`.
    - **Flicker-Free Live Kanji Conversion (`ライブ変換`)**: Automatically converts Japanese clauses (`>= 2` morae) while typing using an exact-reading Mozc OSS + SCOWL (`HCDICT02`) Viterbi/A* lattice reranked by `Galois-03a` with consonant-tail hold, prefix hysteresis, and `O(1)` per-chunk score caching (`Enter` commits directly; `Esc` steps back to Hiragana; toggleable live from the Windows System Tray).
    - **Partial & Full Vowel-Omission Shorthand Lattice**: Expands both partial vowel-dropped sentences (`anmrsgkhni` → `あんまりすごくはない`, `knnchwa` → `こんにちは`, `tkyo` → `東京`) and pure consonant skeletons (`nhng` → `日本語`, `rgt` → `ありがとう`) directly over the sorted Mozc reading buckets (`0 B` extra dictionary size) + `Galois-03a` reranking, with zero raw-ASCII consonant leakage.
+   - **SKK / Google Japanese Input `z`-Prefix Arrow & Symbol Shortcuts**: Type `zh` (`←`), `zj` (`↓`), `zk` (`↑`), `zl` (`→`), `z[` (`『`), `z]` (`』`), `z,` (`‥`), `z.` (`…`), `z/` (`・`), `z-` (`〜`) directly (with `⇒`/`【`/`…` variants on `Space`).
    - **Forced Kana / Forced Japanese / Forced English Conversion**: Mid-composition `半角/全角` (`Alt + ~`) flips the active preedit between Japanese (`かな・漢字`) and raw ASCII without cancelling composition; `F6` / `Ctrl + J` / `かな` locks forced Hiragana (`強制かな変換`); `F7` / `Ctrl + K` locks full-width Katakana; `F8` / `Ctrl + O` locks half-width Katakana; `F9` / `Ctrl + L` locks full-width ASCII; `F10` / `無変換` / `Ctrl + ;` / `Ctrl + T` locks forced half-width English (`強制英字変換`); and `変換` forces Japanese Kana-Kanji conversion on ambiguous words (all teaching ZBT episodic memory upon `Enter` commit).
 2. **Galois `Galois-03a` $O(1)$ Causal Architecture**:
    - **8-State RFC-3629 `Utf8Dfa` + Self-Synchronizing Subword Cutter**: Tokenizer-free UTF-8 byte-level decoding (`1..=9 B/word`, `0%` phase drift, `0` `U+FFFD` by construction).
@@ -30,10 +31,10 @@ Place trained `.hcpt` checkpoints (e.g. `galois_03a_mini8m_i8.hcpt`) under `mode
 
 ```powershell
 # Build release DLL + daemon + CLI and create dist\halfcut-windows-x86_64.zip
-.\packaging\windows\build-package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build-package.ps1
 
 # Install into C:\Program Files\Halfcut, grant AppContainer ACLs, register TSF & start halfcutd.exe
-.\packaging\windows\install.ps1 -SelfElevate
+.\packaging\windows\install.cmd -SelfElevate
 ```
 
 Once installed, press **`Win + Space`** to switch to **Halfcut Japanese IME** (toggle Japanese/direct input with **半角/全角**, **`Alt + ~`**, or **`Ctrl + Space`**).
@@ -44,20 +45,20 @@ Because Windows locks active in-process TSF DLLs (`halfcut_win_tsf.dll`) inside 
 
 ```powershell
 # A. Zero-downtime .hcpt model hot-reload (< 50 ms across all open apps, preserves ZBT user vocabulary!)
-.\packaging\windows\update.ps1 -ModelOnly -ModelPath .\models\galois_03a_mini8m_i8.hcpt
+.\packaging\windows\update.cmd -ModelOnly -ModelPath .\models\galois_03a_mini8m_i8.hcpt
 
 # B. Update TSF DLL + halfcutd.exe + models from a local build or extracted folder (no reboot, safe while apps are open)
-.\packaging\windows\update.ps1 -FromDir .\dist\halfcut-windows-x86_64 -SelfElevate
+.\packaging\windows\update.cmd -FromDir .\dist\halfcut-windows-x86_64 -SelfElevate
 
 # C. Online SHA-256-verified update directly from GitHub Releases
-.\packaging\windows\update.ps1 -FromGitHub -SelfElevate
+.\packaging\windows\update.cmd -FromGitHub -SelfElevate
 ```
 
 ### 3. Uninstall
 
 ```powershell
 # Unregister TSF, stop halfcutd.exe, and remove C:\Program Files\Halfcut (add -PurgeUserData to also delete user_zbt.hczbt)
-.\packaging\windows\uninstall.ps1 -SelfElevate
+.\packaging\windows\uninstall.cmd -SelfElevate
 ```
 
 ## CLI & Daemon Management

@@ -145,7 +145,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.1"
+$Version = "0.1.2"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -182,7 +182,7 @@ Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.
 Copy-Item -Force $DllSrc $DestDll
 
 $ScriptRootPath = (Resolve-Path $PSScriptRoot).ProviderPath
-foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1")) {
+foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1", "install.cmd", "update.cmd", "uninstall.cmd")) {
     $HSrc = Join-Path $ScriptRootPath $Helper
     if (Test-Path $HSrc) {
         Copy-Item -Force $HSrc (Join-Path $InstallRoot $Helper)

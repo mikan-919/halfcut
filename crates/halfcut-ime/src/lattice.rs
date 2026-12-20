@@ -14,6 +14,7 @@ const MAX_WORD_CHARS: usize = 24;
 const MAX_SPAN_ENTRIES: usize = 24;
 const MAX_FULL_SPAN_ENTRIES: usize = 36;
 const UNKNOWN_CHAR_COST: i32 = 11_000;
+const SYMBOL_CHAR_COST: i32 = 900;
 const ASCII_RUN_COST: i32 = 2_200;
 const MOZC_POS_NOUN_SAHEN: u16 = 1841;
 const MOZC_POS_NOUN_GENERAL: u16 = 1851;
@@ -1019,13 +1020,18 @@ impl MozcLatticeDict {
                 let s_start = arena_surfaces.len();
                 arena_surfaces.push_str(&yomi[b_start..b_end]);
                 let s_end = arena_surfaces.len();
+                let sym_cost = if is_passthrough_symbol_char(chars[i]) {
+                    SYMBOL_CHAR_COST
+                } else {
+                    UNKNOWN_CHAR_COST
+                };
                 let node_id = nodes.len();
                 nodes.push(Node {
                     start_char: i,
                     end_char: i + 1,
                     lid: 0,
                     rid: 0,
-                    word_cost: UNKNOWN_CHAR_COST,
+                    word_cost: sym_cost,
                     surface_start: s_start,
                     surface_end: s_end,
                     from_dict_entry: None,
@@ -1056,6 +1062,19 @@ impl MozcLatticeDict {
                     let prev_rid = nodes[prev_id].rid;
                     let c_cost = if is_sokuon_bridge {
                         if prev_rid == next_lid { 0 } else { 10_000 }
+                    } else if (nodes[next_id].from_dict_entry.is_none()
+                        && nodes[next_id].word_cost == SYMBOL_CHAR_COST)
+                        || (nodes[prev_id].from_dict_entry.is_none()
+                            && nodes[prev_id].word_cost == SYMBOL_CHAR_COST)
+                    {
+                        // Standalone symbols (`→`, `←`, `『`, `…`) act as clause resets (`BOS/EOS`)!
+                        if nodes[next_id].from_dict_entry.is_none()
+                            && nodes[next_id].word_cost == SYMBOL_CHAR_COST
+                        {
+                            self.conn_cost(prev_rid, 0) as i64
+                        } else {
+                            self.conn_cost(0, next_lid) as i64
+                        }
                     } else {
                         self.conn_cost(prev_rid, next_lid) as i64
                     };
@@ -1169,6 +1188,14 @@ impl MozcLatticeDict {
                 }
                 let c_cost = if is_sokuon_bridge {
                     if prev.rid == cur.lid { 0 } else { 10_000 }
+                } else if (cur.from_dict_entry.is_none() && cur.word_cost == SYMBOL_CHAR_COST)
+                    || (prev.from_dict_entry.is_none() && prev.word_cost == SYMBOL_CHAR_COST)
+                {
+                    if cur.from_dict_entry.is_none() && cur.word_cost == SYMBOL_CHAR_COST {
+                        self.conn_cost(prev.rid, 0) as i64
+                    } else {
+                        self.conn_cost(0, cur.lid) as i64
+                    }
                 } else {
                     self.conn_cost(prev.rid, cur.lid) as i64
                 };
@@ -1368,12 +1395,17 @@ impl MozcLatticeDict {
                     let s_start = arena_surfaces.len();
                     arena_surfaces.push(first_ch);
                     let s_end = arena_surfaces.len();
+                    let sym_cost = if is_passthrough_symbol_char(first_ch) {
+                        SYMBOL_CHAR_COST
+                    } else {
+                        UNKNOWN_CHAR_COST
+                    };
                     let nid = nodes.len();
                     nodes.push(ShNode {
                         start_byte: i,
                         lid: 0,
                         rid: 0,
-                        word_cost: UNKNOWN_CHAR_COST,
+                        word_cost: sym_cost,
                         reading_start: r_start,
                         reading_end: r_end,
                         surface_start: s_start,
@@ -1625,6 +1657,35 @@ impl MozcLatticeDict {
                 }
             }
 
+            // Direct 2-byte SKK / Google Japanese Input `z`-prefix symbol edge (`zh`/`zj`/`zk`/`zl`/`z-`/`z.`/`z,`/`z/`/`z[`/`z]`)
+            // inside mixed shorthand clauses (`nhngzl` -> `日本語→`, `tkyozl` -> `東京→`)!
+            if max_end - i >= 2
+                && let Some(z_sym) =
+                    crate::romaji_fallback::match_z_symbol(bytes[i] as char, bytes[i + 1] as char)
+            {
+                let r_start = arena_readings.len();
+                arena_readings.push_str(z_sym);
+                let r_end = arena_readings.len();
+                let s_start = arena_surfaces.len();
+                arena_surfaces.push_str(z_sym);
+                let s_end = arena_surfaces.len();
+                let nid = nodes.len();
+                nodes.push(ShNode {
+                    start_byte: i,
+                    lid: 0,
+                    rid: 0,
+                    word_cost: SYMBOL_CHAR_COST,
+                    reading_start: r_start,
+                    reading_end: r_end,
+                    surface_start: s_start,
+                    surface_end: s_end,
+                    entry_idx: None,
+                    min_prefix_cost: i64::MAX / 4,
+                });
+                starting_at[i].push(nid);
+                ending_at[i + 2].push(nid);
+            }
+
             if !covered_single_byte {
                 let ch_str = &raw_input[i..i + 1];
                 let r_start = arena_readings.len();
@@ -1668,7 +1729,17 @@ impl MozcLatticeDict {
                     if prev_cost >= i64::MAX / 8 {
                         continue;
                     }
-                    let c_cost = self.conn_cost(nodes[prev_id].rid, next_lid) as i64;
+                    let c_cost = if nodes[next_id].entry_idx.is_none()
+                        && nodes[next_id].word_cost == SYMBOL_CHAR_COST
+                    {
+                        self.conn_cost(nodes[prev_id].rid, 0) as i64
+                    } else if nodes[prev_id].entry_idx.is_none()
+                        && nodes[prev_id].word_cost == SYMBOL_CHAR_COST
+                    {
+                        self.conn_cost(0, next_lid) as i64
+                    } else {
+                        self.conn_cost(nodes[prev_id].rid, next_lid) as i64
+                    };
                     let cand = prev_cost + c_cost + w_cost;
                     if cand < best {
                         best = cand;
@@ -1767,7 +1838,13 @@ impl MozcLatticeDict {
                 if prev.min_prefix_cost >= i64::MAX / 8 {
                     continue;
                 }
-                let c_cost = self.conn_cost(prev.rid, cur.lid) as i64;
+                let c_cost = if cur.entry_idx.is_none() && cur.word_cost == SYMBOL_CHAR_COST {
+                    self.conn_cost(prev.rid, 0) as i64
+                } else if prev.entry_idx.is_none() && prev.word_cost == SYMBOL_CHAR_COST {
+                    self.conn_cost(0, cur.lid) as i64
+                } else {
+                    self.conn_cost(prev.rid, cur.lid) as i64
+                };
                 let next_g = g_including_cur + c_cost;
                 let next_f = prev.min_prefix_cost + next_g;
                 let mut next_tail = Vec::with_capacity(state.tail_nodes.len() + 1);
@@ -1784,6 +1861,31 @@ impl MozcLatticeDict {
 
         results
     }
+}
+
+#[inline]
+fn is_passthrough_symbol_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '←' | '↓'
+            | '↑'
+            | '→'
+            | '⇒'
+            | '⇐'
+            | '⇑'
+            | '⇓'
+            | '↔'
+            | '⇔'
+            | '『'
+            | '』'
+            | '「'
+            | '」'
+            | '‥'
+            | '…'
+            | '・'
+            | '〜'
+            | '～'
+    )
 }
 
 #[inline]

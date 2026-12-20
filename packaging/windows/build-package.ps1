@@ -33,7 +33,7 @@ try {
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.1"
+    $Version = "0.1.2"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     }
@@ -101,8 +101,11 @@ try {
         }
     }
 
-    foreach ($ScriptName in @("install.ps1", "update.ps1", "uninstall.ps1")) {
-        Copy-Item -Force (Join-Path $PSScriptRoot $ScriptName) (Join-Path $StageDir $ScriptName)
+    foreach ($ScriptName in @("install.ps1", "update.ps1", "uninstall.ps1", "install.cmd", "update.cmd", "uninstall.cmd")) {
+        $Sp = Join-Path $PSScriptRoot $ScriptName
+        if (Test-Path $Sp) {
+            Copy-Item -Force $Sp (Join-Path $StageDir $ScriptName)
+        }
     }
 
     $StageDirNorm = [IO.Path]::GetFullPath((Resolve-Path $StageDir).ProviderPath).TrimEnd('\', '/')

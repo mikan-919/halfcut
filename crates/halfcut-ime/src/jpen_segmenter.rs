@@ -1467,9 +1467,18 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
     if raw_lower.is_empty() || !raw_lower.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
-    // Reject letters and bigrams that almost exclusively signal English in lowercase typing:
     let bytes = raw_lower.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        // Allow SKK / Mozc `z`-prefix arrow & symbol shortcuts (`zh`/`zj`/`zk`/`zl`, etc.) as valid Japanese!
+        if b == b'z'
+            && let Some(&next_b) = bytes.get(idx + 1)
+            && romaji_fallback::match_z_symbol('z', next_b as char).is_some()
+        {
+            idx += 2;
+            continue;
+        }
         if matches!(b, b'l' | b'q' | b'v' | b'x') {
             return None;
         }
@@ -1482,6 +1491,7 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
         if (b == b't' || b == b'd' || b == b'w') && bytes.get(idx + 1) == Some(&b'h') {
             return None;
         }
+        idx += 1;
     }
 
     let converted = romaji_fallback::romaji_to_hiragana_for_convert(raw_lower);
@@ -1653,16 +1663,38 @@ fn starts_with_japanese_particle_or_aux(rem_lower: &str) -> bool {
             }
         }
     }
-    // Also allow partial typing of a particle at the very end of the buffer (e.g. `google` + `d` on the way to `googlede`!)
+    if rem_lower.len() >= 2 && romaji_fallback::is_z_symbol_shortcut(&rem_lower[..2]) {
+        return true;
+    }
+    if matches!(
+        rem_lower.as_bytes().first().copied(),
+        Some(b'.' | b',' | b'[' | b']' | b'?' | b'!')
+    ) {
+        return true;
+    }
+    // Also allow partial typing of a particle or `z`-symbol at the very end of the buffer (e.g. `google` + `d` or `google` + `z`)
     rem_lower.len() == 1
         && matches!(
             rem_lower.as_bytes()[0],
-            b'h' | b'g' | b'w' | b'n' | b'd' | b't' | b'm' | b'y' | b'k' | b's'
+            b'h' | b'g' | b'w' | b'n' | b'd' | b't' | b'm' | b'y' | b'k' | b's' | b'z'
         )
 }
 
 fn ends_with_japanese_clause_boundary(jp_prefix_lower: &str) -> bool {
     if jp_prefix_lower.is_empty() {
+        return true;
+    }
+    // `z`-prefix arrows & brackets (`zl` -> `→`, `z[` -> `『`, etc.) are clean clause/symbol boundaries!
+    if jp_prefix_lower.len() >= 2 {
+        let tail2 = &jp_prefix_lower[jp_prefix_lower.len() - 2..];
+        if romaji_fallback::is_z_symbol_shortcut(tail2) {
+            return true;
+        }
+    }
+    if matches!(
+        jp_prefix_lower.as_bytes()[jp_prefix_lower.len() - 1],
+        b'.' | b',' | b'[' | b']' | b'/' | b'?' | b'!' | b'~'
+    ) {
         return true;
     }
     let last = jp_prefix_lower.as_bytes()[jp_prefix_lower.len() - 1];
@@ -2206,21 +2238,21 @@ where
             };
             let unparsed_penalty = (unparsed_alpha as i64) * 420;
             // Mild penalty for English-leaning letters (`l`, `q`, `v`, non-`ch` `c`) inside Japanese
-            let exotic_romaji_penalty: i64 = jp_slice
-                .to_ascii_lowercase()
-                .as_bytes()
-                .windows(2)
-                .map(|w| {
-                    if matches!(w[0], b'l' | b'q' | b'v')
-                        || (w[0] == b'c' && w[1] != b'h')
-                        || ((w[0] == b't' || w[0] == b'w') && w[1] == b'h')
-                    {
-                        160
-                    } else {
-                        0
-                    }
-                })
-                .sum();
+            // (exempting `zl` -> `→`!).
+            let jp_lower = jp_slice.to_ascii_lowercase();
+            let jp_bytes = jp_lower.as_bytes();
+            let mut exotic_romaji_penalty: i64 = 0;
+            for idx in 0..jp_bytes.len().saturating_sub(1) {
+                let w0 = jp_bytes[idx];
+                let w1 = jp_bytes[idx + 1];
+                let is_zl = w0 == b'l' && idx > 0 && jp_bytes[idx - 1] == b'z';
+                if (!is_zl && matches!(w0, b'l' | b'q' | b'v'))
+                    || (w0 == b'c' && w1 != b'h')
+                    || ((w0 == b't' || w0 == b'w') && w1 == b'h')
+                {
+                    exotic_romaji_penalty += 160;
+                }
+            }
 
             let base_jp_cost = 62 * (jp_slice.len() as i64)
                 + unparsed_penalty
@@ -2617,5 +2649,17 @@ mod tests {
 
         assert_eq!(to_halfwidth_katakana("きょうはガパ"), "ｷｮｳﾊｶﾞﾊﾟ");
         assert_eq!(to_fullwidth_ascii("Git 1"), "Ｇｉｔ\u{3000}１");
+
+        // SKK / Google Japanese Input `z`-prefix arrows & symbols in Japanese and mixed JP+EN
+        let zl_only = segment_mixed_input("zl", None, true, |_| None);
+        assert_eq!(zl_only.mixed_yomi_convert, "→");
+        assert!(!zl_only.is_all_english);
+        assert!(!zl_only.has_shorthand);
+
+        let arrows_clause = segment_mixed_input("migizlhidarizh", None, true, |_| None);
+        assert_eq!(arrows_clause.mixed_yomi_convert, "みぎ→ひだり←");
+
+        let en_arrow_en = segment_mixed_input("googlezlgithub", None, true, |_| None);
+        assert_eq!(en_arrow_en.mixed_yomi_convert, "google→github");
     }
 }
