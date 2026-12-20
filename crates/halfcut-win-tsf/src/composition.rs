@@ -1,6 +1,14 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, WireImeView};
 
+use crate::daemon_launcher::ensure_daemon_running_async;
 use crate::key_mapper::{KeyAction, KeyContext, KeyModifiers, map_vk_to_key};
+
+const TSF_CONNECT_TIMEOUT: Duration = Duration::from_millis(40);
+const TSF_IO_TIMEOUT: Duration = Duration::from_millis(600);
+const CONNECT_FAILURE_BACKOFF: Duration = Duration::from_millis(1_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextRange {
@@ -41,17 +49,25 @@ impl<T: TransportBackend + ?Sized> TransportBackend for Box<T> {
     }
 }
 
-/// Real `halfcut-ipc` transport with lazy connect and automatic reconnect on daemon restart.
+/// Non-freezing `halfcut-ipc` transport with bounded 40ms connect timeout, 600ms I/O timeout,
+/// 1-second failure backoff (preventing UI stalls in sandboxed AppContainers), and automatic
+/// background `halfcutd.exe` auto-launching.
 pub struct IpcTransport {
     endpoint: String,
+    dll_path: Option<PathBuf>,
     client: Option<IpcClient>,
+    last_connect_failure: Option<Instant>,
+    had_established_session: bool,
 }
 
 impl IpcTransport {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
+            dll_path: None,
             client: None,
+            last_connect_failure: None,
+            had_established_session: false,
         }
     }
 
@@ -59,27 +75,55 @@ impl IpcTransport {
         Self::new(IpcClient::default_endpoint())
     }
 
+    pub fn with_dll_path(mut self, dll_path: Option<PathBuf>) -> Self {
+        self.dll_path = dll_path;
+        self
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
-    fn ensure_connected(&mut self) -> Result<&mut IpcClient, String> {
-        if self.client.is_none() {
-            let client = IpcClient::connect(&self.endpoint)
-                .map_err(|err| format!("failed to connect to {}: {err}", self.endpoint))?;
-            self.client = Some(client);
+    fn connect_bounded(&mut self) -> Result<&mut IpcClient, String> {
+        if let Some(failed_at) = self.last_connect_failure
+            && failed_at.elapsed() < CONNECT_FAILURE_BACKOFF
+        {
+            return Err("halfcutd connect backoff active".to_owned());
         }
-        Ok(self.client.as_mut().expect("client just connected"))
+
+        match IpcClient::connect_with_timeout(
+            &self.endpoint,
+            TSF_CONNECT_TIMEOUT,
+            Some(TSF_IO_TIMEOUT),
+        ) {
+            Ok(client) => {
+                self.last_connect_failure = None;
+                self.had_established_session = true;
+                self.client = Some(client);
+                Ok(self.client.as_mut().expect("client just connected"))
+            }
+            Err(err) => {
+                self.last_connect_failure = Some(Instant::now());
+                self.had_established_session = false;
+                ensure_daemon_running_async(self.dll_path.clone());
+                Err(format!("failed to connect to {}: {err}", self.endpoint))
+            }
+        }
     }
 }
 
 impl TransportBackend for IpcTransport {
     fn send_request(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {
-        let client = self.ensure_connected()?;
+        let was_cached = self.client.is_some();
+        let client = match self.client.as_mut() {
+            Some(existing) => existing,
+            None => self.connect_bounded()?,
+        };
         match client.call(req) {
             Ok(resp) => Ok(resp),
             Err(err) => {
                 self.client = None;
+                self.had_established_session = was_cached;
                 Err(err)
             }
         }
@@ -87,9 +131,14 @@ impl TransportBackend for IpcTransport {
 
     fn reconnect(&mut self) -> Result<(), String> {
         self.client = None;
-        let client = IpcClient::connect(&self.endpoint)
-            .map_err(|err| format!("failed to reconnect to {}: {err}", self.endpoint))?;
-        self.client = Some(client);
+        // Only perform an immediate reconnect retry if an already-established socket broke
+        // (e.g. daemon restarted mid-session). If a fresh connect just timed out or was refused,
+        // skip the redundant second connect block and respect the backoff window.
+        if !self.had_established_session && self.last_connect_failure.is_some() {
+            return Err("skipping redundant reconnect after fresh connect failure".to_owned());
+        }
+        self.last_connect_failure = None;
+        let _ = self.connect_bounded()?;
         Ok(())
     }
 }
@@ -229,6 +278,14 @@ impl<B: TransportBackend> TsfTipController<B> {
         if !has_focus {
             self.reset_remote_and_local(&mut actions);
         }
+        actions
+    }
+
+    /// Clears local composition and popup tracking purely in memory without issuing any IPC call.
+    /// Used during `Deactivate`, external composition termination, and idle focus transitions.
+    pub fn abort_local_only(&mut self) -> Vec<TsfEditAction> {
+        let mut actions = Vec::new();
+        self.clear_local_composition(&mut actions);
         actions
     }
 

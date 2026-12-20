@@ -24,7 +24,7 @@ if ($ModelOnly) {
     if ([string]::IsNullOrWhiteSpace($ModelPath) -or -not (Test-Path $ModelPath)) {
         throw "-ModelOnly requires an existing .hcpt file via -ModelPath <path.hcpt>."
     }
-    $ResolvedModel = (Resolve-Path $ModelPath).Path
+    $ResolvedModel = (Resolve-Path $ModelPath).ProviderPath
     $ModelFileName = Split-Path -Leaf $ResolvedModel
 
     $DestModelsDir = Join-Path $InstallRoot "models"
@@ -52,43 +52,49 @@ if ($ModelOnly) {
     exit 0
 }
 
-# Modes 2 & 3 (full binary + side-by-side TSF DLL + model update) require elevation for HKLM / Program Files.
+# Mode 2: Local directory / developer build update
+# Note: Delegate directly to install.ps1 (forwarding -SelfElevate if not admin) so UNC staging
+# for \\wsl.localhost works transparently before elevation!
+if (-not [string]::IsNullOrWhiteSpace($FromDir)) {
+    $ResolvedSource = (Resolve-Path $FromDir).ProviderPath
+    $InstallerScript = Join-Path $ResolvedSource "install.ps1"
+    if (-not (Test-Path $InstallerScript)) {
+        $InstallerScript = Join-Path ((Resolve-Path $PSScriptRoot).ProviderPath) "install.ps1"
+    }
+    Write-Host "[Halfcut] Running lock-free side-by-side update from '$ResolvedSource'..."
+    if (-not (Test-IsAdmin) -and $SelfElevate) {
+        & $InstallerScript -InstallRoot $InstallRoot -SourceDir $ResolvedSource -SelfElevate
+    } else {
+        & $InstallerScript -InstallRoot $InstallRoot -SourceDir $ResolvedSource
+    }
+    exit $LASTEXITCODE
+}
+
+# Mode 3: Online update from GitHub Releases (requires elevation for HKLM / Program Files)
 if (-not (Test-IsAdmin)) {
     if ($SelfElevate) {
+        $SelfPath = (Resolve-Path $PSCommandPath).ProviderPath
+        if ($SelfPath.StartsWith("\\")) {
+            $TempCopy = Join-Path ([IO.Path]::GetTempPath()) ("halfcut-updater-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".ps1")
+            Copy-Item -Force $SelfPath $TempCopy
+            $SelfPath = $TempCopy
+        }
         $ArgList = @(
             "-NoProfile",
             "-ExecutionPolicy", "Bypass",
-            "-File", "`"$PSCommandPath`"",
+            "-File", "`"$SelfPath`"",
             "-InstallRoot", "`"$InstallRoot`"",
             "-Repo", "`"$Repo`"",
-            "-Tag", "`"$Tag`""
+            "-Tag", "`"$Tag`"",
+            "-FromGitHub"
         )
-        if (-not [string]::IsNullOrWhiteSpace($FromDir)) {
-            $ArgList += @("-FromDir", "`"$FromDir`"")
-        }
-        if ($FromGitHub) {
-            $ArgList += "-FromGitHub"
-        }
-        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait
-        exit $LASTEXITCODE
+        $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait -PassThru
+        exit $ElevatedProc.ExitCode
     }
     Write-Error "Administrator privileges are required for full TSF + binary updates. Re-run elevated, pass -SelfElevate, or use -ModelOnly -ModelPath <new.hcpt> for non-admin live model hot-reload."
     exit 1
 }
 
-# Mode 2: Local directory / developer build update
-if (-not [string]::IsNullOrWhiteSpace($FromDir)) {
-    $ResolvedSource = (Resolve-Path $FromDir).Path
-    $InstallerScript = Join-Path $ResolvedSource "install.ps1"
-    if (-not (Test-Path $InstallerScript)) {
-        $InstallerScript = Join-Path $PSScriptRoot "install.ps1"
-    }
-    Write-Host "[Halfcut] Running lock-free side-by-side update from '$ResolvedSource'..."
-    & $InstallerScript -InstallRoot $InstallRoot -SourceDir $ResolvedSource
-    exit $LASTEXITCODE
-}
-
-# Mode 3: Online update from GitHub Releases (default when neither -ModelOnly nor -FromDir is passed)
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ApiUrl = if ($Tag -eq "latest") {
     "https://api.github.com/repos/$Repo/releases/latest"
@@ -145,7 +151,7 @@ try {
 
     $BundledInstall = Join-Path $ExtractDir "install.ps1"
     if (-not (Test-Path $BundledInstall)) {
-        $BundledInstall = Join-Path $PSScriptRoot "install.ps1"
+        $BundledInstall = Join-Path ((Resolve-Path $PSScriptRoot).ProviderPath) "install.ps1"
     }
     & $BundledInstall -InstallRoot $InstallRoot -SourceDir $ExtractDir
     Write-Host "[Halfcut] Updated to release $($Release.tag_name) cleanly without reboot."

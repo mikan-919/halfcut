@@ -9,7 +9,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+# Use .ProviderPath so UNC paths (e.g. \\wsl.localhost\...) never include the
+# 'Microsoft.PowerShell.Core\FileSystem::' PSProvider prefix in .NET APIs or Substring().
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).ProviderPath
 Push-Location $RepoRoot
 try {
     if (-not $SkipBuild) {
@@ -44,7 +46,11 @@ try {
         }
     } catch {}
 
-    $OutRoot = Join-Path $RepoRoot $OutDir
+    $OutRoot = if ([IO.Path]::IsPathRooted($OutDir)) {
+        [IO.Path]::GetFullPath($OutDir)
+    } else {
+        Join-Path $RepoRoot $OutDir
+    }
     $StageDir = Join-Path $OutRoot "halfcut-windows-x86_64"
     $StageBin = Join-Path $StageDir "bin"
     $StageModels = Join-Path $StageDir "models"
@@ -63,7 +69,11 @@ try {
         Copy-Item -Force $Src (Join-Path $StageBin $BinName)
     }
 
-    $ModelRoot = Join-Path $RepoRoot $ModelDir
+    $ModelRoot = if ([IO.Path]::IsPathRooted($ModelDir)) {
+        [IO.Path]::GetFullPath($ModelDir)
+    } else {
+        Join-Path $RepoRoot $ModelDir
+    }
     if (Test-Path $ModelRoot) {
         $HcptFiles = @(Get-ChildItem -Path $ModelRoot -Filter "*.hcpt" -File -ErrorAction SilentlyContinue)
         foreach ($M in $HcptFiles) {
@@ -78,10 +88,16 @@ try {
         Copy-Item -Force (Join-Path $PSScriptRoot $ScriptName) (Join-Path $StageDir $ScriptName)
     }
 
+    $StageDirNorm = (Resolve-Path $StageDir).ProviderPath.TrimEnd('\', '/')
     $FileHashes = @{}
-    foreach ($F in Get-ChildItem -Path $StageDir -Recurse -File) {
-        $Rel = $F.FullName.Substring($StageDir.Length + 1).Replace('\', '/')
-        $FileHashes[$Rel] = (Get-FileHash -Algorithm SHA256 -Path $F.FullName).Hash.ToLowerInvariant()
+    foreach ($F in Get-ChildItem -Path $StageDirNorm -Recurse -File) {
+        $FullNorm = $F.FullName
+        $Rel = if ($FullNorm.Length -gt ($StageDirNorm.Length + 1)) {
+            $FullNorm.Substring($StageDirNorm.Length + 1).Replace('\', '/')
+        } else {
+            $F.Name
+        }
+        $FileHashes[$Rel] = (Get-FileHash -Algorithm SHA256 -Path $FullNorm).Hash.ToLowerInvariant()
     }
 
     $Manifest = [ordered]@{
@@ -92,18 +108,21 @@ try {
         target     = $Target
         files      = $FileHashes
     }
-    $Manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $StageDir "manifest.json")
+    $Manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $StageDirNorm "manifest.json")
 
-    $ZipPath = Join-Path $OutRoot "halfcut-windows-x86_64.zip"
+    $OutRootNorm = (Resolve-Path $OutRoot).ProviderPath.TrimEnd('\', '/')
+    $ZipPath = Join-Path $OutRootNorm "halfcut-windows-x86_64.zip"
     if (Test-Path $ZipPath) {
         Remove-Item -Force $ZipPath
     }
-    Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($StageDirNorm, $ZipPath)
 
     $ZipHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
-    $SumsPath = Join-Path $OutRoot "SHA256SUMS.txt"
+    $SumsPath = Join-Path $OutRootNorm "SHA256SUMS.txt"
     "$ZipHash  halfcut-windows-x86_64.zip" | Set-Content -Encoding ASCII $SumsPath
 
+    Write-Host "[Halfcut] Staged  : $StageDirNorm"
     Write-Host "[Halfcut] Packaged: $ZipPath"
     Write-Host "[Halfcut] SHA256  : $ZipHash"
 } finally {

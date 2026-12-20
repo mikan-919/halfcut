@@ -393,7 +393,7 @@ pub struct ITfKeystrokeMgrVtbl {
     ) -> HRESULT,
     pub unadvise_key_event_sink:
         unsafe extern "system" fn(this: *mut c_void, tid: TfClientId) -> HRESULT,
-    pub _unused: [*const c_void; 11],
+    pub _unused: [*const c_void; 12],
 }
 
 #[repr(C)]

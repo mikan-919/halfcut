@@ -2,8 +2,22 @@
 //!
 //! Supports both flat `<root>\bin\halfcut_win_tsf.dll` layouts and side-by-side lock-free
 //! update slots `<root>\tsf\<version-hash>\halfcut_win_tsf.dll` -> `<root>\bin\halfcutd.exe`.
+//! Never blocks an application's GUI / TSF STA thread: `ensure_daemon_running_async` performs
+//! both the 50ms socket probe and `CreateProcessW` on a rate-limited detached worker thread.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static LAST_SPAWN_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
+const SPAWN_COOLDOWN_MS: u64 = 3_000;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Computes ordered candidate paths for `halfcutd.exe` given the TSF DLL's own path and
 /// environment variables (`HALFCUTD_BIN`, `LOCALAPPDATA`, `ProgramFiles`).
@@ -72,12 +86,39 @@ pub fn resolve_existing_daemon_binary(dll_path: Option<&Path>) -> Option<PathBuf
     .find(|p| p.is_file())
 }
 
+/// Rate-limited, zero-blocking background daemon probe & launcher safe to call from any UI thread.
+pub fn ensure_daemon_running_async(dll_path: Option<PathBuf>) {
+    let now_ms = now_epoch_ms();
+    let prev_ms = LAST_SPAWN_ATTEMPT_MS.load(Ordering::Relaxed);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < SPAWN_COOLDOWN_MS {
+        return;
+    }
+    if LAST_SPAWN_ATTEMPT_MS
+        .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::thread::Builder::new()
+            .name("halfcut-daemon-watch".to_owned())
+            .spawn(move || {
+                spawn_daemon_if_unreachable(dll_path.as_deref());
+            });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dll_path;
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub fn ensure_daemon_running(dll_path: Option<&Path>) {
+fn spawn_daemon_if_unreachable(dll_path: Option<&Path>) {
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, default_endpoint};
 
@@ -136,25 +177,15 @@ pub fn ensure_daemon_running(dll_path: Option<&Path>) {
         fn CloseHandle(h_object: HANDLE) -> BOOL;
     }
 
-    static LAST_SPAWN_ATTEMPT_SECS: AtomicU64 = AtomicU64::new(0);
-
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let prev = LAST_SPAWN_ATTEMPT_SECS.load(Ordering::Relaxed);
-    if now_secs.saturating_sub(prev) < 3 {
-        return;
-    }
-
     let endpoint = default_endpoint();
-    if let Ok(mut client) = IpcClient::connect(&endpoint)
-        && matches!(client.call(&IpcRequest::Ping), Ok(IpcResponse::Pong))
+    if let Ok(mut client) = IpcClient::connect_with_timeout(
+        &endpoint,
+        Duration::from_millis(50),
+        Some(Duration::from_millis(150)),
+    ) && matches!(client.call(&IpcRequest::Ping), Ok(IpcResponse::Pong))
     {
         return;
     }
-
-    LAST_SPAWN_ATTEMPT_SECS.store(now_secs, Ordering::Relaxed);
 
     let Some(daemon_exe) = resolve_existing_daemon_binary(dll_path) else {
         return;
@@ -224,6 +255,3 @@ pub fn ensure_daemon_running(dll_path: Option<&Path>) {
         }
     }
 }
-
-#[cfg(not(target_os = "windows"))]
-pub fn ensure_daemon_running(_dll_path: Option<&Path>) {}

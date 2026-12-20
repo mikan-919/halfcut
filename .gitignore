@@ -1,6 +1,7 @@
-# Cargo build outputs
+# Cargo & packaging build outputs
 /target/
 /tools/halfcut-datagen/target/
+/dist/
 
 # Bazel artifacts
 /bazel-*

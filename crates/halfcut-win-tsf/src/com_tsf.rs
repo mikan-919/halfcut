@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::candidate_ui::{CandidatePopupLayout, ScreenRect};
 use crate::composition::{IpcTransport, TransportBackend, TsfEditAction, TsfTipController};
-use crate::daemon_launcher::ensure_daemon_running;
+use crate::daemon_launcher::ensure_daemon_running_async;
 use crate::key_mapper::KeyModifiers;
 use crate::registry::{CLSID_HALFCUT_TIP, Guid};
 use crate::tsf_abi::*;
@@ -115,7 +115,8 @@ impl HalfcutTipService {
     }
 
     pub fn new_boxed_default() -> *mut Self {
-        Self::new_boxed_with_backend(Box::new(IpcTransport::with_default_endpoint()))
+        let transport = IpcTransport::with_default_endpoint().with_dll_path(current_dll_path());
+        Self::new_boxed_with_backend(Box::new(transport))
     }
 
     /// Inspects the most recently computed candidate popup layout (useful for cross-platform tests).
@@ -333,32 +334,30 @@ unsafe extern "system" fn tip_activate_ex(
         return E_POINTER;
     }
     let outer = this as *mut HalfcutTipService;
-    let dll_path = current_dll_path();
-    ensure_daemon_running(dll_path.as_deref());
+    // Probe / launch halfcutd.exe on a detached background worker thread so ActivateEx never
+    // blocks the host application's GUI message thread.
+    ensure_daemon_running_async(current_dll_path());
 
     let svc = unsafe { &*outer };
-    let Ok(mut guard) = svc.state.lock() else {
-        return E_FAIL;
+    let already_active = match svc.state.lock() {
+        Ok(g) => !g.thread_mgr.is_null(),
+        Err(_) => return E_FAIL,
     };
-
-    if !guard.thread_mgr.is_null() {
-        drop(guard);
+    if already_active {
         unsafe {
             let _ = tip_deactivate(this);
         }
-        guard = match svc.state.lock() {
-            Ok(g) => g,
-            Err(_) => return E_FAIL,
-        };
     }
 
+    // IMPORTANT: Never hold `svc.state.lock()` across `AdviseKeyEventSink` or `AdviseSink`.
+    // Windows `msctf.dll` synchronously calls `ITfKeyEventSink::OnSetFocus(TRUE)` on the
+    // calling thread before `AdviseKeyEventSink` returns; holding a non-reentrant `Mutex`
+    // (`SRWLOCK`) here would permanently deadlock every host application on IME switch.
     unsafe {
         com_add_ref(ptim as *mut c_void);
     }
-    guard.thread_mgr = ptim;
-    guard.tid = tid;
 
-    // Advise ITfKeyEventSink on ITfKeystrokeMgr.
+    let mut key_advised = false;
     if let Ok(ks_ptr) = unsafe { com_query_interface(ptim as *mut c_void, &IID_ITF_KEYSTROKE_MGR) }
     {
         let ks = ks_ptr as *mut ITfKeystrokeMgr;
@@ -374,11 +373,11 @@ unsafe extern "system" fn tip_activate_ex(
             com_release(ks_ptr);
         }
         if hr >= 0 {
-            guard.key_sink_advised = true;
+            key_advised = true;
         }
     }
 
-    // Advise ITfThreadFocusSink on ITfSource.
+    let mut focus_cookie: DWORD = TF_INVALID_COOKIE;
     if let Ok(src_ptr) = unsafe { com_query_interface(ptim as *mut c_void, &IID_ITF_SOURCE) } {
         let src = src_ptr as *mut ITfSource;
         let mut cookie: DWORD = TF_INVALID_COOKIE;
@@ -394,17 +393,21 @@ unsafe extern "system" fn tip_activate_ex(
             com_release(src_ptr);
         }
         if hr >= 0 {
-            guard.focus_sink_cookie = cookie;
+            focus_cookie = cookie;
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        let hinst = DLL_HINSTANCE.load(Ordering::Acquire);
-        guard.popup_window = Some(crate::candidate_ui::win32_popup::Win32CandidateWindow::new(
-            hinst,
-        ));
-    }
+    let Ok(mut guard) = svc.state.lock() else {
+        unsafe {
+            com_release(ptim as *mut c_void);
+        }
+        return E_FAIL;
+    };
+    guard.thread_mgr = ptim;
+    guard.tid = tid;
+    guard.key_sink_advised = key_advised;
+    guard.focus_sink_cookie = focus_cookie;
+    drop(guard);
 
     S_OK
 }
@@ -420,32 +423,28 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     };
 
     #[cfg(target_os = "windows")]
-    {
-        if let Some(mut win) = guard.popup_window.take() {
-            win.hide();
-        }
-    }
+    let popup = guard.popup_window.take();
     guard.last_popup_layout = None;
 
-    if !guard.composition.is_null() {
-        let comp = guard.composition;
-        guard.composition = ptr::null_mut();
+    let comp = std::mem::replace(&mut guard.composition, ptr::null_mut());
+    let ptim = std::mem::replace(&mut guard.thread_mgr, ptr::null_mut());
+    let tid = std::mem::replace(&mut guard.tid, TF_CLIENTID_NULL);
+    let cookie = std::mem::replace(&mut guard.focus_sink_cookie, TF_INVALID_COOKIE);
+    let key_advised = std::mem::replace(&mut guard.key_sink_advised, false);
+    let _ = guard.controller.abort_local_only();
+    drop(guard);
+
+    #[cfg(target_os = "windows")]
+    if let Some(mut win) = popup {
+        win.hide();
+        drop(win);
+    }
+
+    if !comp.is_null() {
         unsafe {
             com_release(comp as *mut c_void);
         }
     }
-
-    let ptim = guard.thread_mgr;
-    let tid = guard.tid;
-    let cookie = guard.focus_sink_cookie;
-    let key_advised = guard.key_sink_advised;
-
-    guard.thread_mgr = ptr::null_mut();
-    guard.tid = TF_CLIENTID_NULL;
-    guard.focus_sink_cookie = TF_INVALID_COOKIE;
-    guard.key_sink_advised = false;
-    let _ = guard.controller.on_set_focus(false);
-    drop(guard);
 
     if !ptim.is_null() {
         if cookie != TF_INVALID_COOKIE
@@ -477,16 +476,33 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
 }
 
 unsafe extern "system" fn key_sink_on_set_focus(this: *mut c_void, f_foreground: BOOL) -> HRESULT {
+    if f_foreground != 0 {
+        return S_OK;
+    }
     let outer = unsafe { HalfcutTipService::from_key_sink(this) };
     let svc = unsafe { &*outer };
-    if let Ok(mut guard) = svc.state.lock()
-        && f_foreground == 0
-    {
-        let _ = guard.controller.on_set_focus(false);
+    #[cfg(target_os = "windows")]
+    let mut popup = None;
+    if let Ok(mut guard) = svc.state.lock() {
+        if guard.controller.is_composing() {
+            let _ = guard.controller.on_set_focus(false);
+        } else {
+            let _ = guard.controller.abort_local_only();
+        }
         guard.last_popup_layout = None;
         #[cfg(target_os = "windows")]
-        if let Some(ref mut win) = guard.popup_window {
-            win.hide();
+        {
+            popup = guard.popup_window.take();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(mut win) = popup {
+        win.hide();
+        if let Ok(mut guard) = svc.state.lock()
+            && !guard.thread_mgr.is_null()
+            && guard.popup_window.is_none()
+        {
+            guard.popup_window = Some(win);
         }
     }
     S_OK
@@ -616,12 +632,28 @@ unsafe extern "system" fn focus_sink_on_set(_this: *mut c_void) -> HRESULT {
 unsafe extern "system" fn focus_sink_on_kill(this: *mut c_void) -> HRESULT {
     let outer = unsafe { HalfcutTipService::from_focus_sink(this) };
     let svc = unsafe { &*outer };
+    #[cfg(target_os = "windows")]
+    let mut popup = None;
     if let Ok(mut guard) = svc.state.lock() {
-        let _ = guard.controller.on_set_focus(false);
+        if guard.controller.is_composing() {
+            let _ = guard.controller.on_set_focus(false);
+        } else {
+            let _ = guard.controller.abort_local_only();
+        }
         guard.last_popup_layout = None;
         #[cfg(target_os = "windows")]
-        if let Some(ref mut win) = guard.popup_window {
-            win.hide();
+        {
+            popup = guard.popup_window.take();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(mut win) = popup {
+        win.hide();
+        if let Ok(mut guard) = svc.state.lock()
+            && !guard.thread_mgr.is_null()
+            && guard.popup_window.is_none()
+        {
+            guard.popup_window = Some(win);
         }
     }
     S_OK
@@ -634,19 +666,35 @@ unsafe extern "system" fn comp_sink_on_terminated(
 ) -> HRESULT {
     let outer = unsafe { HalfcutTipService::from_comp_sink(this) };
     let svc = unsafe { &*outer };
+    let mut comp_to_release: *mut ITfComposition = ptr::null_mut();
+    #[cfg(target_os = "windows")]
+    let mut popup = None;
     if let Ok(mut guard) = svc.state.lock() {
-        if !guard.composition.is_null() {
-            let comp = guard.composition;
-            guard.composition = ptr::null_mut();
-            unsafe {
-                com_release(comp as *mut c_void);
-            }
+        comp_to_release = std::mem::replace(&mut guard.composition, ptr::null_mut());
+        if guard.controller.is_composing() {
+            let _ = guard.controller.on_set_focus(false);
+        } else {
+            let _ = guard.controller.abort_local_only();
         }
-        let _ = guard.controller.on_set_focus(false);
         guard.last_popup_layout = None;
         #[cfg(target_os = "windows")]
-        if let Some(ref mut win) = guard.popup_window {
-            win.hide();
+        {
+            popup = guard.popup_window.take();
+        }
+    }
+    if !comp_to_release.is_null() {
+        unsafe {
+            com_release(comp_to_release as *mut c_void);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(mut win) = popup {
+        win.hide();
+        if let Ok(mut guard) = svc.state.lock()
+            && !guard.thread_mgr.is_null()
+            && guard.popup_window.is_none()
+        {
+            guard.popup_window = Some(win);
         }
     }
     S_OK
@@ -747,9 +795,9 @@ unsafe fn start_tsf_composition_if_needed(
     tip: *mut HalfcutTipService,
     pic: *mut ITfContext,
     ec: TfEditCookie,
-    guard: &mut TipRuntimeState,
+    active_comp: &mut *mut ITfComposition,
 ) {
-    if !guard.composition.is_null() {
+    if !(*active_comp).is_null() {
         return;
     }
     let Ok(ias_ptr) =
@@ -794,7 +842,7 @@ unsafe fn start_tsf_composition_if_needed(
             com_release(cc_ptr);
         }
         if hr_comp >= 0 && !comp.is_null() {
-            guard.composition = comp;
+            *active_comp = comp;
         }
     }
     unsafe {
@@ -869,23 +917,32 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
         Err(_) => return E_FAIL,
     };
     let svc = unsafe { &*es.tip };
-    let Ok(mut guard) = svc.state.lock() else {
-        return E_FAIL;
+
+    // Take `composition` and copy `last_caret_rect`, then immediately drop `svc.state.lock()`
+    // before issuing ANY TSF COM or Win32 window calls (`StartComposition`, `EndComposition`,
+    // `SetText`, `CreateWindowExW`, `SetWindowPos`, `ShowWindow`), which can synchronously
+    // re-enter our TSF sinks on the same thread.
+    let (mut active_comp, mut caret_rect) = match svc.state.lock() {
+        Ok(mut guard) => (
+            std::mem::replace(&mut guard.composition, ptr::null_mut()),
+            guard.last_caret_rect,
+        ),
+        Err(_) => return E_FAIL,
     };
+
+    let mut popup_change: Option<Option<CandidatePopupLayout>> = None;
 
     for action in actions {
         match action {
             TsfEditAction::StartComposition => unsafe {
-                start_tsf_composition_if_needed(es.tip, es.context, ec, &mut guard);
+                start_tsf_composition_if_needed(es.tip, es.context, ec, &mut active_comp);
             },
             TsfEditAction::UpdateCompositionText { text, .. } => unsafe {
-                start_tsf_composition_if_needed(es.tip, es.context, ec, &mut guard);
-                if !guard.composition.is_null() {
+                start_tsf_composition_if_needed(es.tip, es.context, ec, &mut active_comp);
+                if !active_comp.is_null() {
                     let mut range: *mut ITfRange = ptr::null_mut();
-                    if ((*(*guard.composition).lp_vtbl).get_range)(
-                        guard.composition as *mut c_void,
-                        &mut range,
-                    ) >= 0
+                    if ((*(*active_comp).lp_vtbl).get_range)(active_comp as *mut c_void, &mut range)
+                        >= 0
                         && !range.is_null()
                     {
                         set_range_text_and_move_caret(
@@ -893,16 +950,16 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                             ec,
                             range,
                             &text,
-                            &mut guard.last_caret_rect,
+                            &mut caret_rect,
                         );
                         com_release(range as *mut c_void);
                     }
                 }
             },
             TsfEditAction::EndCompositionCommit { text } => unsafe {
-                if !guard.composition.is_null() {
-                    let comp = guard.composition;
-                    guard.composition = ptr::null_mut();
+                if !active_comp.is_null() {
+                    let comp = active_comp;
+                    active_comp = ptr::null_mut();
                     let mut range: *mut ITfRange = ptr::null_mut();
                     if ((*(*comp).lp_vtbl).get_range)(comp as *mut c_void, &mut range) >= 0
                         && !range.is_null()
@@ -912,7 +969,7 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                             ec,
                             range,
                             &text,
-                            &mut guard.last_caret_rect,
+                            &mut caret_rect,
                         );
                         com_release(range as *mut c_void);
                     }
@@ -939,20 +996,14 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                 }
             },
             TsfEditAction::CancelComposition => unsafe {
-                if !guard.composition.is_null() {
-                    let comp = guard.composition;
-                    guard.composition = ptr::null_mut();
+                if !active_comp.is_null() {
+                    let comp = active_comp;
+                    active_comp = ptr::null_mut();
                     let mut range: *mut ITfRange = ptr::null_mut();
                     if ((*(*comp).lp_vtbl).get_range)(comp as *mut c_void, &mut range) >= 0
                         && !range.is_null()
                     {
-                        set_range_text_and_move_caret(
-                            es.context,
-                            ec,
-                            range,
-                            "",
-                            &mut guard.last_caret_rect,
-                        );
+                        set_range_text_and_move_caret(es.context, ec, range, "", &mut caret_rect);
                         com_release(range as *mut c_void);
                     }
                     let _ = ((*(*comp).lp_vtbl).end_composition)(comp as *mut c_void, ec);
@@ -970,27 +1021,73 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                     #[cfg(not(target_os = "windows"))]
                     let work_area = ScreenRect::new(0, 0, 1920, 1080);
 
-                    let layout = CandidatePopupLayout::compute(
-                        guard.last_caret_rect,
-                        work_area,
-                        &items,
-                        selected,
-                    );
-                    #[cfg(target_os = "windows")]
-                    if let (Some(win), Some(lay)) = (guard.popup_window.as_mut(), layout.as_ref()) {
-                        win.show_layout(lay);
-                    }
-                    guard.last_popup_layout = layout;
+                    let layout =
+                        CandidatePopupLayout::compute(caret_rect, work_area, &items, selected);
+                    popup_change = Some(layout);
                 } else {
-                    guard.last_popup_layout = None;
-                    #[cfg(target_os = "windows")]
-                    if let Some(ref mut win) = guard.popup_window {
-                        win.hide();
+                    popup_change = Some(None);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut popup_win = None;
+    let mut still_active = false;
+
+    if let Ok(mut guard) = svc.state.lock() {
+        guard.last_caret_rect = caret_rect;
+        if let Some(ref new_layout) = popup_change {
+            guard.last_popup_layout.clone_from(new_layout);
+        }
+        still_active = !guard.thread_mgr.is_null();
+        if still_active && guard.composition.is_null() {
+            guard.composition = active_comp;
+            active_comp = ptr::null_mut();
+        }
+        #[cfg(target_os = "windows")]
+        if popup_change.is_some() {
+            popup_win = guard.popup_window.take();
+        }
+    }
+
+    if !active_comp.is_null() {
+        unsafe {
+            com_release(active_comp as *mut c_void);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(change) = popup_change {
+        match change {
+            Some(lay) if still_active => {
+                let mut win = popup_win.unwrap_or_else(|| {
+                    let hinst = win_reg::resolve_dll_hinstance();
+                    crate::candidate_ui::win32_popup::Win32CandidateWindow::new(hinst)
+                });
+                win.show_layout(&lay);
+                if let Ok(mut guard) = svc.state.lock()
+                    && !guard.thread_mgr.is_null()
+                    && guard.popup_window.is_none()
+                {
+                    guard.popup_window = Some(win);
+                }
+            }
+            _ => {
+                if let Some(mut win) = popup_win {
+                    win.hide();
+                    if let Ok(mut guard) = svc.state.lock()
+                        && !guard.thread_mgr.is_null()
+                        && guard.popup_window.is_none()
+                    {
+                        guard.popup_window = Some(win);
                     }
                 }
             }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = still_active;
 
     S_OK
 }
@@ -1164,11 +1261,18 @@ mod win_reg {
     const DLL_PROCESS_ATTACH: DWORD = 1;
     const COINIT_APARTMENTTHREADED: DWORD = 0x2;
     const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: DWORD = 0x2;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: DWORD = 0x4;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: DWORD)
         -> DWORD;
+        fn GetModuleHandleExW(
+            dw_flags: DWORD,
+            lp_module_name: *const u16,
+            ph_module: *mut *mut c_void,
+        ) -> BOOL;
         fn DisableThreadLibraryCalls(h_lib_module: *mut c_void) -> BOOL;
     }
 
@@ -1214,8 +1318,30 @@ mod win_reg {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    pub fn resolve_dll_hinstance() -> *mut c_void {
+        let cached = DLL_HINSTANCE.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return cached;
+        }
+        let mut hmod: *mut c_void = ptr::null_mut();
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                resolve_dll_hinstance as *const () as *const u16,
+                &mut hmod,
+            )
+        };
+        if ok != 0 && !hmod.is_null() {
+            DLL_HINSTANCE.store(hmod, Ordering::Release);
+            hmod
+        } else {
+            ptr::null_mut()
+        }
+    }
+
     pub fn get_this_dll_path() -> Result<String, HRESULT> {
-        let hinst = DLL_HINSTANCE.load(Ordering::Acquire);
+        let hinst = resolve_dll_hinstance();
         let mut buf = vec![0u16; 1024];
         let len = unsafe { GetModuleFileNameW(hinst, buf.as_mut_ptr(), buf.len() as DWORD) };
         if len == 0 || (len as usize) >= buf.len() {

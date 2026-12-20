@@ -488,6 +488,9 @@ mod tests {
         composition_ended: u32,
         advised_key_sink: Option<*mut c_void>,
         advised_focus_sink: Option<*mut c_void>,
+        advised_comp_sink: Option<*mut c_void>,
+        reentrant_set_focus_calls: u32,
+        reentrant_comp_terminated_calls: u32,
     }
 
     unsafe impl Send for MockHostDoc {}
@@ -562,13 +565,25 @@ mod tests {
         this: *mut c_void,
         _tid: TfClientId,
         psink: *mut c_void,
-        _fg: BOOL,
+        fg: BOOL,
     ) -> HRESULT {
         let tm = unsafe {
             (this as *mut u8).sub(std::mem::offset_of!(FakeThreadMgr, ks_vtbl))
                 as *mut FakeThreadMgr
         };
-        unsafe { (*tm).doc.lock().unwrap().advised_key_sink = Some(psink) };
+        unsafe {
+            let mut d = (*tm).doc.lock().unwrap();
+            d.advised_key_sink = Some(psink);
+            d.reentrant_set_focus_calls += 1;
+        }
+        // Reproduce real Windows `msctf.dll` behavior: `AdviseKeyEventSink` synchronously
+        // invokes `ITfKeyEventSink::OnSetFocus(fForeground)` on the calling thread!
+        if !psink.is_null() {
+            let sink_vtbl = unsafe { &**(psink as *const *const ITfKeyEventSinkVtbl) };
+            let _ = unsafe { (sink_vtbl.on_set_focus)(psink, fg) };
+            let _ = unsafe { (sink_vtbl.on_set_focus)(psink, 0) };
+            let _ = unsafe { (sink_vtbl.on_set_focus)(psink, 1) };
+        }
         S_OK
     }
 
@@ -681,14 +696,16 @@ mod tests {
         this: *mut c_void,
         _ec: TfEditCookie,
         _range: *mut ITfRange,
-        _sink: *mut c_void,
+        sink: *mut c_void,
         pp_comp: *mut *mut ITfComposition,
     ) -> HRESULT {
         let ctx = unsafe {
             (this as *mut u8).sub(std::mem::offset_of!(FakeContext, cc_vtbl)) as *mut FakeContext
         };
         unsafe {
-            (*ctx).doc.lock().unwrap().composition_started += 1;
+            let mut d = (*ctx).doc.lock().unwrap();
+            d.composition_started += 1;
+            d.advised_comp_sink = if sink.is_null() { None } else { Some(sink) };
             *pp_comp = (&raw mut (*ctx).comp_vtbl) as *mut ITfComposition;
         }
         S_OK
@@ -707,12 +724,23 @@ mod tests {
         S_OK
     }
 
-    unsafe extern "system" fn fake_comp_end(this: *mut c_void, _ec: TfEditCookie) -> HRESULT {
+    unsafe extern "system" fn fake_comp_end(this: *mut c_void, ec: TfEditCookie) -> HRESULT {
         let ctx = unsafe {
             (this as *mut u8).sub(std::mem::offset_of!(FakeContext, comp_vtbl)) as *mut FakeContext
         };
-        unsafe {
-            (*ctx).doc.lock().unwrap().composition_ended += 1;
+        let sink = unsafe {
+            let mut d = (*ctx).doc.lock().unwrap();
+            d.composition_ended += 1;
+            d.reentrant_comp_terminated_calls += 1;
+            d.advised_comp_sink.take()
+        };
+        // Reproduce real Windows `msctf.dll` behavior: `EndComposition` can synchronously
+        // invoke `ITfCompositionSink::OnCompositionTerminated` on the calling thread!
+        if let Some(comp_sink) = sink {
+            let sink_vtbl = unsafe { &**(comp_sink as *const *const ITfCompositionSinkVtbl) };
+            let _ = unsafe {
+                (sink_vtbl.on_composition_terminated)(comp_sink, ec, this as *mut ITfComposition)
+            };
         }
         S_OK
     }
@@ -803,7 +831,7 @@ mod tests {
             },
             advise_key_event_sink: fake_ks_advise,
             unadvise_key_event_sink: fake_ks_unadvise,
-            _unused: [ptr::null(); 11],
+            _unused: [ptr::null(); 12],
         };
         static FAKE_SRC_VTBL: ITfSourceVtbl = ITfSourceVtbl {
             base: IUnknownVtbl {
@@ -1046,6 +1074,17 @@ mod tests {
             "日本語"
         );
         assert_eq!(doc.lock().unwrap().composition_ended, 1);
+        assert_eq!(doc.lock().unwrap().reentrant_set_focus_calls, 1);
+        assert_eq!(doc.lock().unwrap().reentrant_comp_terminated_calls, 1);
+
+        // Idle focus kill must NOT deadlock or send redundant IPC traffic
+        let focus_sink = doc
+            .lock()
+            .unwrap()
+            .advised_focus_sink
+            .expect("ITfThreadFocusSink should be advised");
+        let fs_vtbl = unsafe { &**(focus_sink as *const *const ITfThreadFocusSinkVtbl) };
+        assert_eq!(unsafe { (fs_vtbl.on_kill_thread_focus)(focus_sink) }, S_OK);
 
         // Deactivate & Release
         assert_eq!(

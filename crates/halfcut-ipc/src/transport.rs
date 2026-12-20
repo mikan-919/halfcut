@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use crate::{
     DEFAULT_TCP_ADDR, IpcRequest, IpcResponse, decode_response, encode_request, read_frame,
@@ -90,6 +91,52 @@ impl IpcClient {
         Ok(Self {
             stream: ClientStream::Tcp(tcp),
         })
+    }
+
+    /// Connects with bounded connect and read/write socket timeouts so interactive GUI / TSF
+    /// clients never stall an application message thread if the daemon is unreachable or sandboxed.
+    pub fn connect_with_timeout(
+        endpoint: &str,
+        connect_timeout: Duration,
+        io_timeout: Option<Duration>,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let unix_target = endpoint
+                .strip_prefix("unix://")
+                .or_else(|| endpoint.starts_with('/').then_some(endpoint));
+            if let Some(path) = unix_target {
+                let unix = UnixStream::connect(path)?;
+                unix.set_read_timeout(io_timeout)?;
+                unix.set_write_timeout(io_timeout)?;
+                return Ok(Self {
+                    stream: ClientStream::Unix(unix),
+                });
+            }
+        }
+
+        let addr_str = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
+        let mut last_err: Option<io::Error> = None;
+        for sock_addr in addr_str.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&sock_addr, connect_timeout) {
+                Ok(tcp) => {
+                    tcp.set_nodelay(true)?;
+                    tcp.set_read_timeout(io_timeout)?;
+                    tcp.set_write_timeout(io_timeout)?;
+                    return Ok(Self {
+                        stream: ClientStream::Tcp(tcp),
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no socket addresses resolved for {addr_str}"),
+            )
+        }))
     }
 
     pub fn call(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {

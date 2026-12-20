@@ -15,25 +15,6 @@ function Test-IsAdmin {
     return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-if (-not (Test-IsAdmin)) {
-    if ($SelfElevate) {
-        $ArgList = @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", "`"$PSCommandPath`"",
-            "-InstallRoot", "`"$InstallRoot`"",
-            "-SourceDir", "`"$SourceDir`""
-        )
-        if ($NoAutoStart) {
-            $ArgList += "-NoAutoStart"
-        }
-        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait
-        exit $LASTEXITCODE
-    }
-    Write-Error "Administrator privileges are required to register Halfcut TSF under HKLM and Program Files. Re-run in an elevated PowerShell or pass -SelfElevate."
-    exit 1
-}
-
 function Resolve-BinaryDir([string]$Base) {
     $Candidates = @(
         (Join-Path $Base "bin"),
@@ -43,7 +24,7 @@ function Resolve-BinaryDir([string]$Base) {
     )
     foreach ($C in $Candidates) {
         if (Test-Path (Join-Path $C "halfcut_win_tsf.dll")) {
-            return (Resolve-Path $C).Path
+            return (Resolve-Path $C).ProviderPath
         }
     }
     throw "Could not find halfcut_win_tsf.dll, halfcutd.exe, and halfcut.exe under '$Base'. Run 'cargo build --release' or 'packaging\windows\build-package.ps1' first."
@@ -52,17 +33,80 @@ function Resolve-BinaryDir([string]$Base) {
 function Resolve-ModelDir([string]$Base) {
     foreach ($C in @((Join-Path $Base "models"), (Join-Path $Base "..\..\models"))) {
         if (Test-Path $C) {
-            return (Resolve-Path $C).Path
+            return (Resolve-Path $C).ProviderPath
         }
     }
     return $null
 }
 
-$BinSrc = Resolve-BinaryDir $SourceDir
-$ModelSrc = Resolve-ModelDir $SourceDir
+$ResolvedSourceDir = (Resolve-Path $SourceDir).ProviderPath
+
+if (-not (Test-IsAdmin)) {
+    if ($SelfElevate) {
+        $SelfPath = (Resolve-Path $PSCommandPath).ProviderPath
+        $TempStage = $null
+        try {
+            # Elevated UAC sessions on Windows cannot reliably access per-user \\wsl.localhost UNC mounts.
+            # If invoked from a UNC path, stage the binaries, models, and scripts into local %TEMP% first.
+            if ($SelfPath.StartsWith("\\") -or $ResolvedSourceDir.StartsWith("\\")) {
+                $TempStage = Join-Path ([IO.Path]::GetTempPath()) ("halfcut-elevate-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+                $TempBin = Join-Path $TempStage "bin"
+                $TempModels = Join-Path $TempStage "models"
+                New-Item -ItemType Directory -Force -Path $TempBin | Out-Null
+                New-Item -ItemType Directory -Force -Path $TempModels | Out-Null
+
+                $PreBin = Resolve-BinaryDir $ResolvedSourceDir
+                foreach ($B in @("halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
+                    Copy-Item -Force (Join-Path $PreBin $B) (Join-Path $TempBin $B)
+                }
+                $PreModels = Resolve-ModelDir $ResolvedSourceDir
+                if ($PreModels) {
+                    foreach ($M in Get-ChildItem -Path $PreModels -Filter "*.hcpt" -File -ErrorAction SilentlyContinue) {
+                        Copy-Item -Force $M.FullName (Join-Path $TempModels $M.Name)
+                    }
+                }
+                $ScriptDir = (Resolve-Path $PSScriptRoot).ProviderPath
+                foreach ($S in @("install.ps1", "update.ps1", "uninstall.ps1")) {
+                    $SP = Join-Path $ScriptDir $S
+                    if (Test-Path $SP) {
+                        Copy-Item -Force $SP (Join-Path $TempStage $S)
+                    }
+                }
+                $ManifestSrc = Join-Path $ResolvedSourceDir "manifest.json"
+                if (Test-Path $ManifestSrc) {
+                    Copy-Item -Force $ManifestSrc (Join-Path $TempStage "manifest.json")
+                }
+                $SelfPath = Join-Path $TempStage "install.ps1"
+                $ResolvedSourceDir = $TempStage
+            }
+
+            $ArgList = @(
+                "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-File", "`"$SelfPath`"",
+                "-InstallRoot", "`"$InstallRoot`"",
+                "-SourceDir", "`"$ResolvedSourceDir`""
+            )
+            if ($NoAutoStart) {
+                $ArgList += "-NoAutoStart"
+            }
+            $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait -PassThru
+            exit $ElevatedProc.ExitCode
+        } finally {
+            if ($TempStage -and (Test-Path $TempStage)) {
+                Remove-Item -Recurse -Force $TempStage -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    Write-Error "Administrator privileges are required to register Halfcut TSF under HKLM and Program Files. Re-run in an elevated PowerShell or pass -SelfElevate."
+    exit 1
+}
+
+$BinSrc = Resolve-BinaryDir $ResolvedSourceDir
+$ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
 $Version = "0.1.0"
-$ManifestFile = Join-Path $SourceDir "manifest.json"
+$ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
         $M = Get-Content -Raw $ManifestFile | ConvertFrom-Json
@@ -97,8 +141,9 @@ Copy-Item -Force (Join-Path $BinSrc "halfcutd.exe") (Join-Path $DestBin "halfcut
 Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.exe")
 Copy-Item -Force $DllSrc $DestDll
 
+$ScriptRootPath = (Resolve-Path $PSScriptRoot).ProviderPath
 foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1")) {
-    $HSrc = Join-Path $PSScriptRoot $Helper
+    $HSrc = Join-Path $ScriptRootPath $Helper
     if (Test-Path $HSrc) {
         Copy-Item -Force $HSrc (Join-Path $InstallRoot $Helper)
     }
