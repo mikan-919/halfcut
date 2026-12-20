@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, WireImeView};
 
 use crate::daemon_launcher::ensure_daemon_running_async;
-use crate::key_mapper::{KeyAction, KeyContext, KeyModifiers, map_vk_to_key};
+use crate::key_mapper::{KeyAction, KeyContext, KeyModifiers, map_vk_with_char};
 
 const TSF_CONNECT_TIMEOUT: Duration = Duration::from_millis(40);
 const TSF_IO_TIMEOUT: Duration = Duration::from_millis(600);
@@ -224,7 +224,17 @@ impl<B: TransportBackend> TsfTipController<B> {
     ///
     /// Strictly read-only peek: never mutates controller state or sends IPC requests.
     pub fn on_test_key_down(&self, vk: u16, mods: KeyModifiers) -> bool {
-        map_vk_to_key(vk, mods, self.key_context()).should_eat()
+        self.on_test_key_down_with_char(vk, mods, None)
+    }
+
+    /// Layout-aware `ITfKeyEventSink::OnTestKeyDown` accepting an optional Win32 `ToUnicode` character.
+    pub fn on_test_key_down_with_char(
+        &self,
+        vk: u16,
+        mods: KeyModifiers,
+        translated_char: Option<char>,
+    ) -> bool {
+        map_vk_with_char(vk, mods, translated_char, self.key_context()).should_eat()
     }
 
     /// TSF `ITfKeyEventSink::OnKeyDown`.
@@ -234,7 +244,17 @@ impl<B: TransportBackend> TsfTipController<B> {
     /// any active composition and returns `eat == false` so the host application never crashes
     /// or locks up.
     pub fn on_key_down(&mut self, vk: u16, mods: KeyModifiers) -> (bool, Vec<TsfEditAction>) {
-        match map_vk_to_key(vk, mods, self.key_context()) {
+        self.on_key_down_with_char(vk, mods, None)
+    }
+
+    /// Layout-aware `ITfKeyEventSink::OnKeyDown` accepting an optional Win32 `ToUnicode` character.
+    pub fn on_key_down_with_char(
+        &mut self,
+        vk: u16,
+        mods: KeyModifiers,
+        translated_char: Option<char>,
+    ) -> (bool, Vec<TsfEditAction>) {
+        match map_vk_with_char(vk, mods, translated_char, self.key_context()) {
             KeyAction::ToggleIme => {
                 let enabling = !self.ime_enabled;
                 self.ime_enabled = enabling;

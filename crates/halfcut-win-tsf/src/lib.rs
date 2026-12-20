@@ -19,8 +19,10 @@ pub use key_mapper::{
     KeyAction, KeyContext, KeyModifiers, VK_0, VK_1, VK_9, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL,
     VK_CONVERT, VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_KANA, VK_KANJI,
     VK_MENU, VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_COMMA, VK_OEM_COPY, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP, VK_Z, is_ime_toggle, map_vk_to_key, map_vk_to_wire_key,
+    VK_OEM_8, VK_OEM_102, VK_OEM_ATTN, VK_OEM_AUTO, VK_OEM_COMMA, VK_OEM_COPY, VK_OEM_ENLW,
+    VK_OEM_FINISH, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP, VK_Z, is_hankaku_zenkaku_vk, is_ime_toggle, is_printable_vk_candidate, map_vk_to_key,
+    map_vk_to_wire_key, map_vk_with_char,
 };
 pub use registry::{
     ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD,
@@ -192,6 +194,78 @@ mod tests {
         assert_eq!(
             map_vk_to_key(VK_OEM_1, KeyModifiers::ctrl(), comp),
             KeyAction::Handle(WireKey::F10)
+        );
+        // Japanese JIS 106/109 ';' key is VK_OEM_PLUS (0xBB) — Ctrl+; must trigger F10 too!
+        assert_eq!(
+            map_vk_to_key(VK_OEM_PLUS, KeyModifiers::ctrl(), comp),
+            KeyAction::Handle(WireKey::F10)
+        );
+        // Ctrl + Shift + ';' on both US (VK_OEM_1) and JIS (VK_OEM_PLUS) triggers 1-stroke CommitAscii!
+        let ctrl_shift = KeyModifiers {
+            shift: true,
+            ctrl: true,
+            ..KeyModifiers::none()
+        };
+        assert_eq!(
+            map_vk_to_key(VK_OEM_1, ctrl_shift, comp),
+            KeyAction::Handle(WireKey::CommitAscii)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_OEM_PLUS, ctrl_shift, comp),
+            KeyAction::Handle(WireKey::CommitAscii)
+        );
+        // JIS dedicated 半角/全角 (VK_OEM_AUTO / VK_OEM_ENLW), 英数 (VK_OEM_ATTN), カタカナ (VK_OEM_FINISH)
+        assert_eq!(
+            map_vk_to_key(VK_OEM_AUTO, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::TogglePreeditLang)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_OEM_ENLW, KeyModifiers::none(), idle),
+            KeyAction::ToggleIme
+        );
+        assert_eq!(
+            map_vk_to_key(VK_OEM_ATTN, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::F10)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_OEM_ATTN, KeyModifiers::none(), idle),
+            KeyAction::SetImeEnabled(false)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_OEM_FINISH, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::F7)
+        );
+        // Layout-aware ToUnicode override (JIS Shift+2 = '"', VK_OEM_PLUS = ';', VK_OEM_1 = ':', Shift+VK_OEM_102 = '_')
+        assert_eq!(
+            map_vk_with_char(VK_0 + 2, KeyModifiers::shift(), Some('"'), idle),
+            KeyAction::Handle(WireKey::Char('"'))
+        );
+        assert_eq!(
+            map_vk_with_char(VK_OEM_PLUS, KeyModifiers::none(), Some(';'), idle),
+            KeyAction::Handle(WireKey::Char(';'))
+        );
+        assert_eq!(
+            map_vk_with_char(VK_OEM_1, KeyModifiers::none(), Some(':'), idle),
+            KeyAction::Handle(WireKey::Char(':'))
+        );
+        assert_eq!(
+            map_vk_with_char(VK_OEM_102, KeyModifiers::shift(), Some('_'), idle),
+            KeyAction::Handle(WireKey::Char('_'))
+        );
+        // Candidate selection digits 1..9 must still take precedence over ToUnicode '1'..'9'!
+        let selecting = KeyContext {
+            ime_enabled: true,
+            composing: true,
+            selecting: true,
+        };
+        assert_eq!(
+            map_vk_with_char(VK_1, KeyModifiers::none(), Some('1'), selecting),
+            KeyAction::Handle(WireKey::Select(0))
+        );
+        // ITfInputProcessorProfilesVtbl must preserve its exact 21-slot MSCTF ABI size.
+        assert_eq!(
+            std::mem::size_of::<ITfInputProcessorProfilesVtbl>(),
+            21 * std::mem::size_of::<*const c_void>()
         );
         assert_eq!(
             map_vk_to_key(VK_F11, KeyModifiers::none(), comp),

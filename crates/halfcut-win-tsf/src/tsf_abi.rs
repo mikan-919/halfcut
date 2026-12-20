@@ -567,7 +567,27 @@ pub struct ITfInputProcessorProfilesVtbl {
         langid: WORD,
         guid_profile: *const Guid,
     ) -> HRESULT,
-    pub _unused_mid: [*const c_void; 10],
+    pub enum_input_processor_info: *const c_void,
+    pub get_default_language_profile: *const c_void,
+    pub set_default_language_profile: unsafe extern "system" fn(
+        this: *mut c_void,
+        langid: WORD,
+        rclsid: *const Guid,
+        guid_profiles: *const Guid,
+    ) -> HRESULT,
+    pub activate_language_profile: unsafe extern "system" fn(
+        this: *mut c_void,
+        rclsid: *const Guid,
+        langid: WORD,
+        guid_profiles: *const Guid,
+    ) -> HRESULT,
+    pub get_active_language_profile: unsafe extern "system" fn(
+        this: *mut c_void,
+        rclsid: *const Guid,
+        plangid: *mut WORD,
+        pguid_profile: *mut Guid,
+    ) -> HRESULT,
+    pub _unused_mid: [*const c_void; 5],
     pub enable_language_profile: unsafe extern "system" fn(
         this: *mut c_void,
         rclsid: *const Guid,

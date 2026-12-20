@@ -33,17 +33,90 @@ pub fn active_dll_ref_count() -> u32 {
 fn query_keyboard_modifiers() -> KeyModifiers {
     #[cfg(target_os = "windows")]
     {
+        use crate::key_mapper::{VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT};
         #[link(name = "user32")]
         unsafe extern "system" {
-            fn GetKeyboardState(lp_key_state: *mut u8) -> BOOL;
+            fn GetKeyState(n_virt_key: i32) -> i16;
         }
-        let mut state = [0u8; 256];
-        let ok = unsafe { GetKeyboardState(state.as_mut_ptr()) };
-        if ok != 0 {
-            return KeyModifiers::from_keyboard_state(&state);
+        KeyModifiers {
+            shift: unsafe { GetKeyState(VK_SHIFT as i32) } < 0,
+            ctrl: unsafe { GetKeyState(VK_CONTROL as i32) } < 0,
+            alt: unsafe { GetKeyState(VK_MENU as i32) } < 0,
+            caps_lock: (unsafe { GetKeyState(VK_CAPITAL as i32) } & 1) != 0,
         }
     }
-    KeyModifiers::none()
+    #[cfg(not(target_os = "windows"))]
+    {
+        KeyModifiers::none()
+    }
+}
+
+fn translate_vk_to_ascii_char(vk: u16, lparam: LPARAM, mods: KeyModifiers) -> Option<char> {
+    #[cfg(target_os = "windows")]
+    {
+        use crate::key_mapper::{VK_CAPITAL, VK_SHIFT, is_printable_vk_candidate};
+        if mods.ctrl || mods.alt || !is_printable_vk_candidate(vk) {
+            return None;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+            fn ToUnicode(
+                w_virt_key: u32,
+                w_scan_code: u32,
+                lp_key_state: *const u8,
+                pwsz_buff: *mut u16,
+                cch_buff: i32,
+                w_flags: u32,
+            ) -> i32;
+        }
+        const MAPVK_VK_TO_VSC: u32 = 0;
+        const DONT_CHANGE_KERNEL_KEYBOARD_STATE: u32 = 0x0004;
+
+        let raw_scan = ((lparam as usize) >> 16) & 0xFF;
+        let scan_code = if raw_scan != 0 {
+            raw_scan as u32
+        } else {
+            unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) }
+        };
+
+        // Synthesize a clean modifier state containing ONLY Shift and CapsLock so a stale
+        // VK_KANA lock bit on Japanese Windows can never emit Half-width Katakana.
+        let mut key_state = [0u8; 256];
+        if mods.shift {
+            key_state[VK_SHIFT as usize] = 0x80;
+        }
+        if mods.caps_lock {
+            key_state[VK_CAPITAL as usize] = 0x01;
+        }
+
+        let mut utf16_buf = [0u16; 4];
+        let count = unsafe {
+            ToUnicode(
+                vk as u32,
+                scan_code,
+                key_state.as_ptr(),
+                utf16_buf.as_mut_ptr(),
+                utf16_buf.len() as i32,
+                DONT_CHANGE_KERNEL_KEYBOARD_STATE,
+            )
+        };
+        if count == 1 {
+            let code = utf16_buf[0];
+            if code == 0x00A5 {
+                return Some('\\');
+            }
+            if (0x21..=0x7E).contains(&code) {
+                return Some((code as u8) as char);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (vk, lparam, mods);
+        None
+    }
 }
 
 pub fn current_dll_path() -> Option<PathBuf> {
@@ -512,7 +585,7 @@ unsafe extern "system" fn key_sink_on_test_key_down(
     this: *mut c_void,
     _pic: *mut ITfContext,
     wparam: WPARAM,
-    _lparam: LPARAM,
+    lparam: LPARAM,
     pf_eaten: *mut BOOL,
 ) -> HRESULT {
     if pf_eaten.is_null() {
@@ -522,10 +595,11 @@ unsafe extern "system" fn key_sink_on_test_key_down(
     let svc = unsafe { &*outer };
     let vk = (wparam & 0xFFFF) as u16;
     let mods = query_keyboard_modifiers();
+    let ch = translate_vk_to_ascii_char(vk, lparam, mods);
     let eat = svc
         .state
         .lock()
-        .map(|g| g.controller.on_test_key_down(vk, mods))
+        .map(|g| g.controller.on_test_key_down_with_char(vk, mods, ch))
         .unwrap_or(false);
     unsafe {
         *pf_eaten = if eat { 1 } else { 0 };
@@ -553,7 +627,7 @@ unsafe extern "system" fn key_sink_on_key_down(
     this: *mut c_void,
     pic: *mut ITfContext,
     wparam: WPARAM,
-    _lparam: LPARAM,
+    lparam: LPARAM,
     pf_eaten: *mut BOOL,
 ) -> HRESULT {
     if pf_eaten.is_null() {
@@ -563,10 +637,11 @@ unsafe extern "system" fn key_sink_on_key_down(
     let svc = unsafe { &*outer };
     let vk = (wparam & 0xFFFF) as u16;
     let mods = query_keyboard_modifiers();
+    let ch = translate_vk_to_ascii_char(vk, lparam, mods);
 
     let (eat, actions, tid) = match svc.state.lock() {
         Ok(mut g) => {
-            let (e, a) = g.controller.on_key_down(vk, mods);
+            let (e, a) = g.controller.on_key_down_with_char(vk, mods, ch);
             (e, a, g.tid)
         }
         Err(_) => (false, Vec::new(), TF_CLIENTID_NULL),
@@ -1519,6 +1594,12 @@ mod win_reg {
                     &GUID_HALFCUT_PROFILE,
                     1,
                 );
+                let _ = ((*(*prof).lp_vtbl).activate_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                );
                 com_release(prof_ptr);
             }
         }
@@ -1678,6 +1759,90 @@ mod win_reg {
         S_OK
     }
 
+    fn refresh_user_tsf_profile() {
+        let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+
+        let mut prof_ptr: *mut c_void = ptr::null_mut();
+        if unsafe {
+            CoCreateInstance(
+                &CLSID_TF_INPUT_PROCESSOR_PROFILES,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_INPUT_PROCESSOR_PROFILES,
+                &mut prof_ptr,
+            )
+        } >= 0
+            && !prof_ptr.is_null()
+        {
+            let prof = prof_ptr as *mut ITfInputProcessorProfiles;
+            unsafe {
+                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    0,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    1,
+                );
+                let _ = ((*(*prof).lp_vtbl).enable_language_profile_by_default)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    1,
+                );
+                let _ = ((*(*prof).lp_vtbl).activate_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                );
+                com_release(prof_ptr);
+            }
+        }
+
+        if should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    /// Invoked via `regsvr32.exe /s /n /i:refresh halfcut_win_tsf.dll` in the non-elevated
+    /// interactive user desktop session after an update so MSCTF cycles the active language profile.
+    ///
+    /// # Safety
+    /// If non-null, `psz_cmd_line` must point to a NUL-terminated UTF-16 command string.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn DllInstall(b_install: BOOL, psz_cmd_line: *const u16) -> HRESULT {
+        let mut cmd = String::new();
+        if !psz_cmd_line.is_null() {
+            let mut len = 0usize;
+            while len < 256 && unsafe { *psz_cmd_line.add(len) } != 0 {
+                len += 1;
+            }
+            cmd =
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(psz_cmd_line, len) });
+        }
+        if b_install != 0 && cmd.trim().eq_ignore_ascii_case("refresh") {
+            refresh_user_tsf_profile();
+            return S_OK;
+        }
+        if b_install != 0 {
+            DllRegisterServer()
+        } else {
+            DllUnregisterServer()
+        }
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn DllUnregisterServer() -> HRESULT {
         unregister_with_msctf();
@@ -1696,5 +1861,5 @@ mod win_reg {
 
 #[cfg(target_os = "windows")]
 pub use win_reg::{
-    DllCanUnloadNow, DllGetClassObject, DllMain, DllRegisterServer, DllUnregisterServer,
+    DllCanUnloadNow, DllGetClassObject, DllInstall, DllMain, DllRegisterServer, DllUnregisterServer,
 };

@@ -69,6 +69,36 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
     if (-not $StatusOk) {
         Write-Warning "halfcutd started in the system tray; status check will become available once model finishes loading."
     }
+
+    # Refresh MSCTF language profile inside the interactive user desktop session so active apps
+    # deactivate old TIP instances, and detect any open apps still caching an older TSF DLL slot.
+    $SlotTxt = Join-Path $Root "current_slot.txt"
+    if (Test-Path $SlotTxt) {
+        $ActiveSlot = (Get-Content -Raw $SlotTxt).Trim()
+        $ActiveDll = Join-Path $Root "tsf\$ActiveSlot\halfcut_win_tsf.dll"
+        if (Test-Path $ActiveDll) {
+            try {
+                Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/n", "/i:refresh", "`"$ActiveDll`"") -Wait | Out-Null
+            } catch {}
+        }
+        $StaleApps = @()
+        foreach ($P in Get-Process -ErrorAction SilentlyContinue) {
+            try {
+                foreach ($Mod in $P.Modules) {
+                    if ($Mod.ModuleName -ieq "halfcut_win_tsf.dll" -and $Mod.FileName -notlike "*\$ActiveSlot\*") {
+                        $StaleApps += $P.ProcessName
+                        break
+                    }
+                }
+            } catch {}
+        }
+        $UniqueStale = @($StaleApps | Sort-Object -Unique)
+        if ($UniqueStale.Count -gt 0) {
+            Write-Host "[Halfcut] Note: Already-open apps still holding an older TSF DLL in memory: $($UniqueStale -join ', ')."
+            Write-Host "[Halfcut]       Press Win + Space twice (switch IME away & back) or reopen the app once to activate slot $ActiveSlot."
+        }
+    }
+
     Write-Host "[Halfcut] halfcutd is now running in the Windows System Tray (press Win + Space to select 'Halfcut Japanese IME')."
 }
 
@@ -145,7 +175,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.4"
+$Version = "0.1.5"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
