@@ -18,8 +18,88 @@ use crate::candidate_ui::{CandidatePopupLayout, ScreenRect};
 use crate::composition::{IpcTransport, TransportBackend, TsfEditAction, TsfTipController};
 use crate::daemon_launcher::ensure_daemon_running_async;
 use crate::key_mapper::KeyModifiers;
-use crate::registry::{CLSID_HALFCUT_TIP, Guid};
+use crate::registry::{
+    CLSID_HALFCUT_TIP, GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F10,
+    GUID_PRESERVED_KEY_KANJI, GUID_PRESERVED_KEY_SHIFT_F10, Guid,
+};
 use crate::tsf_abi::*;
+
+struct PreservedKeySpec {
+    guid: Guid,
+    prekey: TF_PRESERVEDKEY,
+    desc: &'static [u16],
+}
+
+const DESC_F10: &[u16] = &[b'F' as u16, b'1' as u16, b'0' as u16];
+const DESC_SHIFT_F10: &[u16] = &[
+    b'S' as u16,
+    b'h' as u16,
+    b'i' as u16,
+    b'f' as u16,
+    b't' as u16,
+    b'+' as u16,
+    b'F' as u16,
+    b'1' as u16,
+    b'0' as u16,
+];
+const DESC_ONOFF: &[u16] = &[
+    b'O' as u16,
+    b'n' as u16,
+    b'O' as u16,
+    b'f' as u16,
+    b'f' as u16,
+];
+
+const PRESERVED_KEY_SPECS: &[PreservedKeySpec] = &[
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_F10,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F10 as u32,
+            uModifiers: 0,
+        },
+        desc: DESC_F10,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_SHIFT_F10,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F10 as u32,
+            uModifiers: TF_MOD_SHIFT,
+        },
+        desc: DESC_SHIFT_F10,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_ALT_TILDE,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_OEM_3 as u32,
+            uModifiers: TF_MOD_ALT,
+        },
+        desc: DESC_ONOFF,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_KANJI,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_KANJI as u32,
+            uModifiers: TF_MOD_IGNORE_ALL_MODIFIER,
+        },
+        desc: DESC_ONOFF,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_KANJI,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_OEM_AUTO as u32,
+            uModifiers: TF_MOD_IGNORE_ALL_MODIFIER,
+        },
+        desc: DESC_ONOFF,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_KANJI,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_OEM_ENLW as u32,
+            uModifiers: TF_MOD_IGNORE_ALL_MODIFIER,
+        },
+        desc: DESC_ONOFF,
+    },
+];
 
 pub static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "windows")]
@@ -442,11 +522,23 @@ unsafe extern "system" fn tip_activate_ex(
                 1,
             )
         };
-        unsafe {
-            com_release(ks_ptr);
-        }
         if hr >= 0 {
             key_advised = true;
+            for spec in PRESERVED_KEY_SPECS {
+                let _ = unsafe {
+                    ((*(*ks).lp_vtbl).preserve_key)(
+                        ks_ptr,
+                        tid,
+                        &spec.guid,
+                        &spec.prekey,
+                        spec.desc.as_ptr(),
+                        spec.desc.len() as ULONG,
+                    )
+                };
+            }
+        }
+        unsafe {
+            com_release(ks_ptr);
         }
     }
 
@@ -536,6 +628,9 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
         {
             let ks = ks_ptr as *mut ITfKeystrokeMgr;
             unsafe {
+                for spec in PRESERVED_KEY_SPECS {
+                    let _ = ((*(*ks).lp_vtbl).unpreserve_key)(ks_ptr, &spec.guid, &spec.prekey);
+                }
                 let _ = ((*(*ks).lp_vtbl).unadvise_key_event_sink)(ks_ptr, tid);
                 com_release(ks_ptr);
             }
@@ -623,11 +718,12 @@ unsafe extern "system" fn key_sink_on_test_key_up(
     S_OK
 }
 
-unsafe extern "system" fn key_sink_on_key_down(
+unsafe fn dispatch_key_down_with_mods(
     this: *mut c_void,
     pic: *mut ITfContext,
-    wparam: WPARAM,
+    vk: u16,
     lparam: LPARAM,
+    mods: KeyModifiers,
     pf_eaten: *mut BOOL,
 ) -> HRESULT {
     if pf_eaten.is_null() {
@@ -635,8 +731,6 @@ unsafe extern "system" fn key_sink_on_key_down(
     }
     let outer = unsafe { HalfcutTipService::from_key_sink(this) };
     let svc = unsafe { &*outer };
-    let vk = (wparam & 0xFFFF) as u16;
-    let mods = query_keyboard_modifiers();
     let ch = translate_vk_to_ascii_char(vk, lparam, mods);
 
     let (eat, actions, tid) = match svc.state.lock() {
@@ -669,6 +763,18 @@ unsafe extern "system" fn key_sink_on_key_down(
     S_OK
 }
 
+unsafe extern "system" fn key_sink_on_key_down(
+    this: *mut c_void,
+    pic: *mut ITfContext,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    pf_eaten: *mut BOOL,
+) -> HRESULT {
+    let vk = (wparam & 0xFFFF) as u16;
+    let mods = query_keyboard_modifiers();
+    unsafe { dispatch_key_down_with_mods(this, pic, vk, lparam, mods, pf_eaten) }
+}
+
 unsafe extern "system" fn key_sink_on_key_up(
     _this: *mut c_void,
     _pic: *mut ITfContext,
@@ -685,10 +791,32 @@ unsafe extern "system" fn key_sink_on_key_up(
     S_OK
 }
 
+#[cfg(target_os = "windows")]
+fn forward_unhandled_f10_syskeydown() {
+    use crate::key_mapper::{VK_F10, VK_MENU};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetFocus() -> *mut c_void;
+        fn GetKeyState(n_virt_key: i32) -> i16;
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+        fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: WPARAM, l_param: LPARAM) -> BOOL;
+    }
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    let hwnd = unsafe { GetFocus() };
+    if !hwnd.is_null() {
+        let alt_down = usize::from(unsafe { GetKeyState(VK_MENU as i32) } < 0);
+        let scan = unsafe { MapVirtualKeyW(VK_F10 as u32, 0) } as usize;
+        let lparam = ((alt_down << 29) | (scan << 16) | 1) as LPARAM;
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_SYSKEYDOWN, VK_F10 as WPARAM, lparam);
+        }
+    }
+}
+
 unsafe extern "system" fn key_sink_on_preserved_key(
-    _this: *mut c_void,
-    _pic: *mut ITfContext,
-    _rguid: *const Guid,
+    this: *mut c_void,
+    pic: *mut ITfContext,
+    rguid: *const Guid,
     pf_eaten: *mut BOOL,
 ) -> HRESULT {
     if pf_eaten.is_null() {
@@ -697,7 +825,29 @@ unsafe extern "system" fn key_sink_on_preserved_key(
     unsafe {
         *pf_eaten = 0;
     }
-    S_OK
+    if this.is_null() || rguid.is_null() {
+        return E_POINTER;
+    }
+    let guid = unsafe { *rguid };
+    let (vk, mods) = if guid == GUID_PRESERVED_KEY_F10 {
+        (crate::key_mapper::VK_F10, KeyModifiers::none())
+    } else if guid == GUID_PRESERVED_KEY_SHIFT_F10 {
+        (crate::key_mapper::VK_F10, KeyModifiers::shift())
+    } else if guid == GUID_PRESERVED_KEY_ALT_TILDE {
+        (crate::key_mapper::VK_OEM_3, KeyModifiers::alt())
+    } else if guid == GUID_PRESERVED_KEY_KANJI {
+        (crate::key_mapper::VK_KANJI, KeyModifiers::none())
+    } else {
+        return S_OK;
+    };
+
+    let hr = unsafe { dispatch_key_down_with_mods(this, pic, vk, 0, mods, pf_eaten) };
+
+    #[cfg(target_os = "windows")]
+    if unsafe { *pf_eaten } == 0 && vk == crate::key_mapper::VK_F10 {
+        forward_unhandled_f10_syskeydown();
+    }
+    hr
 }
 
 unsafe extern "system" fn focus_sink_on_set(_this: *mut c_void) -> HRESULT {
@@ -1548,12 +1698,132 @@ mod win_reg {
         Ok(())
     }
 
+    fn purge_clsid_in_current_context(
+        cat_ptr: *mut c_void,
+        prof_ptr: *mut c_void,
+        mgr_ptr: *mut c_void,
+        target_clsid: &Guid,
+    ) {
+        if !cat_ptr.is_null() {
+            let cat_mgr = cat_ptr as *mut ITfCategoryMgr;
+            for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
+                unsafe {
+                    let _ = ((*(*cat_mgr).lp_vtbl).unregister_category)(
+                        cat_ptr,
+                        target_clsid,
+                        cat_guid,
+                        target_clsid,
+                    );
+                }
+            }
+        }
+        if !mgr_ptr.is_null() {
+            let mgr = mgr_ptr as *mut ITfInputProcessorProfileMgr;
+            unsafe {
+                let _ = ((*(*mgr).lp_vtbl).deactivate_profile)(
+                    mgr_ptr,
+                    TF_PROFILETYPE_INPUTPROCESSOR,
+                    HALFCUT_LANGID_JA_JP,
+                    target_clsid,
+                    &GUID_HALFCUT_PROFILE,
+                    ptr::null_mut(),
+                    TF_IPPMF_FORSESSION | TF_IPPMF_DISABLEPROFILE,
+                );
+            }
+        }
+        if !prof_ptr.is_null() {
+            let prof = prof_ptr as *mut ITfInputProcessorProfiles;
+            unsafe {
+                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
+                    prof_ptr,
+                    target_clsid,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    0,
+                );
+                let _ = ((*(*prof).lp_vtbl).remove_language_profile)(
+                    prof_ptr,
+                    target_clsid,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                );
+                let _ = ((*(*prof).lp_vtbl).unregister)(prof_ptr, target_clsid);
+            }
+        }
+
+        let clsid_str = target_clsid.to_windows_guid_string();
+        let tip_key = to_wide_null(&format!("Software\\Microsoft\\CTF\\TIP\\{clsid_str}"));
+        let clsid_key = to_wide_null(&format!("Software\\Classes\\CLSID\\{clsid_str}"));
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            unsafe {
+                RegDeleteTreeW(hive, tip_key.as_ptr());
+                RegDeleteTreeW(hive, clsid_key.as_ptr());
+            }
+        }
+    }
+
+    fn activate_current_profile_session_wide(prof_ptr: *mut c_void) {
+        if prof_ptr.is_null() {
+            return;
+        }
+        let prof = prof_ptr as *mut ITfInputProcessorProfiles;
+        unsafe {
+            let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
+                prof_ptr,
+                &CLSID_HALFCUT_TIP,
+                HALFCUT_LANGID_JA_JP,
+                &GUID_HALFCUT_PROFILE,
+                1,
+            );
+            let _ = ((*(*prof).lp_vtbl).enable_language_profile_by_default)(
+                prof_ptr,
+                &CLSID_HALFCUT_TIP,
+                HALFCUT_LANGID_JA_JP,
+                &GUID_HALFCUT_PROFILE,
+                1,
+            );
+            let _ = ((*(*prof).lp_vtbl).activate_language_profile)(
+                prof_ptr,
+                &CLSID_HALFCUT_TIP,
+                HALFCUT_LANGID_JA_JP,
+                &GUID_HALFCUT_PROFILE,
+            );
+        }
+        if let Ok(mgr_ptr) =
+            unsafe { com_query_interface(prof_ptr, &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR) }
+        {
+            let mgr = mgr_ptr as *mut ITfInputProcessorProfileMgr;
+            unsafe {
+                let _ = ((*(*mgr).lp_vtbl).activate_profile)(
+                    mgr_ptr,
+                    TF_PROFILETYPE_INPUTPROCESSOR,
+                    HALFCUT_LANGID_JA_JP,
+                    &CLSID_HALFCUT_TIP,
+                    &GUID_HALFCUT_PROFILE,
+                    ptr::null_mut(),
+                    TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE,
+                );
+                com_release(mgr_ptr);
+            }
+        }
+    }
+
     fn register_with_msctf(dll_path: &str) {
         let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
         let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
 
+        let mut cat_ptr: *mut c_void = ptr::null_mut();
+        let _ = unsafe {
+            CoCreateInstance(
+                &CLSID_TF_CATEGORY_MGR,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_CATEGORY_MGR,
+                &mut cat_ptr,
+            )
+        };
         let mut prof_ptr: *mut c_void = ptr::null_mut();
-        if unsafe {
+        let _ = unsafe {
             CoCreateInstance(
                 &CLSID_TF_INPUT_PROCESSOR_PROFILES,
                 ptr::null_mut(),
@@ -1561,9 +1831,19 @@ mod win_reg {
                 &IID_ITF_INPUT_PROCESSOR_PROFILES,
                 &mut prof_ptr,
             )
-        } >= 0
-            && !prof_ptr.is_null()
-        {
+        };
+        let mgr_ptr = if !prof_ptr.is_null() {
+            unsafe { com_query_interface(prof_ptr, &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR) }
+                .unwrap_or(ptr::null_mut())
+        } else {
+            ptr::null_mut()
+        };
+
+        for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
+            purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid);
+        }
+
+        if !prof_ptr.is_null() {
             let prof = prof_ptr as *mut ITfInputProcessorProfiles;
             let desc_w: Vec<u16> = HALFCUT_TIP_NAME.encode_utf16().collect();
             let dll_w: Vec<u16> = dll_path.encode_utf16().collect();
@@ -1580,42 +1860,10 @@ mod win_reg {
                     dll_w.len() as ULONG,
                     0,
                 );
-                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                    1,
-                );
-                let _ = ((*(*prof).lp_vtbl).enable_language_profile_by_default)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                    1,
-                );
-                let _ = ((*(*prof).lp_vtbl).activate_language_profile)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                );
-                com_release(prof_ptr);
             }
         }
 
-        let mut cat_ptr: *mut c_void = ptr::null_mut();
-        if unsafe {
-            CoCreateInstance(
-                &CLSID_TF_CATEGORY_MGR,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_ITF_CATEGORY_MGR,
-                &mut cat_ptr,
-            )
-        } >= 0
-            && !cat_ptr.is_null()
-        {
+        if !cat_ptr.is_null() {
             let cat_mgr = cat_ptr as *mut ITfCategoryMgr;
             for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
                 unsafe {
@@ -1627,24 +1875,32 @@ mod win_reg {
                     );
                 }
             }
-            unsafe {
-                com_release(cat_ptr);
-            }
         }
 
-        if should_uninit {
-            unsafe {
+        activate_current_profile_session_wide(prof_ptr);
+
+        unsafe {
+            if !mgr_ptr.is_null() {
+                com_release(mgr_ptr);
+            }
+            if !prof_ptr.is_null() {
+                com_release(prof_ptr);
+            }
+            if !cat_ptr.is_null() {
+                com_release(cat_ptr);
+            }
+            if should_uninit {
                 CoUninitialize();
             }
         }
     }
 
-    fn unregister_with_msctf() {
+    fn unregister_all_halfcut_clsids() {
         let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
         let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
 
         let mut cat_ptr: *mut c_void = ptr::null_mut();
-        if unsafe {
+        let _ = unsafe {
             CoCreateInstance(
                 &CLSID_TF_CATEGORY_MGR,
                 ptr::null_mut(),
@@ -1652,27 +1908,9 @@ mod win_reg {
                 &IID_ITF_CATEGORY_MGR,
                 &mut cat_ptr,
             )
-        } >= 0
-            && !cat_ptr.is_null()
-        {
-            let cat_mgr = cat_ptr as *mut ITfCategoryMgr;
-            for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
-                unsafe {
-                    let _ = ((*(*cat_mgr).lp_vtbl).unregister_category)(
-                        cat_ptr,
-                        &CLSID_HALFCUT_TIP,
-                        cat_guid,
-                        &CLSID_HALFCUT_TIP,
-                    );
-                }
-            }
-            unsafe {
-                com_release(cat_ptr);
-            }
-        }
-
+        };
         let mut prof_ptr: *mut c_void = ptr::null_mut();
-        if unsafe {
+        let _ = unsafe {
             CoCreateInstance(
                 &CLSID_TF_INPUT_PROCESSOR_PROFILES,
                 ptr::null_mut(),
@@ -1680,24 +1918,30 @@ mod win_reg {
                 &IID_ITF_INPUT_PROCESSOR_PROFILES,
                 &mut prof_ptr,
             )
-        } >= 0
-            && !prof_ptr.is_null()
-        {
-            let prof = prof_ptr as *mut ITfInputProcessorProfiles;
-            unsafe {
-                let _ = ((*(*prof).lp_vtbl).remove_language_profile)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                );
-                let _ = ((*(*prof).lp_vtbl).unregister)(prof_ptr, &CLSID_HALFCUT_TIP);
-                com_release(prof_ptr);
-            }
+        };
+        let mgr_ptr = if !prof_ptr.is_null() {
+            unsafe { com_query_interface(prof_ptr, &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR) }
+                .unwrap_or(ptr::null_mut())
+        } else {
+            ptr::null_mut()
+        };
+
+        purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &CLSID_HALFCUT_TIP);
+        for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
+            purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid);
         }
 
-        if should_uninit {
-            unsafe {
+        unsafe {
+            if !mgr_ptr.is_null() {
+                com_release(mgr_ptr);
+            }
+            if !prof_ptr.is_null() {
+                com_release(prof_ptr);
+            }
+            if !cat_ptr.is_null() {
+                com_release(cat_ptr);
+            }
+            if should_uninit {
                 CoUninitialize();
             }
         }
@@ -1763,8 +2007,18 @@ mod win_reg {
         let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
         let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
 
+        let mut cat_ptr: *mut c_void = ptr::null_mut();
+        let _ = unsafe {
+            CoCreateInstance(
+                &CLSID_TF_CATEGORY_MGR,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_CATEGORY_MGR,
+                &mut cat_ptr,
+            )
+        };
         let mut prof_ptr: *mut c_void = ptr::null_mut();
-        if unsafe {
+        let _ = unsafe {
             CoCreateInstance(
                 &CLSID_TF_INPUT_PROCESSOR_PROFILES,
                 ptr::null_mut(),
@@ -1772,45 +2026,30 @@ mod win_reg {
                 &IID_ITF_INPUT_PROCESSOR_PROFILES,
                 &mut prof_ptr,
             )
-        } >= 0
-            && !prof_ptr.is_null()
-        {
-            let prof = prof_ptr as *mut ITfInputProcessorProfiles;
-            unsafe {
-                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                    0,
-                );
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                    1,
-                );
-                let _ = ((*(*prof).lp_vtbl).enable_language_profile_by_default)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                    1,
-                );
-                let _ = ((*(*prof).lp_vtbl).activate_language_profile)(
-                    prof_ptr,
-                    &CLSID_HALFCUT_TIP,
-                    HALFCUT_LANGID_JA_JP,
-                    &GUID_HALFCUT_PROFILE,
-                );
+        };
+        let mgr_ptr = if !prof_ptr.is_null() {
+            unsafe { com_query_interface(prof_ptr, &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR) }
+                .unwrap_or(ptr::null_mut())
+        } else {
+            ptr::null_mut()
+        };
+
+        for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
+            purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid);
+        }
+        activate_current_profile_session_wide(prof_ptr);
+
+        unsafe {
+            if !mgr_ptr.is_null() {
+                com_release(mgr_ptr);
+            }
+            if !prof_ptr.is_null() {
                 com_release(prof_ptr);
             }
-        }
-
-        if should_uninit {
-            unsafe {
+            if !cat_ptr.is_null() {
+                com_release(cat_ptr);
+            }
+            if should_uninit {
                 CoUninitialize();
             }
         }
@@ -1845,16 +2084,7 @@ mod win_reg {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn DllUnregisterServer() -> HRESULT {
-        unregister_with_msctf();
-        let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
-        let tip_key = to_wide_null(&format!("Software\\Microsoft\\CTF\\TIP\\{clsid}"));
-        let clsid_key = to_wide_null(&format!("Software\\Classes\\CLSID\\{clsid}"));
-        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            unsafe {
-                RegDeleteTreeW(hive, tip_key.as_ptr());
-                RegDeleteTreeW(hive, clsid_key.as_ptr());
-            }
-        }
+        unregister_all_halfcut_clsids();
         S_OK
     }
 }

@@ -82,20 +82,30 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
             } catch {}
         }
         $StaleApps = @()
+        $UpdatedApps = @()
         foreach ($P in Get-Process -ErrorAction SilentlyContinue) {
             try {
+                $HasNew = $false
+                $HasOld = $false
                 foreach ($Mod in $P.Modules) {
-                    if ($Mod.ModuleName -ieq "halfcut_win_tsf.dll" -and $Mod.FileName -notlike "*\$ActiveSlot\*") {
-                        $StaleApps += $P.ProcessName
-                        break
+                    if ($Mod.ModuleName -ieq "halfcut_win_tsf.dll") {
+                        if ($Mod.FileName -like "*\$ActiveSlot\*") {
+                            $HasNew = $true
+                        } else {
+                            $HasOld = $true
+                        }
                     }
+                }
+                if ($HasNew) {
+                    $UpdatedApps += $P.ProcessName
+                } elseif ($HasOld) {
+                    $StaleApps += $P.ProcessName
                 }
             } catch {}
         }
-        $UniqueStale = @($StaleApps | Sort-Object -Unique)
-        if ($UniqueStale.Count -gt 0) {
-            Write-Host "[Halfcut] Note: Already-open apps still holding an older TSF DLL in memory: $($UniqueStale -join ', ')."
-            Write-Host "[Halfcut]       Press Win + Space twice (switch IME away & back) or reopen the app once to activate slot $ActiveSlot."
+        $UniqueUpdated = @($UpdatedApps | Sort-Object -Unique)
+        if ($UniqueUpdated.Count -gt 0) {
+            Write-Host "[Halfcut] Active apps already switched live to $ActiveSlot : $($UniqueUpdated -join ', ')"
         }
     }
 
@@ -175,7 +185,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.6"
+$Version = "0.1.7"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -234,7 +244,16 @@ $SlotId | Set-Content -Encoding ASCII (Join-Path $InstallRoot "current_slot.txt"
 #    can load halfcut_win_tsf.dll across all localized (including Japanese) Windows 10/11 editions.
 & icacls.exe $InstallRoot /grant "*S-1-15-2-1:(OI)(CI)(RX)" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /Q | Out-Null
 
-# 4. Register TSF COM DLL (HKLM + MSCTF language profile 0x0411 + all 7 Windows 10/11 Immersive categories).
+# 4. Unregister any superseded side-by-side TSF DLL slots, then register the new version-scoped TSF COM DLL
+#    (HKLM + MSCTF language profile 0x0411 + all 7 Windows 10/11 Immersive categories + session activation).
+foreach ($OldDir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction SilentlyContinue) {
+    if ($OldDir.Name -ne $SlotId) {
+        $OldDll = Join-Path $OldDir.FullName "halfcut_win_tsf.dll"
+        if (Test-Path $OldDll) {
+            Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$OldDll`"") -Wait | Out-Null
+        }
+    }
+}
 $RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$DestDll`"") -Wait -PassThru
 if ($RegProc.ExitCode -ne 0) {
     throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $DestDll"

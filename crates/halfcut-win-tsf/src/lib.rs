@@ -25,12 +25,15 @@ pub use key_mapper::{
     map_vk_to_wire_key, map_vk_with_char,
 };
 pub use registry::{
-    ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD,
-    GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SECUREMODE,
-    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, Guid, HALFCUT_DLL_NAME,
-    HALFCUT_LANGID_JA_JP, HALFCUT_TIP_NAME, generate_hklm_registration_reg_script,
+    ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE,
+    GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F10, GUID_PRESERVED_KEY_KANJI,
+    GUID_PRESERVED_KEY_SHIFT_F10, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_COMLESS,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED, Guid, HALFCUT_DLL_NAME, HALFCUT_LANGID_JA_JP,
+    HALFCUT_TIP_NAME, LEGACY_CLSID_HALFCUT_TIP_V010, generate_hklm_registration_reg_script,
     generate_registration_reg_script, generate_unregistration_reg_script,
+    previous_halfcut_tip_clsids, tip_clsid_for_semver,
 };
 
 #[cfg(test)]
@@ -262,11 +265,18 @@ mod tests {
             map_vk_with_char(VK_1, KeyModifiers::none(), Some('1'), selecting),
             KeyAction::Handle(WireKey::Select(0))
         );
-        // ITfInputProcessorProfilesVtbl must preserve its exact 21-slot MSCTF ABI size.
+        // ITfInputProcessorProfilesVtbl (21 slots) & ITfKeystrokeMgrVtbl (17 slots) ABI size check.
         assert_eq!(
             std::mem::size_of::<ITfInputProcessorProfilesVtbl>(),
             21 * std::mem::size_of::<*const c_void>()
         );
+        assert_eq!(
+            std::mem::size_of::<ITfKeystrokeMgrVtbl>(),
+            17 * std::mem::size_of::<*const c_void>()
+        );
+        assert_ne!(CLSID_HALFCUT_TIP, LEGACY_CLSID_HALFCUT_TIP_V010);
+        assert!(previous_halfcut_tip_clsids().contains(&LEGACY_CLSID_HALFCUT_TIP_V010));
+        assert!(!previous_halfcut_tip_clsids().contains(&CLSID_HALFCUT_TIP));
         assert_eq!(
             map_vk_to_key(VK_F11, KeyModifiers::none(), comp),
             KeyAction::Handle(WireKey::CommitAscii)
@@ -627,6 +637,8 @@ mod tests {
         advised_comp_sink: Option<*mut c_void>,
         reentrant_set_focus_calls: u32,
         reentrant_comp_terminated_calls: u32,
+        preserved_keys_registered: u32,
+        preserved_keys_unregistered: u32,
     }
 
     unsafe impl Send for MockHostDoc {}
@@ -724,6 +736,39 @@ mod tests {
     }
 
     unsafe extern "system" fn fake_ks_unadvise(_this: *mut c_void, _tid: TfClientId) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ks_preserve(
+        this: *mut c_void,
+        _tid: TfClientId,
+        _rguid: *const Guid,
+        _prekey: *const TF_PRESERVEDKEY,
+        _pch_desc: *const u16,
+        _cch_desc: ULONG,
+    ) -> HRESULT {
+        let tm = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeThreadMgr, ks_vtbl))
+                as *mut FakeThreadMgr
+        };
+        unsafe {
+            (*tm).doc.lock().unwrap().preserved_keys_registered += 1;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ks_unpreserve(
+        this: *mut c_void,
+        _rguid: *const Guid,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> HRESULT {
+        let tm = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeThreadMgr, ks_vtbl))
+                as *mut FakeThreadMgr
+        };
+        unsafe {
+            (*tm).doc.lock().unwrap().preserved_keys_unregistered += 1;
+        }
         S_OK
     }
 
@@ -968,7 +1013,10 @@ mod tests {
             },
             advise_key_event_sink: fake_ks_advise,
             unadvise_key_event_sink: fake_ks_unadvise,
-            _unused: [ptr::null(); 12],
+            _unused_mid: [ptr::null(); 7],
+            preserve_key: fake_ks_preserve,
+            unpreserve_key: fake_ks_unpreserve,
+            _unused_tail: [ptr::null(); 3],
         };
         static FAKE_SRC_VTBL: ITfSourceVtbl = ITfSourceVtbl {
             base: IUnknownVtbl {
@@ -1092,13 +1140,22 @@ mod tests {
                 selected_idx: 0,
             },
         )));
-        // 3. Return -> commit "日本語"
+        // 3. OnPreservedKey(GUID_PRESERVED_KEY_F10) -> half-width ASCII "nhng"
         mock.push_response(Ok(key_outcome(
             false,
-            Some("日本語"),
-            WireImeView::default(),
+            None,
+            WireImeView {
+                composing: true,
+                selecting: false,
+                raw_preedit: "nhng".to_owned(),
+                display_preedit: "nhng".to_owned(),
+                candidates: Vec::new(),
+                selected_idx: 0,
+            },
         )));
-        // 4. Deactivate ResetPreedit Ack
+        // 4. Return -> commit "nhng"
+        mock.push_response(Ok(key_outcome(false, Some("nhng"), WireImeView::default())));
+        // 5. Deactivate ResetPreedit Ack
         mock.push_response(Ok(IpcResponse::Ack));
 
         let doc = Arc::new(Mutex::new(MockHostDoc::default()));
@@ -1191,8 +1248,27 @@ mod tests {
         assert_eq!(layout.x, 420);
         assert_eq!(layout.y, 328);
         assert_eq!(layout.formatted_rows, vec!["1. 日本語", "2. にほんご"]);
+        assert_eq!(doc.lock().unwrap().preserved_keys_registered, 6);
 
-        // OnKeyDown(VK_RETURN) -> commits "日本語", hides popup, ends composition
+        // OnPreservedKey(GUID_PRESERVED_KEY_F10) -> delivers WM_SYSKEYDOWN VK_F10 and converts preedit to "nhng"!
+        assert_eq!(
+            unsafe {
+                (ks_vtbl.on_preserved_key)(
+                    key_sink,
+                    (&raw mut ctx) as *mut ITfContext,
+                    &GUID_PRESERVED_KEY_F10,
+                    &mut eaten,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(eaten, 1);
+        assert_eq!(
+            String::from_utf16_lossy(&doc.lock().unwrap().text_utf16),
+            "nhng"
+        );
+
+        // OnKeyDown(VK_RETURN) -> commits "nhng", hides popup, ends composition
         assert_eq!(
             unsafe {
                 (ks_vtbl.on_key_down)(
@@ -1208,9 +1284,23 @@ mod tests {
         assert!(unsafe { (*tip).last_popup_layout().is_none() });
         assert_eq!(
             String::from_utf16_lossy(&doc.lock().unwrap().text_utf16),
-            "日本語"
+            "nhng"
         );
         assert_eq!(doc.lock().unwrap().composition_ended, 1);
+
+        // When Idle (!composing), OnPreservedKey(GUID_PRESERVED_KEY_F10) sets eaten = 0!
+        assert_eq!(
+            unsafe {
+                (ks_vtbl.on_preserved_key)(
+                    key_sink,
+                    (&raw mut ctx) as *mut ITfContext,
+                    &GUID_PRESERVED_KEY_F10,
+                    &mut eaten,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(eaten, 0);
         assert_eq!(doc.lock().unwrap().reentrant_set_focus_calls, 1);
         assert_eq!(doc.lock().unwrap().reentrant_comp_terminated_calls, 1);
 
@@ -1228,6 +1318,7 @@ mod tests {
             unsafe { (tip_vtbl.base.deactivate)(tip as *mut c_void) },
             S_OK
         );
+        assert_eq!(doc.lock().unwrap().preserved_keys_unregistered, 6);
         unsafe {
             com_release(tip as *mut c_void);
         }

@@ -46,12 +46,96 @@ impl fmt::Display for Guid {
     }
 }
 
-/// Deterministic COM CLSID for the Halfcut TSF Text Input Processor.
-pub const CLSID_HALFCUT_TIP: Guid = Guid::new(
+/// Legacy `0.1.0`..`0.1.6` COM CLSID for Halfcut TSF TIP (swept and unregistered automatically on upgrade).
+pub const LEGACY_CLSID_HALFCUT_TIP_V010: Guid = Guid::new(
     0x7A4C_5E10,
     0x9B31,
     0x4F2D,
     [0xA8, 0x62, 0x11, 0x48, 0x61, 0x6C, 0x66, 0x01],
+);
+
+/// Builds a deterministic version-scoped Halfcut TIP `CLSID` so Windows `combase.dll`
+/// never serves a stale in-process cached `IClassFactory` from an older side-by-side DLL slot
+/// inside already-running desktop applications after an update.
+pub const fn tip_clsid_for_semver(major: u8, minor: u8, patch: u8) -> Guid {
+    Guid::new(
+        0x7A4C_5E10,
+        0x9B31,
+        0x4F2D,
+        [0xA8, 0x62, 0x48, 0x61, 0x6C, major, minor, patch],
+    )
+}
+
+const fn parse_semver_bytes(ver: &str) -> (u8, u8, u8) {
+    let b = ver.as_bytes();
+    let mut i = 0usize;
+    let mut parts = [0u8; 3];
+    let mut part_idx = 0usize;
+    while i < b.len() && part_idx < 3 {
+        let c = b[i];
+        if c >= b'0' && c <= b'9' {
+            parts[part_idx] = parts[part_idx].wrapping_mul(10).wrapping_add(c - b'0');
+        } else if c == b'.' {
+            part_idx += 1;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    (parts[0], parts[1], parts[2])
+}
+
+const PKG_SEMVER: (u8, u8, u8) = parse_semver_bytes(env!("CARGO_PKG_VERSION"));
+
+/// Deterministic version-scoped COM CLSID for the current Halfcut TSF Text Input Processor build.
+pub const CLSID_HALFCUT_TIP: Guid = tip_clsid_for_semver(PKG_SEMVER.0, PKG_SEMVER.1, PKG_SEMVER.2);
+
+/// Returns all historical Halfcut TIP CLSIDs (legacy `0.1.0` + prior patch releases) excluding
+/// the current build's `CLSID_HALFCUT_TIP`, used to cleanly unregister superseded slots on update.
+pub fn previous_halfcut_tip_clsids() -> Vec<Guid> {
+    let mut out = Vec::with_capacity(66);
+    if LEGACY_CLSID_HALFCUT_TIP_V010 != CLSID_HALFCUT_TIP {
+        out.push(LEGACY_CLSID_HALFCUT_TIP_V010);
+    }
+    for minor in 0..=2u8 {
+        for patch in 0..=32u8 {
+            let cand = tip_clsid_for_semver(0, minor, patch);
+            if cand != CLSID_HALFCUT_TIP {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// Preserved-key GUIDs registered with `ITfKeystrokeMgr::PreserveKey` so Windows `msctf.dll`
+/// delivers `WM_SYSKEYDOWN` keys (`F10`, `Shift+F10`, `Alt+~`) and `半角/全角` to Halfcut.
+pub const GUID_PRESERVED_KEY_F10: Guid = Guid::new(
+    0x7A4C_5E11,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x00, 0x10],
+);
+
+pub const GUID_PRESERVED_KEY_SHIFT_F10: Guid = Guid::new(
+    0x7A4C_5E11,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x01, 0x10],
+);
+
+pub const GUID_PRESERVED_KEY_ALT_TILDE: Guid = Guid::new(
+    0x7A4C_5E11,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x00, 0xC0],
+);
+
+pub const GUID_PRESERVED_KEY_KANJI: Guid = Guid::new(
+    0x7A4C_5E11,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x00, 0x19],
 );
 
 /// Deterministic TSF language profile GUID for Japanese (`0x0411`).

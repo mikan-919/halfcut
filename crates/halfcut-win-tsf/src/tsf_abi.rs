@@ -53,6 +53,26 @@ pub const TF_AE_NONE: u32 = 0;
 pub const TF_AE_START: u32 = 1;
 pub const TF_AE_END: u32 = 2;
 
+// TF_MOD_* flags for `TF_PRESERVEDKEY` (`msctf.h`)
+pub const TF_MOD_ALT: u32 = 0x0001;
+pub const TF_MOD_CONTROL: u32 = 0x0002;
+pub const TF_MOD_SHIFT: u32 = 0x0004;
+pub const TF_MOD_IGNORE_ALL_MODIFIER: u32 = 0x0400;
+
+// ITfInputProcessorProfileMgr constants (`msctf.h`)
+pub const TF_PROFILETYPE_INPUTPROCESSOR: DWORD = 0x0001;
+pub const TF_IPPMF_FORPROCESS: DWORD = 0x1000_0000;
+pub const TF_IPPMF_FORSESSION: DWORD = 0x2000_0000;
+pub const TF_IPPMF_ENABLEPROFILE: DWORD = 0x0000_0001;
+pub const TF_IPPMF_DISABLEPROFILE: DWORD = 0x0000_0002;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TF_PRESERVEDKEY {
+    pub uVKey: u32,
+    pub uModifiers: u32,
+}
+
 // Standard COM & MSCTF Interface / Class GUIDs
 pub const IID_IUNKNOWN: Guid = Guid::new(
     0x0000_0000,
@@ -192,6 +212,13 @@ pub const IID_ITF_INPUT_PROCESSOR_PROFILES: Guid = Guid::new(
     0x7842,
     0x4EE6,
     [0x8A, 0x0B, 0x9A, 0x24, 0x18, 0x3A, 0x95, 0xCA],
+);
+
+pub const IID_ITF_INPUT_PROCESSOR_PROFILE_MGR: Guid = Guid::new(
+    0x71C6_E74C,
+    0x0F28,
+    0x11D8,
+    [0xA8, 0x2A, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
 );
 
 pub const CLSID_TF_CATEGORY_MGR: Guid = Guid::new(
@@ -393,7 +420,21 @@ pub struct ITfKeystrokeMgrVtbl {
     ) -> HRESULT,
     pub unadvise_key_event_sink:
         unsafe extern "system" fn(this: *mut c_void, tid: TfClientId) -> HRESULT,
-    pub _unused: [*const c_void; 12],
+    pub _unused_mid: [*const c_void; 7],
+    pub preserve_key: unsafe extern "system" fn(
+        this: *mut c_void,
+        tid: TfClientId,
+        rguid: *const Guid,
+        prekey: *const TF_PRESERVEDKEY,
+        pch_desc: *const u16,
+        cch_desc: ULONG,
+    ) -> HRESULT,
+    pub unpreserve_key: unsafe extern "system" fn(
+        this: *mut c_void,
+        rguid: *const Guid,
+        pprekey: *const TF_PRESERVEDKEY,
+    ) -> HRESULT,
+    pub _unused_tail: [*const c_void; 3],
 }
 
 #[repr(C)]
@@ -612,6 +653,35 @@ pub struct ITfInputProcessorProfiles {
 }
 
 #[repr(C)]
+pub struct ITfInputProcessorProfileMgrVtbl {
+    pub base: IUnknownVtbl,
+    pub activate_profile: unsafe extern "system" fn(
+        this: *mut c_void,
+        dw_profile_type: DWORD,
+        langid: WORD,
+        clsid: *const Guid,
+        guid_profile: *const Guid,
+        hkl: *mut c_void,
+        dw_flags: DWORD,
+    ) -> HRESULT,
+    pub deactivate_profile: unsafe extern "system" fn(
+        this: *mut c_void,
+        dw_profile_type: DWORD,
+        langid: WORD,
+        clsid: *const Guid,
+        guid_profile: *const Guid,
+        hkl: *mut c_void,
+        dw_flags: DWORD,
+    ) -> HRESULT,
+    pub _unused_tail: [*const c_void; 7],
+}
+
+#[repr(C)]
+pub struct ITfInputProcessorProfileMgr {
+    pub lp_vtbl: *const ITfInputProcessorProfileMgrVtbl,
+}
+
+#[repr(C)]
 pub struct ITfCategoryMgrVtbl {
     pub base: IUnknownVtbl,
     pub register_category: unsafe extern "system" fn(
@@ -642,6 +712,7 @@ unsafe impl Sync for ITfCompositionVtbl {}
 unsafe impl Sync for ITfRangeVtbl {}
 unsafe impl Sync for ITfContextViewVtbl {}
 unsafe impl Sync for ITfInputProcessorProfilesVtbl {}
+unsafe impl Sync for ITfInputProcessorProfileMgrVtbl {}
 
 /// Thin FFI wrapper calling `IUnknown::QueryInterface` on any COM interface pointer.
 ///
