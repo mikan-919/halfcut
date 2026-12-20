@@ -17,8 +17,8 @@ pub use composition::{IpcTransport, TextRange, TransportBackend, TsfEditAction, 
 pub use daemon_launcher::{candidate_daemon_paths, resolve_existing_daemon_binary};
 pub use key_mapper::{
     KeyAction, KeyContext, KeyModifiers, VK_0, VK_1, VK_9, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_CONVERT, VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_KANA, VK_KANJI, VK_MENU,
-    VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_CONVERT, VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_KANA, VK_KANJI,
+    VK_MENU, VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
     VK_OEM_COMMA, VK_OEM_COPY, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_SHIFT,
     VK_SPACE, VK_TAB, VK_UP, VK_Z, is_ime_toggle, map_vk_to_key, map_vk_to_wire_key,
 };
@@ -192,6 +192,22 @@ mod tests {
         assert_eq!(
             map_vk_to_key(VK_OEM_1, KeyModifiers::ctrl(), comp),
             KeyAction::Handle(WireKey::F10)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_F11, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::CommitAscii)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_F10, KeyModifiers::shift(), comp),
+            KeyAction::Handle(WireKey::CommitAscii)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_RETURN, KeyModifiers::ctrl(), comp),
+            KeyAction::Handle(WireKey::Enter)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_F11, KeyModifiers::none(), idle),
+            KeyAction::PassThrough
         );
         // When Idle, Ctrl+J passes through to the host editor!
         assert_eq!(

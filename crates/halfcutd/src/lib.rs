@@ -411,6 +411,7 @@ fn to_ime_key(key: WireKey) -> KeyInput {
         WireKey::F8 => KeyInput::F8,
         WireKey::F9 => KeyInput::F9,
         WireKey::F10 => KeyInput::F10,
+        WireKey::CommitAscii => KeyInput::CommitAscii,
         WireKey::TogglePreeditLang => KeyInput::TogglePreeditLang,
         WireKey::ForceJapanese => KeyInput::ForceJapanese,
         WireKey::Select(idx) => KeyInput::CandidateIndex(idx as usize),

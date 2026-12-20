@@ -27,6 +27,7 @@ pub const VK_F7: u16 = 0x76;
 pub const VK_F8: u16 = 0x77;
 pub const VK_F9: u16 = 0x78;
 pub const VK_F10: u16 = 0x79;
+pub const VK_F11: u16 = 0x7A;
 
 pub const VK_OEM_1: u16 = 0xBA; // ';:'
 pub const VK_OEM_PLUS: u16 = 0xBB; // '=+'
@@ -185,15 +186,23 @@ pub fn map_vk_to_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> KeyAction 
     //    - `Ctrl + K` / `Ctrl + I` -> `F7` (強制全角カタカナ変換)
     //    - `Ctrl + O`              -> `F8` (強制半角ｶﾀｶﾅ変換)
     //    - `Ctrl + L` / `Ctrl + P` -> `F9` (強制全角英数変換)
-    //    - `Ctrl + ;` / `Ctrl + T` -> `F10` (強制半角英字変換)
-    if ctx.composing && mods.ctrl && !mods.alt && !mods.shift {
-        match vk {
-            x if x == b'J' as u16 || x == b'U' as u16 => return KeyAction::Handle(WireKey::F6),
-            x if x == b'K' as u16 || x == b'I' as u16 => return KeyAction::Handle(WireKey::F7),
-            x if x == b'O' as u16 => return KeyAction::Handle(WireKey::F8),
-            x if x == b'L' as u16 || x == b'P' as u16 => return KeyAction::Handle(WireKey::F9),
-            x if x == b'T' as u16 || x == VK_OEM_1 => return KeyAction::Handle(WireKey::F10),
-            _ => {}
+    //    - `Ctrl + ;` / `Ctrl + T` -> `F10` (強制半角英字変換・連打で大文字/先頭大文字巡回)
+    //    - `Ctrl + :` (`Ctrl + Shift + ;`) -> `CommitAscii` (半角英字に即時確定)
+    //    - `Ctrl + Enter`          -> `Enter` (Meltype風: チャット送信と押し分けられる確定キー)
+    if ctx.composing && mods.ctrl && !mods.alt {
+        if mods.shift && vk == VK_OEM_1 {
+            return KeyAction::Handle(WireKey::CommitAscii);
+        }
+        if !mods.shift {
+            match vk {
+                VK_RETURN => return KeyAction::Handle(WireKey::Enter),
+                x if x == b'J' as u16 || x == b'U' as u16 => return KeyAction::Handle(WireKey::F6),
+                x if x == b'K' as u16 || x == b'I' as u16 => return KeyAction::Handle(WireKey::F7),
+                x if x == b'O' as u16 => return KeyAction::Handle(WireKey::F8),
+                x if x == b'L' as u16 || x == b'P' as u16 => return KeyAction::Handle(WireKey::F9),
+                x if x == b'T' as u16 || x == VK_OEM_1 => return KeyAction::Handle(WireKey::F10),
+                _ => {}
+            }
         }
     }
 
@@ -254,6 +263,8 @@ pub fn map_vk_to_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> KeyAction 
         VK_F8 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F8),
         VK_F9 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F9),
         VK_F10 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F10),
+        VK_F10 if ctx.composing && mods.shift => KeyAction::Handle(WireKey::CommitAscii),
+        VK_F11 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::CommitAscii),
         VK_RETURN => {
             if ctx.composing {
                 KeyAction::Handle(WireKey::Enter)

@@ -26,6 +26,7 @@ pub enum WireKey {
     F8,
     F9,
     F10,
+    CommitAscii,
     TogglePreeditLang,
     ForceJapanese,
     Select(u8),
@@ -161,6 +162,10 @@ mod tests {
             IpcRequest::HandleKey {
                 client_id: 2,
                 key: WireKey::ForceJapanese,
+            },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::CommitAscii,
             },
         ];
 

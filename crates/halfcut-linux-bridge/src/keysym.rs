@@ -30,6 +30,7 @@ pub const XK_F7: u32 = 0xffc4;
 pub const XK_F8: u32 = 0xffc5;
 pub const XK_F9: u32 = 0xffc6;
 pub const XK_F10: u32 = 0xffc7;
+pub const XK_F11: u32 = 0xffc8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyAction {
@@ -108,22 +109,42 @@ pub fn translate_keysym_with_composing(
         return KeyAction::PassThrough;
     }
 
-    if composing && has_ctrl && !has_alt && !has_shift {
-        match keysym {
-            x if x == b'j' as u32 || x == b'J' as u32 || x == b'u' as u32 || x == b'U' as u32 => {
-                return KeyAction::Forward(WireKey::F6);
+    if composing && has_ctrl && !has_alt {
+        if has_shift && (keysym == b';' as u32 || keysym == b':' as u32) {
+            return KeyAction::Forward(WireKey::CommitAscii);
+        }
+        if !has_shift {
+            match keysym {
+                XK_RETURN => return KeyAction::Forward(WireKey::Enter),
+                x if x == b'j' as u32
+                    || x == b'J' as u32
+                    || x == b'u' as u32
+                    || x == b'U' as u32 =>
+                {
+                    return KeyAction::Forward(WireKey::F6);
+                }
+                x if x == b'k' as u32
+                    || x == b'K' as u32
+                    || x == b'i' as u32
+                    || x == b'I' as u32 =>
+                {
+                    return KeyAction::Forward(WireKey::F7);
+                }
+                x if x == b'o' as u32 || x == b'O' as u32 => {
+                    return KeyAction::Forward(WireKey::F8);
+                }
+                x if x == b'l' as u32
+                    || x == b'L' as u32
+                    || x == b'p' as u32
+                    || x == b'P' as u32 =>
+                {
+                    return KeyAction::Forward(WireKey::F9);
+                }
+                x if x == b't' as u32 || x == b'T' as u32 || x == b';' as u32 => {
+                    return KeyAction::Forward(WireKey::F10);
+                }
+                _ => {}
             }
-            x if x == b'k' as u32 || x == b'K' as u32 || x == b'i' as u32 || x == b'I' as u32 => {
-                return KeyAction::Forward(WireKey::F7);
-            }
-            x if x == b'o' as u32 || x == b'O' as u32 => return KeyAction::Forward(WireKey::F8),
-            x if x == b'l' as u32 || x == b'L' as u32 || x == b'p' as u32 || x == b'P' as u32 => {
-                return KeyAction::Forward(WireKey::F9);
-            }
-            x if x == b't' as u32 || x == b'T' as u32 || x == b';' as u32 => {
-                return KeyAction::Forward(WireKey::F10);
-            }
-            _ => {}
         }
     }
 
@@ -155,7 +176,14 @@ pub fn translate_keysym_with_composing(
         XK_F7 => KeyAction::Forward(WireKey::F7),
         XK_F8 => KeyAction::Forward(WireKey::F8),
         XK_F9 => KeyAction::Forward(WireKey::F9),
-        XK_F10 => KeyAction::Forward(WireKey::F10),
+        XK_F10 => {
+            if has_shift {
+                KeyAction::Forward(WireKey::CommitAscii)
+            } else {
+                KeyAction::Forward(WireKey::F10)
+            }
+        }
+        XK_F11 if composing && !has_shift => KeyAction::Forward(WireKey::CommitAscii),
         0x0021..=0x007e => KeyAction::Forward(WireKey::Char(keysym as u8 as char)),
         _ => KeyAction::PassThrough,
     }
