@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "halfcut-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "halfcut-dfa",
  "halfcut-engine",
@@ -15,11 +15,11 @@ dependencies = [
 
 [[package]]
 name = "halfcut-dfa"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "halfcut-engine"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "halfcut-dfa",
  "halfcut-format",
@@ -28,11 +28,11 @@ dependencies = [
 
 [[package]]
 name = "halfcut-format"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "halfcut-ime"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "halfcut-dfa",
  "halfcut-engine",
@@ -40,29 +40,29 @@ dependencies = [
 
 [[package]]
 name = "halfcut-ipc"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "halfcut-linux-bridge"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "halfcut-ipc",
 ]
 
 [[package]]
 name = "halfcut-tensor"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "halfcut-win-tsf"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "halfcut-ipc",
 ]
 
 [[package]]
 name = "halfcutd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "halfcut-engine",
  "halfcut-format",

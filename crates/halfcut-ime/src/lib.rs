@@ -1970,5 +1970,36 @@ mod tests {
         };
         assert_eq!(one_stroke_en, "neovim");
         assert_eq!(session.view().phase, ImePhase::Idle);
+
+        // 7. Interactive CLI & parent-directory typing (`cd ..`, `../`, `.\packaging\windows\update.cmd`)
+        //    auto-recognizes ASCII commands, spaces, and symbols without needing `F10`!
+        session.handle_key(KeyInput::Char('c'));
+        session.handle_key(KeyInput::Char('d'));
+        assert_eq!(session.view().display_preedit, "cd");
+        session.handle_key(KeyInput::Space);
+        assert_eq!(session.view().display_preedit, "cd ");
+        session.handle_key(KeyInput::Char('.'));
+        assert_eq!(session.view().display_preedit, "cd .");
+        session.handle_key(KeyInput::Char('.'));
+        assert_eq!(session.view().display_preedit, "cd ..");
+        let ImeOutcome::Committed { text: cd_up, .. } = session.handle_key(KeyInput::Enter) else {
+            panic!("expected Committed on cd ..");
+        };
+        assert_eq!(cd_up, "cd ..");
+
+        // Typing `.` alone shows `。`, and typing the second `.` immediately flips to `..` (`../`)!
+        session.handle_key(KeyInput::Char('.'));
+        assert_eq!(session.view().display_preedit, "。");
+        session.handle_key(KeyInput::Char('.'));
+        assert_eq!(session.view().display_preedit, "..");
+        session.handle_key(KeyInput::Char('/'));
+        assert_eq!(session.view().display_preedit, "../");
+        let ImeOutcome::Committed {
+            text: parent_rel, ..
+        } = session.handle_key(KeyInput::Enter)
+        else {
+            panic!("expected Committed on ../");
+        };
+        assert_eq!(parent_rel, "../");
     }
 }

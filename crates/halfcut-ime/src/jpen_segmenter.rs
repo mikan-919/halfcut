@@ -102,6 +102,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "await",
     "away",
     "awesome",
+    "awk",
     "azure",
     "azookey",
     "back",
@@ -146,6 +147,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "brief",
     "bring",
     "browser",
+    "btop",
     "buffer",
     "bug",
     "bugs",
@@ -153,6 +155,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "builder",
     "building",
     "built",
+    "bun",
     "bundle",
     "button",
     "byte",
@@ -170,6 +173,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "cargo",
     "case",
     "cases",
+    "cat",
     "catch",
     "cause",
     "center",
@@ -184,8 +188,10 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "check",
     "checked",
     "child",
+    "chmod",
     "choice",
     "choose",
+    "chown",
     "chrome",
     "chunk",
     "chunks",
@@ -203,6 +209,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "closed",
     "cloud",
     "cloudflare",
+    "cls",
     "club",
     "cluster",
     "cmake",
@@ -254,6 +261,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "css",
     "ctrl",
     "cuda",
+    "curl",
     "current",
     "cursor",
     "custom",
@@ -293,6 +301,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "diff",
     "different",
     "digit",
+    "dir",
     "direct",
     "directory",
     "disable",
@@ -318,6 +327,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "each",
     "early",
     "easy",
+    "echo",
     "edge",
     "edit",
     "editor",
@@ -443,6 +453,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "get",
     "gets",
     "gguf",
+    "ghq",
     "gif",
     "git",
     "github",
@@ -505,6 +516,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "house",
     "however",
     "html",
+    "htop",
     "http",
     "https",
     "human",
@@ -576,6 +588,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "know",
     "known",
     "kotlin",
+    "kubectl",
     "kubernetes",
     "label",
     "lang",
@@ -648,6 +661,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "main",
     "major",
     "make",
+    "man",
     "manager",
     "manifest",
     "manual",
@@ -689,6 +703,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "minute",
     "miss",
     "mixed",
+    "mkdir",
     "mobile",
     "mock",
     "mod",
@@ -757,6 +772,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "null",
     "number",
     "nvidia",
+    "nvim",
     "nvme",
     "object",
     "obsidian",
@@ -782,6 +798,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "origin",
     "other",
     "others",
+    "ouch",
     "out",
     "outline",
     "output",
@@ -823,6 +840,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "pick",
     "piece",
     "ping",
+    "pip",
     "pipe",
     "pixel",
     "place",
@@ -834,12 +852,14 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "plugin",
     "plus",
     "png",
+    "pnpm",
     "point",
     "policy",
     "poll",
     "pong",
     "pool",
     "pop",
+    "popd",
     "popup",
     "port",
     "post",
@@ -877,7 +897,10 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "public",
     "pull",
     "push",
+    "pushd",
     "put",
+    "pwd",
+    "pytest",
     "python",
     "pytorch",
     "qiita",
@@ -952,6 +975,8 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "review",
     "rewind",
     "right",
+    "ripgrep",
+    "rmdir",
     "road",
     "role",
     "romaji",
@@ -963,6 +988,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "row",
     "rows",
     "rpm",
+    "rsync",
     "rule",
     "rules",
     "run",
@@ -986,8 +1012,10 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "schorl",
     "scowl",
     "school",
+    "scoop",
     "scope",
     "score",
+    "scp",
     "screen",
     "script",
     "scroll",
@@ -997,6 +1025,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "secret",
     "section",
     "secure",
+    "sed",
     "see",
     "seed",
     "seek",
@@ -1196,6 +1225,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "tip",
     "title",
     "tls",
+    "tmux",
     "today",
     "todo",
     "toggle",
@@ -1254,6 +1284,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "unless",
     "unlock",
     "until",
+    "unzip",
     "update",
     "updated",
     "upgrade",
@@ -1325,6 +1356,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "went",
     "were",
     "west",
+    "wget",
     "what",
     "when",
     "where",
@@ -1345,6 +1377,7 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "win",
     "window",
     "windows",
+    "winget",
     "wire",
     "with",
     "within",
@@ -1364,6 +1397,8 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "writer",
     "writing",
     "wrong",
+    "wsl",
+    "xargs",
     "xml",
     "yaml",
     "yarn",
@@ -1387,10 +1422,24 @@ const RAW_CORE_EN_WORDS: &[&str] = &[
     "zoom",
 ];
 
-/// Short 1–2 letter everyday English words valid INSIDE spaced English sentences (`"I want to go in"`).
+/// Short 1–2 letter everyday English/code words valid INSIDE spaced English sentences (`"I want to go in"`, `"sh run.sh"`).
 const SHORT_SENTENCE_EN_WORDS: &[&str] = &[
-    "a", "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "i", "if", "in", "is", "it",
-    "me", "my", "no", "of", "ok", "on", "or", "re", "so", "to", "ui", "uk", "up", "us", "vs", "we",
+    "a", "am", "an", "as", "at", "be", "by", "do", "fn", "go", "he", "hi", "i", "if", "in", "is",
+    "it", "me", "my", "no", "of", "ok", "on", "or", "py", "re", "sh", "so", "to", "ui", "uk", "up",
+    "us", "vs", "we",
+];
+
+/// Phonotactically non-Japanese 2-letter shell/code commands (`cd`, `ls`, `cp`, `mv`, `rm`, `rg`, `fn`, etc.)
+/// recognized as English at token head so `cd ..`, `ls -la`, `fn main()` work seamlessly without
+/// hijacking Japanese Romaji onsets (`sh`, `ts`, `py`) or consonant shorthands (`rgt` -> `ありがとう`).
+const STANDALONE_CLI_2CHAR_COMMANDS: &[&str] = &[
+    "cd", "cp", "df", "fd", "fn", "gh", "gz", "jq", "js", "ln", "ls", "mv", "ps", "rg", "rm", "rs",
+    "uv", "wc", "xz",
+];
+
+/// Standard Unix/filesystem root directory names that trigger ASCII path mode before `'/'`.
+const PATH_ROOT_DIR_WORDS: &[&str] = &[
+    "bin", "dev", "etc", "home", "mnt", "opt", "tmp", "usr", "var",
 ];
 
 /// Romaji-valid 4+-char tech words allowed inline before a Japanese particle / `する` at clause start.
@@ -1428,6 +1477,43 @@ fn has_core_english_prefix(lower_prefix: &str) -> bool {
 #[inline]
 fn is_short_sentence_en_word(lower: &str) -> bool {
     SHORT_SENTENCE_EN_WORDS.binary_search(&lower).is_ok()
+}
+
+#[inline]
+fn is_standalone_cli_2char_cmd(lower: &str) -> bool {
+    STANDALONE_CLI_2CHAR_COMMANDS.binary_search(&lower).is_ok()
+}
+
+#[inline]
+fn is_path_root_dir_word(lower: &str) -> bool {
+    PATH_ROOT_DIR_WORDS.binary_search(&lower).is_ok()
+}
+
+#[inline]
+fn is_non_jp_ascii_symbol(b: u8) -> bool {
+    matches!(
+        b,
+        b'_' | b':'
+            | b';'
+            | b'"'
+            | b'`'
+            | b'@'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'^'
+            | b'&'
+            | b'*'
+            | b'('
+            | b')'
+            | b'+'
+            | b'='
+            | b'{'
+            | b'}'
+            | b'|'
+            | b'<'
+            | b'>'
+    )
 }
 
 #[inline]
@@ -1755,9 +1841,10 @@ fn ends_with_japanese_clause_boundary(jp_prefix_lower: &str) -> bool {
     SUFFIXES.iter().any(|&suf| jp_prefix_lower.ends_with(suf))
 }
 
-/// Detects hard opaque ASCII tokens at `raw[start..]` (URLs, CLI `--flags`, `/paths`, `@mentions`,
-/// `$VARS`, `snake_case`, dotted filenames/versions `Cargo.toml`/`v2.3.2`, `2+` uppercase acronyms
-/// `IME`, or mixed-case identifiers `GitHub`/`SweetIME`).
+/// Detects hard opaque ASCII tokens at `raw[start..]` (URLs, paths `..`/`../`/`.\\`/`C:\`/`\\wsl`,
+/// CLI `--flags`, `@mentions`, `$VARS`, code operators `->`/`!=`, `snake_case`, relative paths
+/// `crates/halfcut-ime/src/lib.rs`, dotted filenames/versions `Cargo.toml`/`v2.3.2`, `2+` uppercase
+/// acronyms `IME`, or mixed-case identifiers `GitHub`/`SweetIME`).
 fn detect_opaque_ascii_span(
     raw: &str,
     start: usize,
@@ -1768,38 +1855,110 @@ fn detect_opaque_ascii_span(
     if bytes.is_empty() {
         return None;
     }
-    let at_token_head = start == 0 || raw.as_bytes()[start - 1] == b' ';
+    // Never swallow SKK / Google Japanese Input `z`-prefix symbol shortcuts (`zl` -> `→`, `z.` -> `…`, `z/` -> `・`, `z-` -> `〜`).
+    if rest.len() >= 2 && romaji_fallback::is_z_symbol_shortcut(&rest[..2]) {
+        return None;
+    }
 
-    // 1. URLs (`http://`, `https://`, `ftp://`, `file://`, `www.`)
-    for scheme in ["https://", "http://", "ftp://", "file://", "www."] {
+    let at_token_head = start == 0 || raw.as_bytes()[start - 1] == b' ';
+    let token_len_to_space = bytes.iter().position(|&b| b == b' ').unwrap_or(bytes.len());
+    let b0 = bytes[0];
+    let b1 = bytes.get(1).copied().unwrap_or(0);
+    let b2 = bytes.get(2).copied().unwrap_or(0);
+
+    // 1. URLs (`http://`, `https://`, `ftp://`, `file://`, `ssh://`, `www.`)
+    for scheme in ["https://", "http://", "ftp://", "file://", "ssh://", "www."] {
         if rest.len() >= scheme.len() && rest[..scheme.len()].eq_ignore_ascii_case(scheme) {
-            let len = bytes.iter().position(|&b| b == b' ').unwrap_or(bytes.len());
-            return Some(start + len);
+            return Some(start + token_len_to_space);
         }
     }
 
-    // 2. CLI flags (`--flag`, `-v`), `/command` or `./path`, `@mention`, `$VAR` at token head
+    // 2a. Backslash paths & escapes anywhere (`\\wsl.localhost\...`, `.\update.cmd`, `\n`)
+    if b0 == b'\\' {
+        return Some(start + token_len_to_space);
+    }
+
+    // 2b. Parent directory & range tokens (`..`, `...`, `../`, `..\`, `cd..`, `0..10`, `..=n`)
+    //     Preserves casual trailing Japanese `souka..` (`そうか。。`) when preceded by lowercase JP without slashes.
+    if b0 == b'.' && b1 == b'.' {
+        let prev_is_ascii_ctx = start > 0 && {
+            let pb = raw.as_bytes()[start - 1];
+            pb.is_ascii_digit()
+                || pb.is_ascii_uppercase()
+                || pb.is_ascii_punctuation()
+                || is_standalone_cli_2char_cmd(&raw[..start].to_ascii_lowercase())
+        };
+        if at_token_head || matches!(b2, b'/' | b'\\' | b'=') || prev_is_ascii_ctx {
+            return Some(start + token_len_to_space);
+        }
+    }
+
+    // 2c. Relative `./`, `.\`, `~/`, `~\` paths (at token head or after `=`, `:`, `(`, `[`, quotes)
+    if (b0 == b'.' || b0 == b'~')
+        && matches!(b1, b'/' | b'\\')
+        && (at_token_head
+            || (start > 0
+                && matches!(
+                    raw.as_bytes()[start - 1],
+                    b'=' | b':' | b'(' | b'[' | b'"' | b'\''
+                )))
+    {
+        return Some(start + token_len_to_space);
+    }
+
+    // 2d. Windows drive paths (`C:\...`, `C:/...`, `d:\...`)
+    if at_token_head && b0.is_ascii_alphabetic() && b1 == b':' && matches!(b2, b'\\' | b'/') {
+        return Some(start + token_len_to_space);
+    }
+
+    // 2e. CLI flags (`--flag`, `--`, `-v`, `-FromDir`, `-1`), Unix `/path`, `@mention`, `$VAR`, `#include`, `.dotfiles`
     if at_token_head {
-        let b0 = bytes[0];
-        let b1 = bytes.get(1).copied().unwrap_or(0);
-        let is_cli_flag = b0 == b'-' && (b1 == b'-' || b1.is_ascii_alphabetic());
-        let is_slash_cmd = (b0 == b'/' && b1.is_ascii_alphanumeric())
-            || ((b0 == b'.' || b0 == b'~') && b1 == b'/');
-        let is_sigil = (b0 == b'@' || b0 == b'$') && (b1.is_ascii_alphanumeric() || b1 == b'_');
-        if is_cli_flag || is_slash_cmd || is_sigil {
-            let len = bytes.iter().position(|&b| b == b' ').unwrap_or(bytes.len());
-            return Some(start + len);
+        let is_cli_flag = b0 == b'-' && (b1 == b'-' || b1.is_ascii_alphanumeric());
+        let is_slash_cmd =
+            b0 == b'/' && (b1.is_ascii_alphanumeric() || matches!(b1, b'_' | b'.' | b'/'));
+        let is_sigil = matches!(b0, b'@' | b'$' | b'#')
+            && (b1.is_ascii_alphanumeric() || matches!(b1, b'_' | b'{' | b'(' | b'/'));
+        let is_dotfile = b0 == b'.' && (b1.is_ascii_alphanumeric() || b1 == b'_');
+        if is_cli_flag || is_slash_cmd || is_sigil || is_dotfile {
+            return Some(start + token_len_to_space);
         }
-        // Leading dotfile (`.gitignore`, `.NET`, `.env`)
-        if b0 == b'.' && b1.is_ascii_alphabetic() {
-            let mut k = 2;
-            while k < bytes.len()
-                && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-' | b'.'))
-            {
-                k += 1;
-            }
-            return Some(start + k);
+    }
+
+    // 2f. Multi-character code & shell operators (`->`, `=>`, `::`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, `//`, `/*`, etc.)
+    if matches!(
+        (b0, b1),
+        (b'-', b'>')
+            | (b'=', b'>')
+            | (b':', b':')
+            | (b'=', b'=')
+            | (b'!', b'=')
+            | (b'<', b'=')
+            | (b'>', b'=')
+            | (b'&', b'&')
+            | (b'|', b'|')
+            | (b'+', b'=')
+            | (b'-', b'=')
+            | (b'*', b'=')
+            | (b'/', b'=')
+            | (b'/', b'/')
+            | (b'/', b'*')
+            | (b'*', b'/')
+            | (b'<', b'<')
+            | (b'>', b'>')
+    ) {
+        return Some(start + 2);
+    }
+
+    // 2g. Dedicated non-Japanese ASCII symbols (`_`, `:`, `;`, `"`, `` ` ``, `$`, `&`, `*`, `(`, `)`, `+`, `=`, `{`, `}`, `|`, `<`, `>`)
+    //     Emits just the contiguous non-JP symbol run so both `"hello"` and `"(きょうは)"` -> `"(今日は)"` segment cleanly!
+    if is_non_jp_ascii_symbol(b0)
+        || (b0 == b'\'' && !(start > 0 && raw.as_bytes()[start - 1].eq_ignore_ascii_case(&b'n')))
+    {
+        let mut k = 1;
+        while k < bytes.len() && is_non_jp_ascii_symbol(bytes[k]) {
+            k += 1;
         }
+        return Some(start + k);
     }
 
     // 3. Multi-uppercase acronym (`IME`, `API`, `WSL`, `GPU`): splits cleanly before lowercase JP (`IMEdekaku` -> `IME` + `dekaku`)!
@@ -1818,7 +1977,14 @@ fn detect_opaque_ascii_span(
             alpha_end += 1;
         }
         let word = &rest[..alpha_end];
-        if word.as_bytes()[1..].iter().any(|b| b.is_ascii_uppercase()) {
+        if let Some(first_upper_rel) = word.as_bytes()[1..]
+            .iter()
+            .position(|b| b.is_ascii_uppercase())
+            .map(|p| p + 1)
+            && !(bytes[0].is_ascii_lowercase()
+                && first_upper_rel >= 2
+                && ends_with_japanese_clause_boundary(&word[..first_upper_rel]))
+        {
             // Check if a prefix of `word` containing the last uppercase letter matches a known
             // English/brand word (e.g. `GitHubdekensaku` -> `GitHub` [0..6] + `dekensaku`!)
             let last_upper_rel = word
@@ -1841,43 +2007,131 @@ fn detect_opaque_ascii_span(
         }
     }
 
-    // 5. Tokens containing digits, underscores, or internal file-extension dots (`snake_case`,
-    //    `Cargo.toml`, `v2.3.2`, `mini8m`, `x86_64`) starting at an ASCII alphanumeric char.
+    // 5. Alphanumeric-headed paths, dotted filenames/versions, formatted numbers, and hyphenated/snake identifiers
+    //    (`crates/halfcut-ime/src/lib.rs`, `dist\halfcut`, `Cargo.toml`, `v0.1.6`, `127.0.0.1:41919`,
+    //     `3.14`, `1,000`, `halfcut-win-tsf`, `snake_case`, `mini8m`, `x86_64`).
     if bytes[0].is_ascii_alphanumeric() {
         let mut k = 0;
         let mut has_digit = false;
         let mut has_underscore = false;
         let mut has_internal_dot = false;
+        let mut has_backslash = false;
+        let mut has_digit_punct = false;
+        let mut has_hyphen = false;
+        let mut slash_count = 0usize;
+        let mut last_non_alpha_end = 0usize;
+
         while k < bytes.len() {
             let b = bytes[k];
             if b.is_ascii_digit() {
                 has_digit = true;
                 k += 1;
+                last_non_alpha_end = k;
             } else if b == b'_' {
                 has_underscore = true;
                 k += 1;
+                last_non_alpha_end = k;
+            } else if b == b'\\' {
+                has_backslash = true;
+                k += 1;
+                last_non_alpha_end = k;
             } else if b == b'.'
                 && k > 0
-                && bytes.get(k + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                && bytes.get(k + 1).is_some_and(|n| {
+                    n.is_ascii_alphanumeric() || matches!(*n, b'.' | b'/' | b'\\' | b'_')
+                })
             {
                 has_internal_dot = true;
                 k += 1;
-            } else if b.is_ascii_alphabetic()
-                || (b == b'-'
-                    && (has_digit || has_underscore || has_internal_dot)
-                    && bytes.get(k + 1).is_some_and(|n| n.is_ascii_alphanumeric()))
+                last_non_alpha_end = k;
+            } else if k > 0
+                && ((b == b','
+                    && bytes[k - 1].is_ascii_digit()
+                    && bytes.get(k + 1).is_some_and(|n| n.is_ascii_digit()))
+                    || (b == b':'
+                        && (has_digit || bytes[k - 1].is_ascii_digit())
+                        && bytes.get(k + 1).is_some_and(|n| n.is_ascii_alphanumeric()))
+                    || (b == b'%' && bytes[k - 1].is_ascii_digit()))
             {
+                has_digit_punct = true;
+                k += 1;
+                last_non_alpha_end = k;
+            } else if b == b'-'
+                && k > 0
+                && bytes.get(k + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                && (has_digit
+                    || has_underscore
+                    || has_internal_dot
+                    || has_backslash
+                    || has_hyphen
+                    || slash_count > 0
+                    || bytes[0].is_ascii_uppercase()
+                    || (k >= 3
+                        && strict_native_romaji_to_hiragana(&rest[..k].to_ascii_lowercase())
+                            .is_none()))
+            {
+                has_hyphen = true;
+                k += 1;
+                last_non_alpha_end = k;
+            } else if b == b'/' && k > 0 {
+                let first_seg_lower = rest[..k].to_ascii_lowercase();
+                let rest_to_space = &rest[k + 1..token_len_to_space];
+                let lookahead_has_path_marker = rest_to_space
+                    .bytes()
+                    .any(|c| matches!(c, b'/' | b'\\' | b'.' | b'_' | b'-') || c.is_ascii_digit());
+                let is_ascii_dir = has_digit
+                    || has_underscore
+                    || has_internal_dot
+                    || has_backslash
+                    || has_hyphen
+                    || slash_count > 0
+                    || lookahead_has_path_marker
+                    || is_path_root_dir_word(&first_seg_lower)
+                    || (k >= 2 && strict_native_romaji_to_hiragana(&first_seg_lower).is_none());
+                if is_ascii_dir {
+                    slash_count += 1;
+                    k += 1;
+                    last_non_alpha_end = k;
+                } else {
+                    break;
+                }
+            } else if b.is_ascii_alphabetic() {
                 k += 1;
             } else {
                 break;
             }
         }
-        if has_digit || has_underscore || has_internal_dot {
-            // Only lock from `start` if `start` is at token head or preceded by a clean JP boundary;
-            // otherwise let an earlier JP prefix finish before the digit/identifier.
-            if at_token_head || bytes[0].is_ascii_digit() || bytes[0].is_ascii_uppercase() {
-                return Some(start + k);
+
+        // If a numeric/version token (e.g. `v0.1.6` or `3`) was immediately followed by a Japanese
+        // particle or counter without a space (`v0.1.6nikoushin` -> `v0.1.6` + `に更新`, `3nichime` -> `3` + `日目`),
+        // split cleanly right after the last digit!
+        if last_non_alpha_end > 0
+            && last_non_alpha_end < k
+            && bytes[last_non_alpha_end - 1].is_ascii_digit()
+        {
+            let alpha_tail = rest[last_non_alpha_end..k].to_ascii_lowercase();
+            let is_jp_counter_or_particle = starts_with_japanese_particle_or_aux(&alpha_tail)
+                || [
+                    "nichi", "kai", "ko", "nin", "sai", "ji", "jikan", "fun", "pun", "byou", "nen",
+                    "gatsu", "en", "mai", "hon", "bon", "pon", "hiki", "biki", "piki", "tsu",
+                ]
+                .iter()
+                .any(|c| alpha_tail.starts_with(c));
+            if is_jp_counter_or_particle {
+                k = last_non_alpha_end;
             }
+        }
+
+        if (has_digit
+            || has_underscore
+            || has_internal_dot
+            || has_backslash
+            || has_digit_punct
+            || has_hyphen
+            || slash_count > 0)
+            && (at_token_head || bytes[0].is_ascii_digit() || bytes[0].is_ascii_uppercase())
+        {
+            return Some(start + k);
         }
     }
 
@@ -1962,14 +2216,17 @@ where
     let bytes = raw_preedit.as_bytes();
 
     // If the entire string is a pure consonant shorthand skeleton (`nhng`, `rgt`, `kntw`) and NOT
-    // a known English word or opaque token, preserve it intact as a single Japanese span so
-    // Halfcut's isolated neural consonant-shorthand rescue handles it cleanly.
+    // a known English word / CLI command (`cd`, `ls`, `ssh`, `pwd`, `ghq`) or opaque token,
+    // preserve it intact as a single Japanese span so Halfcut's consonant-shorthand lattice handles it.
+    let raw_lower_whole = raw_preedit.to_ascii_lowercase();
     if romaji_fallback::is_pure_consonant_skeleton(raw_preedit)
+        && !lookup_core_english(&raw_lower_whole)
+        && !is_standalone_cli_2char_cmd(&raw_lower_whole)
         && !(raw_preedit
             .bytes()
             .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
-            && lookup_english_tier_combined(raw_preedit, dict).is_some())
-        && learned_lookup(raw_preedit) != Some(LearnedLangPref::English)
+            && lookup_english_tier_combined(&raw_lower_whole, dict).is_some())
+        && learned_lookup(&raw_lower_whole) != Some(LearnedLangPref::English)
     {
         return SegmentedInput {
             spans: vec![JpEnSpan::Japanese {
@@ -2026,7 +2283,7 @@ where
             continue;
         }
 
-        // B. Hard opaque ASCII span (`https://...`, `--flag`, `IME`, `GitHub`, `Cargo.toml`)
+        // B. Hard opaque ASCII span (`https://...`, `../`, `--flag`, `IME`, `GitHub`, `Cargo.toml`)
         if let Some(opaque_end) = detect_opaque_ascii_span(raw_preedit, i, dict)
             && opaque_end > i
         {
@@ -2041,6 +2298,43 @@ where
                     dp[opaque_end][next_s] = cand;
                     back[opaque_end][next_s] = (i, prev_s, true);
                 }
+            }
+        }
+
+        // B2. Spaced English / CLI command continuation (`State 3 -> State 3`):
+        //     Once a literal `' '` space exists in `raw_preedit` (`State 3`, e.g. `"cd "`, `"git add "`,
+        //     `"I want to go"`), keep punctuation/paths (`"."`, `".."`, `"~"`, `"-"`, `"/"`, `"!"`, `"?"`)
+        //     and arbitrary CLI folder/branch arguments (`"cd sakura"`, `"mkdir mydir"`) in half-width ASCII!
+        if dp[i][3] < INF / 2 {
+            let tok_len = bytes[i..].iter().position(|&b| b == b' ').unwrap_or(n - i);
+            if tok_len > 0 {
+                let tok_end = i + tok_len;
+                let tok = &raw_preedit[i..tok_end];
+                let has_non_alpha = !tok.bytes().all(|b| b.is_ascii_alphabetic());
+                let tok_cost = if has_non_alpha {
+                    20 + 18 * (tok_len as i64)
+                } else {
+                    75 * (tok_len as i64)
+                };
+                let cand = dp[i][3] + tok_cost;
+                if cand < dp[tok_end][3] {
+                    dp[tok_end][3] = cand;
+                    back[tok_end][3] = (i, 3, true);
+                }
+            }
+        }
+
+        // B3. Sentence punctuation directly attached to a pure-English head word (`"Hello,"` -> `"Hello, world!"`,
+        //     `"Really?"`, `"Yes!"`), without affecting mixed JP+EN (`"これはGoogle?"` -> `"これはGoogle？"`).
+        if dp[i][2] < INF / 2
+            && back[i][2].0 == 0
+            && matches!(bytes[i], b',' | b'.' | b'!' | b'?')
+            && (i + 1 == n || bytes.get(i + 1) == Some(&b' '))
+        {
+            let cand = dp[i][2] + 25;
+            if cand < dp[i + 1][2] {
+                dp[i + 1][2] = cand;
+                back[i + 1][2] = (i, 2, true);
             }
         }
 
@@ -2076,9 +2370,15 @@ where
                 .or_else(|| lower.strip_suffix("'d"))
                 .unwrap_or(&lower);
 
+            let is_cli_2char = is_standalone_cli_2char_cmd(&lower)
+                && at_left_space
+                && (j == n || matches!(bytes[j], b' ' | b'.' | b'/' | b'\\'));
+
             let tier = if learned == Some(LearnedLangPref::English) {
                 Some(0u8)
-            } else if slice == "I" && (at_left_space && (j == n || bytes[j] == b' ')) {
+            } else if is_cli_2char
+                || (slice == "I" && (at_left_space && (j == n || bytes[j] == b' ')))
+            {
                 Some(1u8)
             } else {
                 lookup_english_tier_combined(base_lower, dict)
@@ -2133,12 +2433,13 @@ where
                         .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
                     if !starts_upper
                         && !has_en_vowel
+                        && !is_cli_2char
                         && !(i == 0 && j == n && lookup_core_english(&lower))
                     {
                         continue;
                     }
-                    // 1. Block 1–2 char words (`to`, `in`, `no`, `me`, `on`, `be`) unless `"I"` at `0..1`
-                    if lower.len() < 3 && slice != "I" {
+                    // 1. Block 1–2 char words (`to`, `in`, `no`, `me`, `on`, `be`) unless `"I"` at `0..1` or CLI 2-char command (`cd`, `ls`)
+                    if lower.len() < 3 && slice != "I" && !is_cli_2char {
                         continue;
                     }
                     if slice == "I" && !(i == 0 && j == n) {
@@ -2702,5 +3003,99 @@ mod tests {
 
         let en_arrow_en = segment_mixed_input("googlezlgithub", None, true, |_| None);
         assert_eq!(en_arrow_en.mixed_yomi_convert, "google→github");
+    }
+
+    #[test]
+    fn contextual_symbol_path_and_cli_auto_conversion_preserves_japanese_punctuation() {
+        // Parent directory & shell navigation (`..`, `../`, `..\`, `cd ..`, `cd..`, `cd ~`, `cd -`, `cd /`)
+        for cmd in [
+            "..",
+            "../",
+            "..\\",
+            "../..",
+            "./",
+            ".\\",
+            "~/",
+            "~\\",
+            "cd",
+            "cd .",
+            "cd ..",
+            "cd ../..",
+            "cd ..\\..",
+            "cd..",
+            "cd ~",
+            "cd -",
+            "cd /",
+            "cd sakura",
+            "ls -la ../dist",
+            "git add .",
+            ".\\packaging\\windows\\update.cmd -FromDir .\\dist\\halfcut-windows-x86_64 -SelfElevate",
+            "C:\\Program Files\\Halfcut",
+            "\\\\wsl.localhost\\nix_0\\home\\nixos",
+            "crates/halfcut-ime/src/lib.rs",
+            "packaging/windows/update.cmd",
+            "halfcut-win-tsf",
+            "fn main() -> i32",
+            "a != b && c >= 0",
+            "Hello, world!",
+            "I want to go to the park.",
+            "What is this?",
+        ] {
+            let seg = segment_mixed_input(cmd, None, true, |_| None);
+            assert_eq!(seg.mixed_yomi_convert, cmd, "failed on `{cmd}`");
+            assert!(seg.is_all_english, "expected is_all_english on `{cmd}`");
+            assert!(
+                seg.ends_with_english,
+                "expected ends_with_english on `{cmd}`"
+            );
+        }
+
+        // Japanese punctuation, Katakana prolonged sound `ー`, `・`, `「」`, `z.`/`zl`, and shorthands remain 100% intact!
+        assert_eq!(
+            segment_mixed_input("kyouha,iitenkidesu.", None, true, |_| None).mixed_yomi_convert,
+            "きょうは、いいてんきです。"
+        );
+        assert_eq!(
+            segment_mixed_input("ra-men", None, true, |_| None).mixed_yomi_convert,
+            "らーめん"
+        );
+        assert_eq!(
+            segment_mixed_input("ko-hi-", None, true, |_| None).mixed_yomi_convert,
+            "こーひー"
+        );
+        assert_eq!(
+            segment_mixed_input("mane-ja-", None, true, |_| None).mixed_yomi_convert,
+            "まねーじゃー"
+        );
+        assert_eq!(
+            segment_mixed_input("toukyou/oosaka", None, true, |_| None).mixed_yomi_convert,
+            "とうきょう・おおさか"
+        );
+        assert_eq!(
+            segment_mixed_input("[konnnichiha]", None, true, |_| None).mixed_yomi_convert,
+            "「こんにちは」"
+        );
+        assert_eq!(
+            segment_mixed_input("korehaGoogle?", None, true, |_| None).mixed_yomi_convert,
+            "これはGoogle？"
+        );
+        assert_eq!(
+            segment_mixed_input("v0.1.6nikoushin", None, true, |_| None).mixed_yomi_convert,
+            "v0.1.6にこうしん"
+        );
+        assert_eq!(
+            segment_mixed_input("3nichime", None, true, |_| None).mixed_yomi_convert,
+            "3にちめ"
+        );
+        assert_eq!(
+            segment_mixed_input("(kyouha)", None, true, |_| None).mixed_yomi_convert,
+            "(きょうは)"
+        );
+        assert_eq!(
+            segment_mixed_input("z.", None, true, |_| None).mixed_yomi_convert,
+            "…"
+        );
+        let rgt = segment_mixed_input("rgt", None, true, |_| None);
+        assert!(rgt.has_shorthand && !rgt.is_all_english);
     }
 }
