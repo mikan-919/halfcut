@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod tray_assets;
+
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -18,6 +20,9 @@ use halfcut_ipc::{
     IpcRequest, IpcResponse, WireImeView, WireKey, decode_request, encode_response, read_frame,
     write_frame,
 };
+use tray_assets::TrayStatusSummary;
+
+type ShutdownHook = Arc<Mutex<Option<Box<dyn Fn() + Send + 'static>>>>;
 
 pub struct DaemonConfig {
     pub endpoint: String,
@@ -153,11 +158,7 @@ impl DaemonCore {
     pub fn daemon_info_response(&self) -> IpcResponse {
         let eng = self.session.engine();
         let st = eng.stats();
-        let preset = if self.session.dictionary().is_some() {
-            format!("{}+mozc-lattice", eng.spec().preset)
-        } else {
-            eng.spec().preset.clone()
-        };
+        let preset = self.effective_preset();
         IpcResponse::DaemonInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             model_path: self.model_path.clone(),
@@ -167,6 +168,43 @@ impl DaemonCore {
             committed_clauses: st.committed_clauses,
             zbt_updates: st.zbt_updates,
         }
+    }
+
+    pub fn effective_preset(&self) -> String {
+        let eng = self.session.engine();
+        if self.session.dictionary().is_some() {
+            format!("{}+mozc-lattice", eng.spec().preset)
+        } else {
+            eng.spec().preset.clone()
+        }
+    }
+
+    pub fn tray_summary(&self, endpoint: &str) -> TrayStatusSummary {
+        let st = self.session.engine().stats();
+        TrayStatusSummary {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            preset: self.effective_preset(),
+            model_path: self.model_path.clone(),
+            endpoint: endpoint.to_string(),
+            committed_clauses: st.committed_clauses,
+            zbt_updates: st.zbt_updates,
+            state_bytes: st.state_bytes as u64,
+        }
+    }
+
+    pub fn reload_default_or_current(&mut self) -> Result<String, String> {
+        self.reload_model(None)?;
+        Ok(self.effective_preset())
+    }
+
+    pub fn flush_user_delta(&self) -> Result<PathBuf, String> {
+        let target = self
+            .auto_save_delta
+            .clone()
+            .or_else(default_user_delta_path)
+            .ok_or_else(|| "no user delta path configured or discoverable".to_string())?;
+        self.save_delta(&target)?;
+        Ok(target)
     }
 
     pub fn load_delta(&mut self, path: &Path) -> Result<(), String> {
@@ -442,10 +480,19 @@ impl DaemonListener {
     }
 }
 
+fn notify_shutdown_hook(hook: &ShutdownHook) {
+    if let Ok(guard) = hook.lock()
+        && let Some(ref cb) = *guard
+    {
+        cb();
+    }
+}
+
 fn handle_client(
     mut stream: ServerStream,
     core: Arc<Mutex<DaemonCore>>,
     shutdown: Arc<AtomicBool>,
+    on_shutdown: ShutdownHook,
 ) {
     loop {
         let payload = match read_frame(&mut stream) {
@@ -469,24 +516,34 @@ fn handle_client(
         if write_frame(&mut stream, &encoded).is_err() {
             if should_shutdown {
                 shutdown.store(true, Ordering::Release);
+                notify_shutdown_hook(&on_shutdown);
             }
             break;
         }
 
         if should_shutdown {
             shutdown.store(true, Ordering::Release);
+            notify_shutdown_hook(&on_shutdown);
             break;
         }
     }
 }
 
-fn serve_loop(listener: DaemonListener, core: Arc<Mutex<DaemonCore>>, shutdown: Arc<AtomicBool>) {
+fn serve_loop(
+    listener: DaemonListener,
+    core: Arc<Mutex<DaemonCore>>,
+    shutdown: Arc<AtomicBool>,
+    on_shutdown: ShutdownHook,
+) {
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok(stream) => {
                 let core_cloned = Arc::clone(&core);
                 let shutdown_cloned = Arc::clone(&shutdown);
-                thread::spawn(move || handle_client(stream, core_cloned, shutdown_cloned));
+                let hook_cloned = Arc::clone(&on_shutdown);
+                thread::spawn(move || {
+                    handle_client(stream, core_cloned, shutdown_cloned, hook_cloned)
+                });
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -498,6 +555,69 @@ fn serve_loop(listener: DaemonListener, core: Arc<Mutex<DaemonCore>>, shutdown: 
                 thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+}
+
+pub struct RunningDaemon {
+    pub bound_endpoint: String,
+    pub core: Arc<Mutex<DaemonCore>>,
+    pub shutdown: Arc<AtomicBool>,
+    on_shutdown: ShutdownHook,
+    server_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl RunningDaemon {
+    pub fn start(
+        config: DaemonConfig,
+        engine: HalfcutEngine,
+        model_path: impl Into<String>,
+    ) -> io::Result<Self> {
+        let (listener, bound_endpoint) = DaemonListener::bind(&config.endpoint)?;
+        eprintln!("halfcutd listening on {bound_endpoint}");
+        let core = Arc::new(Mutex::new(
+            DaemonCore::new(engine, config.auto_save_delta).with_model_path(model_path),
+        ));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let on_shutdown: ShutdownHook = Arc::new(Mutex::new(None));
+
+        let core_bg = Arc::clone(&core);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let hook_bg = Arc::clone(&on_shutdown);
+        let server_thread = thread::Builder::new()
+            .name("halfcutd-ipc".to_string())
+            .spawn(move || serve_loop(listener, core_bg, shutdown_bg, hook_bg))?;
+
+        Ok(Self {
+            bound_endpoint,
+            core,
+            shutdown,
+            on_shutdown,
+            server_thread: Some(server_thread),
+        })
+    }
+
+    pub fn set_on_shutdown_hook(&mut self, hook: Box<dyn Fn() + Send + 'static>) {
+        if let Ok(mut guard) = self.on_shutdown.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    pub fn request_shutdown_and_save(&self) {
+        if let Ok(mut guard) = self.core.lock() {
+            let _ = guard.handle_request(IpcRequest::Shutdown);
+        }
+        self.shutdown.store(true, Ordering::Release);
+        notify_shutdown_hook(&self.on_shutdown);
+    }
+
+    pub fn join_in_place(&mut self) {
+        if let Some(handle) = self.server_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn join(mut self) {
+        self.join_in_place();
     }
 }
 
@@ -516,7 +636,8 @@ pub fn run_server_with_model_path(
         DaemonCore::new(engine, config.auto_save_delta).with_model_path(model_path),
     ));
     let shutdown = Arc::new(AtomicBool::new(false));
-    serve_loop(listener, core, shutdown);
+    let on_shutdown: ShutdownHook = Arc::new(Mutex::new(None));
+    serve_loop(listener, core, shutdown, on_shutdown);
     Ok(())
 }
 
@@ -527,6 +648,7 @@ pub fn spawn_in_background(
     let (listener, bound) = DaemonListener::bind(endpoint)?;
     let core = Arc::new(Mutex::new(DaemonCore::new(engine, None)));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let handle = thread::spawn(move || serve_loop(listener, core, shutdown));
+    let on_shutdown: ShutdownHook = Arc::new(Mutex::new(None));
+    let handle = thread::spawn(move || serve_loop(listener, core, shutdown, on_shutdown));
     Ok((bound, handle))
 }

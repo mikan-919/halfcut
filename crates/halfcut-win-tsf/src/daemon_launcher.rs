@@ -127,8 +127,9 @@ fn spawn_daemon_if_unreachable(dll_path: Option<&Path>) {
     type WORD = u16;
     type HANDLE = *mut c_void;
 
+    // Note: Win32 `CreateProcessW` rejects combining `CREATE_NO_WINDOW` with `DETACHED_PROCESS`
+    // (`ERROR_INVALID_PARAMETER`). `CREATE_NO_WINDOW` alone works for both GUI and console targets.
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
-    const DETACHED_PROCESS: DWORD = 0x0000_0008;
 
     #[repr(C)]
     struct STARTUPINFOW {
@@ -237,7 +238,7 @@ fn spawn_daemon_if_unreachable(dll_path: Option<&Path>) {
             ptr::null(),
             ptr::null(),
             0,
-            CREATE_NO_WINDOW | DETACHED_PROCESS,
+            CREATE_NO_WINDOW,
             ptr::null(),
             cwd_ptr,
             &si,

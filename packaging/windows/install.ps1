@@ -3,7 +3,8 @@ param(
     [string]$InstallRoot = "$env:ProgramFiles\Halfcut",
     [string]$SourceDir = $PSScriptRoot,
     [switch]$NoAutoStart,
-    [switch]$SelfElevate
+    [switch]$SelfElevate,
+    [switch]$DeferUserStartup
 )
 
 Set-StrictMode -Version Latest
@@ -37,6 +38,30 @@ function Resolve-ModelDir([string]$Base) {
         }
     }
     return $null
+}
+
+function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
+    $DaemonExe = Join-Path $Root "bin\halfcutd.exe"
+    $CliExe = Join-Path $Root "bin\halfcut.exe"
+    if ($ConfigureAutoStart) {
+        $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (-not (Test-Path $RunKey)) {
+            New-Item -Path $RunKey -Force | Out-Null
+        }
+        Set-ItemProperty -Path $RunKey -Name "HalfcutDaemon" -Value "`"$DaemonExe`" --default-user-delta"
+    }
+
+    # halfcutd.exe is a GUI-subsystem system-tray executable (windows_subsystem = "windows"),
+    # so launching it directly opens zero console/terminal windows and docks in the Windows system tray.
+    Start-Process -FilePath $DaemonExe -ArgumentList @("--default-user-delta") -WorkingDirectory $Root | Out-Null
+    Start-Sleep -Milliseconds 400
+
+    try {
+        & $CliExe daemon-status
+    } catch {
+        Write-Warning "halfcutd started in the system tray; status check will become available once model finishes loading."
+    }
+    Write-Host "[Halfcut] halfcutd is now running in the Windows System Tray (press Win + Space to select 'Halfcut Japanese IME')."
 }
 
 $ResolvedSourceDir = (Resolve-Path $SourceDir).ProviderPath
@@ -87,12 +112,17 @@ if (-not (Test-IsAdmin)) {
                 "-ExecutionPolicy", "Bypass",
                 "-File", "`"$SelfPath`"",
                 "-InstallRoot", "`"$InstallRoot`"",
-                "-SourceDir", "`"$ResolvedSourceDir`""
+                "-SourceDir", "`"$ResolvedSourceDir`"",
+                "-DeferUserStartup"
             )
             if ($NoAutoStart) {
                 $ArgList += "-NoAutoStart"
             }
             $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait -PassThru
+            if ($ElevatedProc.ExitCode -eq 0) {
+                Write-Host "[Halfcut] Installed Halfcut Japanese IME under $InstallRoot"
+                Start-HalfcutUserSession -Root $InstallRoot -ConfigureAutoStart (-not $NoAutoStart)
+            }
             exit $ElevatedProc.ExitCode
         } finally {
             if ($TempStage -and (Test-Path $TempStage)) {
@@ -179,24 +209,10 @@ foreach ($Dir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction Silent
     }
 }
 
-# 6. Configure user logon auto-start and launch halfcutd.exe in background.
-$DaemonExe = Join-Path $DestBin "halfcutd.exe"
-$CliExe = Join-Path $DestBin "halfcut.exe"
-if (-not $NoAutoStart) {
-    $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    if (-not (Test-Path $RunKey)) {
-        New-Item -Path $RunKey -Force | Out-Null
-    }
-    Set-ItemProperty -Path $RunKey -Name "HalfcutDaemon" -Value "`"$DaemonExe`" --default-user-delta"
-}
-
-Start-Process -FilePath $DaemonExe -ArgumentList @("--default-user-delta") -WorkingDirectory $InstallRoot -WindowStyle Hidden
-Start-Sleep -Milliseconds 350
-
+# 6. Configure user logon auto-start and launch halfcutd.exe in the Windows System Tray
+#    (deferred to the outer non-elevated caller when -SelfElevate was used so HKCU and
+#    process integrity belong to the normal desktop session).
 Write-Host "[Halfcut] Installed Halfcut Japanese IME (slot: $SlotId) under $InstallRoot"
-try {
-    & $CliExe daemon-status
-} catch {
-    Write-Warning "halfcutd started; status check will become available once model finishes loading."
+if (-not $DeferUserStartup) {
+    Start-HalfcutUserSession -Root $InstallRoot -ConfigureAutoStart (-not $NoAutoStart)
 }
-Write-Host "[Halfcut] Press Win + Space to select 'Halfcut Japanese IME'."

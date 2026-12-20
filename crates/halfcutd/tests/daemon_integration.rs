@@ -226,3 +226,62 @@ fn daemon_info_and_live_model_hot_reload_preserves_zbt_vocabulary() {
     );
     handle.join().expect("daemon thread should exit cleanly");
 }
+
+#[test]
+fn running_daemon_shutdown_hook_and_tray_summary_work_end_to_end() {
+    use halfcutd::{DaemonConfig, RunningDaemon};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let delta_path =
+        std::env::temp_dir().join(format!("halfcutd-tray-delta-{}.hczbt", std::process::id()));
+    let _ = std::fs::remove_file(&delta_path);
+
+    let mut daemon = RunningDaemon::start(
+        DaemonConfig {
+            endpoint: "127.0.0.1:0".to_string(),
+            auto_save_delta: Some(delta_path.clone()),
+        },
+        HalfcutEngine::new_random_micro(3030),
+        "<tray-test-micro>",
+    )
+    .expect("RunningDaemon::start should succeed");
+
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    let hook_fired_clone = Arc::clone(&hook_fired);
+    daemon.set_on_shutdown_hook(Box::new(move || {
+        hook_fired_clone.store(true, Ordering::Release);
+    }));
+
+    let mut client = IpcClient::connect(&daemon.bound_endpoint).expect("connect should succeed");
+    assert_eq!(
+        client
+            .call(&IpcRequest::CommitExplicit {
+                raw_keys: "shibuya".to_string(),
+                committed_text: "渋谷".to_string(),
+            })
+            .unwrap(),
+        IpcResponse::Ack
+    );
+
+    {
+        let guard = daemon.core.lock().unwrap();
+        let summary = guard.tray_summary(&daemon.bound_endpoint);
+        assert_eq!(summary.committed_clauses, 1);
+        assert!(summary.tooltip_text().contains("Halfcut Japanese IME"));
+        let saved = guard.flush_user_delta().expect("flush_user_delta");
+        assert_eq!(saved, delta_path);
+        assert!(delta_path.is_file());
+    }
+
+    assert_eq!(
+        client.call(&IpcRequest::Shutdown).unwrap(),
+        IpcResponse::Ack
+    );
+    daemon.join();
+    assert!(
+        hook_fired.load(Ordering::Acquire),
+        "IPC Shutdown must invoke the tray wake hook"
+    );
+    let _ = std::fs::remove_file(&delta_path);
+}
