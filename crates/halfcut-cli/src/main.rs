@@ -10,9 +10,12 @@ mod verify;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use halfcut_engine::{ConvertOptions, HalfcutEngine};
+use halfcut_ime::ImeSession;
+use halfcut_ime::lattice::{MozcLatticeDict, discover_default_dict_path};
 use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, default_endpoint};
 
 const DEFAULT_MICRO_SEED: u64 = 0x4841_4c46_4355_5431; // "HALFCUT1"
@@ -36,6 +39,10 @@ enum Command {
     DumpMicro {
         out_path: String,
     },
+    BuildDict {
+        mozc_dir: String,
+        out_path: String,
+    },
     DaemonStatus {
         daemon: Option<String>,
     },
@@ -57,6 +64,7 @@ USAGE:
   halfcut verify        [--model <path.hcpt>]
   halfcut bench         [--model <path.hcpt>] [--iters 20]
   halfcut dump-micro    <out.hcpt>
+  halfcut build-dict    --mozc-dir <dictionary_oss_dir> [--out models/halfcut_mozc.hcdict]
   halfcut daemon-status [--daemon <endpoint>]
   halfcut reload-model  [--daemon <endpoint>] [--model <path.hcpt>]
   halfcut daemon-stop   [--daemon <endpoint>]
@@ -81,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 out_path: args[1].clone(),
             })
         }
+        "build-dict" => parse_build_dict(&args[1..]),
         "daemon-status" => parse_daemon_only("daemon-status", &args[1..])
             .map(|daemon| Command::DaemonStatus { daemon }),
         "reload-model" => parse_reload_model(&args[1..]),
@@ -88,6 +97,35 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             .map(|daemon| Command::DaemonStop { daemon }),
         other => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_build_dict(args: &[String]) -> Result<Command, String> {
+    let mut mozc_dir: Option<String> = None;
+    let mut out_path = "models/halfcut_mozc.hcdict".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mozc-dir" => {
+                i += 1;
+                mozc_dir = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--mozc-dir requires a directory path".to_string())?
+                        .clone(),
+                );
+            }
+            "--out" => {
+                i += 1;
+                out_path = args
+                    .get(i)
+                    .ok_or_else(|| "--out requires an output .hcdict path".to_string())?
+                    .clone();
+            }
+            other => return Err(format!("unknown argument for build-dict: {other}")),
+        }
+        i += 1;
+    }
+    let mozc_dir = mozc_dir.ok_or_else(|| "build-dict requires --mozc-dir <dir>".to_string())?;
+    Ok(Command::BuildDict { mozc_dir, out_path })
 }
 
 fn parse_daemon_only(subcmd: &str, args: &[String]) -> Result<Option<String>, String> {
@@ -356,30 +394,28 @@ fn run_convert(
         return Ok(());
     }
 
-    let mut engine = load_engine(model)?;
+    let engine = load_engine(model)?;
+    let dict = discover_default_dict_path()
+        .and_then(|p| MozcLatticeDict::load_from_file(&p).ok())
+        .map(Arc::new);
     let opts = ConvertOptions {
         top_k,
         ..ConvertOptions::default()
     };
+    let mut session = ImeSession::with_options_and_dict(engine, opts, dict);
 
     for clause in clauses {
         let start = Instant::now();
-        let cands = engine.convert_preedit(clause.as_bytes(), &opts);
+        let cands = session.convert_once(clause, top_k);
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         println!("clause: {clause} (standalone, latency={latency_ms:.3} ms)");
         for (idx, c) in cands.iter().enumerate() {
-            println!(
-                "  [{}] {}  (score={:.4}, loops={})",
-                idx + 1,
-                c.text,
-                c.score,
-                c.loops_used
-            );
+            println!("  [{}] {}", idx + 1, c);
         }
 
         if commit && let Some(top) = cands.first() {
-            engine.commit_clause(clause.as_bytes(), &top.text);
+            session.commit_explicit(clause, top);
         }
     }
 
@@ -433,6 +469,22 @@ fn run_dump_micro(out_path: &str) -> Result<(), String> {
         .save_to_file(Path::new(out_path))
         .map_err(|e| format!("failed to write '{out_path}': {e}"))?;
     println!("wrote micro .hcpt checkpoint to {out_path}");
+    Ok(())
+}
+
+fn run_build_dict(mozc_dir: &str, out_path: &str) -> Result<(), String> {
+    let t0 = Instant::now();
+    let dict = MozcLatticeDict::compile_from_mozc_dir(Path::new(mozc_dir))?;
+    dict.save_to_file(Path::new(out_path))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "compiled Mozc lattice dictionary to {} ({} entries, {} unique readings, {} POS IDs in {:.1} ms)",
+        out_path,
+        dict.num_entries(),
+        dict.num_buckets(),
+        dict.num_pos(),
+        elapsed_ms
+    );
     Ok(())
 }
 
@@ -522,6 +574,9 @@ fn main() -> ExitCode {
         Command::Verify { model } => run_verify(model.as_deref()),
         Command::Bench { model, iters } => run_bench(model.as_deref(), iters).map(|()| true),
         Command::DumpMicro { out_path } => run_dump_micro(&out_path).map(|()| true),
+        Command::BuildDict { mozc_dir, out_path } => {
+            run_build_dict(&mozc_dir, &out_path).map(|()| true)
+        }
         Command::DaemonStatus { daemon } => run_daemon_status(daemon.as_deref()).map(|()| true),
         Command::ReloadModel { daemon, model } => {
             run_reload_model(daemon.as_deref(), model.as_deref()).map(|()| true)

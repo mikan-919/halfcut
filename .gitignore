@@ -9,10 +9,12 @@
 # Local bootstrapped Rattle toolchain worktree & logs
 /.toolchain/
 
-# Checkpoints & generated IME streams
+# Checkpoints, binary dictionaries & generated IME streams
 *.hcpt
+*.hcdict
 *.hczbt
 *.hcstream
+/models/MOZC_DICT_LICENSE.txt
 
 # Editor / OS
 .DS_Store

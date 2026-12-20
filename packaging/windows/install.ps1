@@ -61,7 +61,9 @@ if (-not (Test-IsAdmin)) {
                 }
                 $PreModels = Resolve-ModelDir $ResolvedSourceDir
                 if ($PreModels) {
-                    foreach ($M in Get-ChildItem -Path $PreModels -Filter "*.hcpt" -File -ErrorAction SilentlyContinue) {
+                    foreach ($M in Get-ChildItem -Path $PreModels -File -ErrorAction SilentlyContinue | Where-Object {
+                        $_.Extension -in @(".hcpt", ".hcdict") -or $_.Name -eq "MOZC_DICT_LICENSE.txt"
+                    }) {
                         Copy-Item -Force $M.FullName (Join-Path $TempModels $M.Name)
                     }
                 }
@@ -150,8 +152,10 @@ foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1")) {
 }
 
 if ($ModelSrc) {
-    $Hcpts = @(Get-ChildItem -Path $ModelSrc -Filter "*.hcpt" -File -ErrorAction SilentlyContinue)
-    foreach ($H in $Hcpts) {
+    $Assets = @(Get-ChildItem -Path $ModelSrc -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Extension -in @(".hcpt", ".hcdict") -or $_.Name -eq "MOZC_DICT_LICENSE.txt"
+    })
+    foreach ($H in $Assets) {
         Copy-Item -Force $H.FullName (Join-Path $DestModels $H.Name)
     }
 }

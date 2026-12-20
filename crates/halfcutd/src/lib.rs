@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use halfcut_engine::HalfcutEngine;
 use halfcut_format::ZbtSessionDelta;
+use halfcut_ime::lattice::{MozcLatticeDict, discover_default_dict_path};
 use halfcut_ime::{ImeOutcome, ImePhase, ImeSession, ImeView, KeyInput};
 use halfcut_ipc::{
     IpcRequest, IpcResponse, WireImeView, WireKey, decode_request, encode_response, read_frame,
@@ -102,6 +103,28 @@ pub fn default_user_delta_path() -> Option<PathBuf> {
     None
 }
 
+fn try_load_default_dict() -> Option<Arc<MozcLatticeDict>> {
+    let path = discover_default_dict_path()?;
+    match MozcLatticeDict::load_from_file(&path) {
+        Ok(d) => {
+            eprintln!(
+                "halfcutd loaded Mozc lattice dictionary {} ({} entries, {} readings)",
+                path.display(),
+                d.num_entries(),
+                d.num_buckets()
+            );
+            Some(Arc::new(d))
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: failed to load dictionary {}: {err}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 pub struct DaemonCore {
     session: ImeSession,
     active_client_id: Option<u32>,
@@ -112,8 +135,9 @@ pub struct DaemonCore {
 
 impl DaemonCore {
     pub fn new(engine: HalfcutEngine, auto_save_delta: Option<PathBuf>) -> Self {
+        let dict = try_load_default_dict();
         Self {
-            session: ImeSession::new(engine),
+            session: ImeSession::with_dictionary(engine, dict),
             active_client_id: None,
             last_latency_us: 0,
             auto_save_delta,
@@ -129,10 +153,15 @@ impl DaemonCore {
     pub fn daemon_info_response(&self) -> IpcResponse {
         let eng = self.session.engine();
         let st = eng.stats();
+        let preset = if self.session.dictionary().is_some() {
+            format!("{}+mozc-lattice", eng.spec().preset)
+        } else {
+            eng.spec().preset.clone()
+        };
         IpcResponse::DaemonInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             model_path: self.model_path.clone(),
-            preset: eng.spec().preset.clone(),
+            preset,
             step: eng.step(),
             state_bytes: st.state_bytes as u64,
             committed_clauses: st.committed_clauses,
@@ -183,7 +212,8 @@ impl DaemonCore {
             let _ = new_engine.import_zbt_delta(&saved_delta);
         }
 
-        self.session = ImeSession::new(new_engine);
+        let dict = try_load_default_dict().or_else(|| self.session.dictionary().cloned());
+        self.session = ImeSession::with_dictionary(new_engine, dict);
         self.active_client_id = None;
         self.model_path = target_path.to_string_lossy().into_owned();
         Ok(self.daemon_info_response())

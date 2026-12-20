@@ -75,12 +75,14 @@ try {
         Join-Path $RepoRoot $ModelDir
     }
     if (Test-Path $ModelRoot) {
-        $HcptFiles = @(Get-ChildItem -Path $ModelRoot -Filter "*.hcpt" -File -ErrorAction SilentlyContinue)
-        foreach ($M in $HcptFiles) {
+        $ModelAssets = @(Get-ChildItem -Path $ModelRoot -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Extension -in @(".hcpt", ".hcdict") -or $_.Name -eq "MOZC_DICT_LICENSE.txt"
+        })
+        foreach ($M in $ModelAssets) {
             Copy-Item -Force $M.FullName (Join-Path $StageModels $M.Name)
         }
-        if ($HcptFiles.Count -eq 0) {
-            Write-Warning "[Halfcut] No *.hcpt files found in $ModelRoot (daemon will use micro fallback until a model is copied)."
+        if ($ModelAssets.Count -eq 0) {
+            Write-Warning "[Halfcut] No *.hcpt / *.hcdict files found in $ModelRoot (daemon will use micro fallback until a model is copied)."
         }
     }
 

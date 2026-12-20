@@ -1,20 +1,89 @@
-//! Deterministic Kunrei/Hepburn romaji-to-hiragana and hiragana-to-katakana
-//! fallback converter with zero external dependencies.
+//! Deterministic Kunrei/Hepburn romaji-to-hiragana, hiragana-to-katakana,
+//! canonical romaji projection, and consonant-shorthand classification with zero dependencies.
 
+/// Converts Romaji to Hiragana for live `Composing` display.
+///
+/// Keeps a trailing lone `'n'` as `'n'` while typing (so typing `'n'` then `'a'` seamlessly
+/// becomes `"な"`), while immediately converting `tte` -> `"って"`, `nn` -> `"ん"`, etc.
 pub fn romaji_to_hiragana_best_effort(input: &str) -> String {
-    let lower: Vec<char> = input.chars().map(|c| c.to_ascii_lowercase()).collect();
-    if !lower
+    convert_romaji_impl(input, false)
+}
+
+/// Converts Romaji to Hiragana when pressing `Space` / converting a completed preedit.
+///
+/// Resolves a trailing lone `'n'` to `'ん'` whenever the input contains standard kana/vowels
+/// (e.g., `"imasen"` -> `"いません"`, `"nihon"` -> `"にほん"`), while preserving intentional
+/// uppercase English tokens (`"Rustdekaku"` -> `"Rustでかく"`).
+pub fn romaji_to_hiragana_for_convert(input: &str) -> String {
+    convert_romaji_impl(input, true)
+}
+
+/// Returns `true` when `raw_input` is an all-lowercase consonant-only skeleton (`"nhng"`, `"rgt"`, `"kntw"`).
+pub fn is_pure_consonant_skeleton(raw_input: &str) -> bool {
+    let bytes = raw_input.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    if raw_input == "nn" {
+        return false;
+    }
+    !bytes
         .iter()
-        .any(|&c| is_vowel(c) || matches!(c, '-' | '.' | ',' | '[' | ']' | '\''))
-        && !lower.windows(2).any(|w| w[0] == 'n' && w[1] == 'n')
+        .any(|&b| matches!(b, b'a' | b'i' | b'u' | b'e' | b'o'))
+}
+
+/// Returns `true` when `raw_input` contains no uppercase English letters (i.e. not intentional
+/// mixed-case identifiers like `"Rust"` or `"GitHub"`), yet `converted_yomi` still contains
+/// leftover unparsed ASCII consonant letters (such as `"nhng"`, `"rgt"`, `"tkyo"`, `"argto"`, `"knnchwa"`).
+pub fn has_unparsed_lowercase_consonants(raw_input: &str, converted_yomi: &str) -> bool {
+    // Exclude inputs containing 2+ char uppercase acronyms ("IMEdekaku" -> "IMEでかく")
+    if raw_input
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
     {
+        return false;
+    }
+    if !raw_input.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    converted_yomi.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
+    // Preserve intentional uppercase ASCII runs (e.g., "Rust", "GitHub", "IME") verbatim while
+    // converting lowercase romaji runs into Hiragana.
+    let chars: Vec<char> = input.chars().collect();
+    let has_any_lower_vowel_or_punct = chars.iter().any(|&c| {
+        (c.is_ascii_lowercase() && is_vowel(c))
+            || matches!(c, '-' | '.' | ',' | '[' | ']' | '\'' | '?' | '!' | '/')
+    }) || chars
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case(&'n') && w[1].eq_ignore_ascii_case(&'n'));
+
+    if !has_any_lower_vowel_or_punct {
         return input.to_string();
     }
-    let mut out = String::with_capacity(input.len() * 2);
+
+    let mut out = String::with_capacity(input.len() * 3);
     let mut i = 0;
 
-    while i < lower.len() {
-        let c0 = lower[i];
+    while i < chars.len() {
+        // Preserve 2+ letter uppercase acronyms (e.g., "IME", "API", "WSL", "GPU") verbatim,
+        // while normalizing accidental single-letter Shift presses (e.g., "Kyouha" -> "きょうは").
+        if chars[i].is_ascii_uppercase() && chars.get(i + 1).is_some_and(|c| c.is_ascii_uppercase())
+        {
+            while i < chars.len() && chars[i].is_ascii_uppercase() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        let c0 = chars[i].to_ascii_lowercase();
         match c0 {
             '-' => {
                 out.push('ー');
@@ -41,18 +110,46 @@ pub fn romaji_to_hiragana_best_effort(input: &str) -> String {
                 i += 1;
                 continue;
             }
+            '?' => {
+                out.push('？');
+                i += 1;
+                continue;
+            }
+            '!' => {
+                out.push('！');
+                i += 1;
+                continue;
+            }
+            '/' => {
+                out.push('・');
+                i += 1;
+                continue;
+            }
             _ => {}
         }
 
+        let at = |offset: usize| -> Option<char> {
+            let idx = i + offset;
+            let ch = *chars.get(idx)?;
+            if ch.is_ascii_uppercase()
+                && (chars.get(idx + 1).is_some_and(|n| n.is_ascii_uppercase())
+                    || (idx > 0 && chars[idx - 1].is_ascii_uppercase()))
+            {
+                None
+            } else {
+                Some(ch.to_ascii_lowercase())
+            }
+        };
+
         if c0 == 'n' {
-            if let Some(&c1) = lower.get(i + 1) {
+            if let Some(c1) = at(1) {
                 if c1 == '\'' {
                     out.push('ん');
                     i += 2;
                     continue;
                 }
                 if c1 == 'n' {
-                    let after_nn = lower.get(i + 2).copied();
+                    let after_nn = at(2);
                     if matches!(after_nn, Some('a' | 'i' | 'u' | 'e' | 'o' | 'y')) {
                         out.push('ん');
                         i += 1;
@@ -68,42 +165,46 @@ pub fn romaji_to_hiragana_best_effort(input: &str) -> String {
                     continue;
                 }
             } else {
-                out.push('n');
+                if resolve_trailing_n {
+                    out.push('ん');
+                } else {
+                    out.push('n');
+                }
                 i += 1;
                 continue;
             }
         }
 
-        if c0 == 't' && lower.get(i + 1) == Some(&'c') && lower.get(i + 2) == Some(&'h') {
+        if c0 == 't' && at(1) == Some('c') && at(2) == Some('h') {
             out.push('っ');
             i += 1;
             continue;
         }
 
-        if c0.is_ascii_alphabetic() && !is_vowel(c0) && c0 != 'n' && lower.get(i + 1) == Some(&c0) {
+        if c0.is_ascii_alphabetic() && !is_vowel(c0) && c0 != 'n' && at(1) == Some(c0) {
             out.push('っ');
             i += 1;
             continue;
         }
 
-        if i + 4 <= lower.len()
-            && let Some(kana) = match_4(lower[i], lower[i + 1], lower[i + 2], lower[i + 3])
+        if let (Some(c1), Some(c2), Some(c3)) = (at(1), at(2), at(3))
+            && let Some(kana) = match_4(c0, c1, c2, c3)
         {
             out.push_str(kana);
             i += 4;
             continue;
         }
 
-        if i + 3 <= lower.len()
-            && let Some(kana) = match_3(lower[i], lower[i + 1], lower[i + 2])
+        if let (Some(c1), Some(c2)) = (at(1), at(2))
+            && let Some(kana) = match_3(c0, c1, c2)
         {
             out.push_str(kana);
             i += 3;
             continue;
         }
 
-        if i + 2 <= lower.len()
-            && let Some(kana) = match_2(lower[i], lower[i + 1])
+        if let Some(c1) = at(1)
+            && let Some(kana) = match_2(c0, c1)
         {
             out.push_str(kana);
             i += 2;
@@ -135,6 +236,203 @@ pub fn hiragana_to_katakana(input: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Projects a Hiragana reading chunk back into canonical Hepburn Romaji so `Galois-03a`
+/// can score arbitrary sub-clause windows of long multi-clause inputs in-distribution.
+pub fn hiragana_to_canonical_romaji(hira: &str) -> String {
+    let chars: Vec<char> = hira.chars().collect();
+    let mut out = String::with_capacity(chars.len() * 2);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == 'っ' {
+            if let Some(&next_c) = chars.get(i + 1) {
+                let next_rom = single_kana_romaji(next_c);
+                if let Some(first_ch) = next_rom.chars().next()
+                    && first_ch.is_ascii_alphabetic()
+                    && !is_vowel(first_ch)
+                {
+                    out.push(first_ch);
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push_str("xtu");
+            i += 1;
+            continue;
+        }
+
+        if let Some(&next_c) = chars.get(i + 1)
+            && let Some(digraph) = digraph_kana_romaji(c, next_c)
+        {
+            out.push_str(digraph);
+            i += 2;
+            continue;
+        }
+
+        if c == 'ん' {
+            if let Some(&next_c) = chars.get(i + 1) {
+                let next_rom = single_kana_romaji(next_c);
+                if let Some(first_ch) = next_rom.chars().next()
+                    && (is_vowel(first_ch) || first_ch == 'y' || first_ch == 'n')
+                {
+                    out.push_str("nn");
+                    i += 1;
+                    continue;
+                }
+            }
+            out.push('n');
+            i += 1;
+            continue;
+        }
+
+        let rom = single_kana_romaji(c);
+        if !rom.is_empty() {
+            out.push_str(rom);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn digraph_kana_romaji(a: char, b: char) -> Option<&'static str> {
+    match (a, b) {
+        ('き', 'ゃ') => Some("kya"),
+        ('き', 'ゅ') => Some("kyu"),
+        ('き', 'ょ') => Some("kyo"),
+        ('ぎ', 'ゃ') => Some("gya"),
+        ('ぎ', 'ゅ') => Some("gyu"),
+        ('ぎ', 'ょ') => Some("gyo"),
+        ('し', 'ゃ') => Some("sha"),
+        ('し', 'ゅ') => Some("shu"),
+        ('し', 'ぇ') => Some("she"),
+        ('し', 'ょ') => Some("sho"),
+        ('じ', 'ゃ') => Some("ja"),
+        ('じ', 'ゅ') => Some("ju"),
+        ('じ', 'ぇ') => Some("je"),
+        ('じ', 'ょ') => Some("jo"),
+        ('ち', 'ゃ') => Some("cha"),
+        ('ち', 'ゅ') => Some("chu"),
+        ('ち', 'ぇ') => Some("che"),
+        ('ち', 'ょ') => Some("cho"),
+        ('に', 'ゃ') => Some("nya"),
+        ('に', 'ゅ') => Some("nyu"),
+        ('に', 'ょ') => Some("nyo"),
+        ('ひ', 'ゃ') => Some("hya"),
+        ('ひ', 'ゅ') => Some("hyu"),
+        ('ひ', 'ょ') => Some("hyo"),
+        ('び', 'ゃ') => Some("bya"),
+        ('び', 'ゅ') => Some("byu"),
+        ('び', 'ょ') => Some("byo"),
+        ('ぴ', 'ゃ') => Some("pya"),
+        ('ぴ', 'ゅ') => Some("pyu"),
+        ('ぴ', 'ょ') => Some("pyo"),
+        ('み', 'ゃ') => Some("mya"),
+        ('み', 'ゅ') => Some("myu"),
+        ('み', 'ょ') => Some("myo"),
+        ('り', 'ゃ') => Some("rya"),
+        ('り', 'ゅ') => Some("ryu"),
+        ('り', 'ょ') => Some("ryo"),
+        ('て', 'ぃ') => Some("thi"),
+        ('で', 'ぃ') => Some("dhi"),
+        ('ふ', 'ぁ') => Some("fa"),
+        ('ふ', 'ぃ') => Some("fi"),
+        ('ふ', 'ぇ') => Some("fe"),
+        ('ふ', 'ぉ') => Some("fo"),
+        _ => None,
+    }
+}
+
+fn single_kana_romaji(c: char) -> &'static str {
+    match c {
+        'あ' => "a",
+        'い' => "i",
+        'う' => "u",
+        'え' => "e",
+        'お' => "o",
+        'か' => "ka",
+        'き' => "ki",
+        'く' => "ku",
+        'け' => "ke",
+        'こ' => "ko",
+        'が' => "ga",
+        'ぎ' => "gi",
+        'ぐ' => "gu",
+        'げ' => "ge",
+        'ご' => "go",
+        'さ' => "sa",
+        'し' => "shi",
+        'す' => "su",
+        'せ' => "se",
+        'そ' => "so",
+        'ざ' => "za",
+        'じ' => "ji",
+        'ず' => "zu",
+        'ぜ' => "ze",
+        'ぞ' => "zo",
+        'た' => "ta",
+        'ち' => "chi",
+        'つ' => "tsu",
+        'て' => "te",
+        'と' => "to",
+        'だ' => "da",
+        'ぢ' => "di",
+        'づ' => "du",
+        'で' => "de",
+        'ど' => "do",
+        'な' => "na",
+        'に' => "ni",
+        'ぬ' => "nu",
+        'ね' => "ne",
+        'の' => "no",
+        'は' => "ha",
+        'ひ' => "hi",
+        'ふ' => "fu",
+        'へ' => "he",
+        'ほ' => "ho",
+        'ば' => "ba",
+        'び' => "bi",
+        'ぶ' => "bu",
+        'べ' => "be",
+        'ぼ' => "bo",
+        'ぱ' => "pa",
+        'ぴ' => "pi",
+        'ぷ' => "pu",
+        'ぺ' => "pe",
+        'ぽ' => "po",
+        'ま' => "ma",
+        'み' => "mi",
+        'む' => "mu",
+        'め' => "me",
+        'も' => "mo",
+        'や' => "ya",
+        'ゆ' => "yu",
+        'よ' => "yo",
+        'ら' => "ra",
+        'り' => "ri",
+        'る' => "ru",
+        'れ' => "re",
+        'ろ' => "ro",
+        'わ' => "wa",
+        'を' => "wo",
+        'ん' => "n",
+        'ー' => "-",
+        '。' => ".",
+        '、' => ",",
+        'ぁ' => "xa",
+        'ぃ' => "xi",
+        'ぅ' => "xu",
+        'ぇ' => "xe",
+        'ぉ' => "xo",
+        'ゃ' => "xya",
+        'ゅ' => "xyu",
+        'ょ' => "xyo",
+        'ゔ' => "vu",
+        _ => "",
+    }
 }
 
 #[inline]
@@ -176,6 +474,10 @@ fn match_3(a: char, b: char, c: char) -> Option<&'static str> {
         ('t', 'h', 'u') => Some("てゅ"),
         ('t', 'h', 'e') => Some("てぇ"),
         ('t', 'h', 'o') => Some("てょ"),
+        ('t', 'w', 'u') => Some("とぅ"),
+        ('d', 'w', 'u') => Some("どぅ"),
+        ('k', 'w', 'a') => Some("くぁ"),
+        ('g', 'w', 'a') => Some("ぐぁ"),
         ('k', 'y', 'a') => Some("きゃ"),
         ('k', 'y', 'i') => Some("きぃ"),
         ('k', 'y', 'u') => Some("きゅ"),
@@ -252,20 +554,24 @@ fn match_3(a: char, b: char, c: char) -> Option<&'static str> {
 
 fn match_2(a: char, b: char) -> Option<&'static str> {
     match (a, b) {
-        ('k', 'a') => Some("か"),
+        ('k', 'a') | ('c', 'a') => Some("か"),
         ('k', 'i') => Some("き"),
-        ('k', 'u') => Some("く"),
+        ('k', 'u') | ('c', 'u') | ('q', 'u') => Some("く"),
         ('k', 'e') => Some("け"),
-        ('k', 'o') => Some("こ"),
+        ('k', 'o') | ('c', 'o') => Some("こ"),
+        ('q', 'a') => Some("くぁ"),
+        ('q', 'i') => Some("くぃ"),
+        ('q', 'e') => Some("くぇ"),
+        ('q', 'o') => Some("くぉ"),
         ('g', 'a') => Some("が"),
         ('g', 'i') => Some("ぎ"),
         ('g', 'u') => Some("ぐ"),
         ('g', 'e') => Some("げ"),
         ('g', 'o') => Some("ご"),
         ('s', 'a') => Some("さ"),
-        ('s', 'i') => Some("し"),
+        ('s', 'i') | ('c', 'i') => Some("し"),
         ('s', 'u') => Some("す"),
-        ('s', 'e') => Some("せ"),
+        ('s', 'e') | ('c', 'e') => Some("せ"),
         ('s', 'o') => Some("そ"),
         ('z', 'a') => Some("ざ"),
         ('z', 'i') | ('j', 'i') => Some("じ"),
@@ -290,7 +596,7 @@ fn match_2(a: char, b: char) -> Option<&'static str> {
         ('n', 'i') => Some("に"),
         ('n', 'u') => Some("ぬ"),
         ('n', 'e') => Some("ね"),
-        ('n', 'o') => Some("の"),
+        ('n', 'o') => Some("no_placeholder_never"),
         ('h', 'a') => Some("は"),
         ('h', 'i') => Some("ひ"),
         ('h', 'u') | ('f', 'u') => Some("ふ"),
@@ -339,6 +645,13 @@ fn match_2(a: char, b: char) -> Option<&'static str> {
         ('x', 'o') | ('l', 'o') => Some("ぉ"),
         _ => None,
     }
+    .map(|s| {
+        if s == "no_placeholder_never" {
+            "の"
+        } else {
+            s
+        }
+    })
 }
 
 fn match_1(c: char) -> Option<&'static str> {
@@ -369,6 +682,8 @@ mod tests {
         assert_eq!(romaji_to_hiragana_best_effort("siti"), "しち");
         assert_eq!(romaji_to_hiragana_best_effort("tsuki"), "つき");
         assert_eq!(romaji_to_hiragana_best_effort("tuki"), "つき");
+        assert_eq!(romaji_to_hiragana_best_effort("tte"), "って");
+        assert_eq!(romaji_to_hiragana_for_convert("imasen"), "いません");
     }
 
     #[test]
@@ -382,5 +697,15 @@ mod tests {
     #[test]
     fn preserves_consonant_skeleton() {
         assert_eq!(romaji_to_hiragana_best_effort("kntw"), "kntw");
+        assert!(is_pure_consonant_skeleton("nhng"));
+        assert!(!is_pure_consonant_skeleton("tte"));
+        assert!(!is_pure_consonant_skeleton("tanni"));
+    }
+
+    #[test]
+    fn canonical_romaji_roundtrip() {
+        let yomi = "いったことのないことまでいってくるのとたんにせいどがわるい";
+        let rom = hiragana_to_canonical_romaji(yomi);
+        assert_eq!(romaji_to_hiragana_for_convert(&rom), yomi);
     }
 }

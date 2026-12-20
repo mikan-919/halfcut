@@ -392,6 +392,44 @@ impl HalfcutEngine {
         total_lp
     }
 
+    /// Looks up exact user-committed ZBT episodic entries for `raw_keys` in O(r_fast).
+    pub fn lookup_episodic(&self, raw_keys: &[u8]) -> Vec<(String, u32)> {
+        self.zbt.lookup_episodic(raw_keys)
+    }
+
+    /// Scores multiple candidate UTF-8 targets sharing the same `raw_keys` input prefix,
+    /// running `observe_preedit(raw_keys)` only once across the batch.
+    pub fn score_candidates_shared_prefix(&self, raw_keys: &[u8], targets: &[String]) -> Vec<f32> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut bw_base = self.bw_state.clone();
+        let mut tr_base = self.tr_state.clone();
+        self.observe_preedit(raw_keys, &mut bw_base, &mut tr_base);
+
+        let mut scores = Vec::with_capacity(targets.len());
+        let mut log_probs = [0.0f32; 256];
+        for target_utf8 in targets {
+            let mut bw = bw_base.clone();
+            let mut tr = tr_base.clone();
+            let mut total_lp = 0.0f32;
+            for &tb in target_utf8.as_bytes() {
+                self.peek_next_byte_logprobs(&bw, &mut log_probs);
+                total_lp += log_probs[tb as usize];
+                let _ = self.observe_byte(tb, &mut bw, &mut tr);
+            }
+            self.peek_next_byte_logprobs(&bw, &mut log_probs);
+            total_lp += log_probs[TOK_COMMIT as usize];
+
+            let hits = self.zbt.episodic_hits(raw_keys, target_utf8);
+            if hits > 0 {
+                total_lp += 4.0 + (hits as f32).ln() * 2.0;
+            }
+            scores.push(total_lp);
+        }
+        scores
+    }
+
     pub fn convert_preedit(
         &mut self,
         raw_keys: &[u8],
