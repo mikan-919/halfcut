@@ -3,9 +3,8 @@ use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, WireKey};
 use halfcutd::spawn_in_background;
 
 fn run_multi_client_scenario(endpoint: &str) {
-    let (bound, handle) =
-        spawn_in_background(endpoint, HalfcutEngine::new_random_micro(20261220))
-            .expect("spawn_in_background should succeed");
+    let (bound, handle) = spawn_in_background(endpoint, HalfcutEngine::new_random_micro(20261220))
+        .expect("spawn_in_background should succeed");
 
     let mut client1 = IpcClient::connect(&bound).expect("client1 connect should succeed");
     let mut client2 = IpcClient::connect(&bound).expect("client2 connect should succeed");
@@ -129,14 +128,101 @@ fn multi_client_tcp_focus_switch_and_zbt_sharing() {
 #[cfg(unix)]
 #[test]
 fn multi_client_unix_socket_focus_switch_and_zbt_sharing() {
-    let sock_path = std::env::temp_dir().join(format!(
-        "halfcutd-test-{}.sock",
-        std::process::id()
-    ));
+    let sock_path = std::env::temp_dir().join(format!("halfcutd-test-{}.sock", std::process::id()));
     let endpoint = format!("unix://{}", sock_path.display());
     run_multi_client_scenario(&endpoint);
     assert!(
         !sock_path.exists(),
         "unix socket file should be cleaned up on drop"
     );
+}
+
+#[test]
+fn daemon_info_and_live_model_hot_reload_preserves_zbt_vocabulary() {
+    let (bound, handle) = spawn_in_background("127.0.0.1:0", HalfcutEngine::new_random_micro(1001))
+        .expect("spawn_in_background should succeed");
+    let mut client = IpcClient::connect(&bound).expect("connect should succeed");
+
+    match client.call(&IpcRequest::GetDaemonInfo).unwrap() {
+        IpcResponse::DaemonInfo {
+            version,
+            preset,
+            state_bytes,
+            ..
+        } => {
+            assert!(!version.is_empty());
+            assert!(!preset.is_empty());
+            assert!(state_bytes > 0);
+        }
+        other => panic!("unexpected GetDaemonInfo response: {other:?}"),
+    }
+
+    // Learn a user proper noun in ZBT before hot-reloading weights.
+    assert_eq!(
+        client
+            .call(&IpcRequest::CommitExplicit {
+                raw_keys: "kamakuradaibutsu".to_string(),
+                committed_text: "鎌倉大仏".to_string(),
+            })
+            .unwrap(),
+        IpcResponse::Ack
+    );
+
+    // Invalid model path returns Error without crashing or losing the running engine.
+    match client
+        .call(&IpcRequest::ReloadModel {
+            model_path: Some("/nonexistent/does_not_exist_12345.hcpt".to_string()),
+        })
+        .unwrap()
+    {
+        IpcResponse::Error(_) => {}
+        other => panic!("expected Error on invalid model path, got: {other:?}"),
+    }
+
+    // Write a new .hcpt checkpoint to a temp file and live hot-reload it.
+    let hcpt_path =
+        std::env::temp_dir().join(format!("halfcutd-hotreload-{}.hcpt", std::process::id()));
+    let mut new_eng = HalfcutEngine::new_random_micro(2002);
+    let mut bundle = new_eng.to_hcpt();
+    bundle.step = 777;
+    bundle
+        .save_to_file(&hcpt_path)
+        .expect("save temp .hcpt should succeed");
+    let _ = &mut new_eng;
+
+    match client
+        .call(&IpcRequest::ReloadModel {
+            model_path: Some(hcpt_path.to_string_lossy().into_owned()),
+        })
+        .unwrap()
+    {
+        IpcResponse::DaemonInfo {
+            model_path, step, ..
+        } => {
+            assert_eq!(step, 777);
+            assert!(model_path.contains("halfcutd-hotreload-"));
+        }
+        other => panic!("unexpected ReloadModel response: {other:?}"),
+    }
+
+    // Previously committed ZBT proper noun survives the live model hot-reload!
+    match client
+        .call(&IpcRequest::ConvertOnce {
+            raw_keys: "kamakuradaibutsu".to_string(),
+            top_k: 2,
+        })
+        .unwrap()
+    {
+        IpcResponse::Candidates(cands) => {
+            assert_eq!(cands.first().map(String::as_str), Some("鎌倉大仏"));
+        }
+        other => panic!("unexpected ConvertOnce response: {other:?}"),
+    }
+
+    let _ = std::fs::remove_file(&hcpt_path);
+    assert_eq!(
+        client.call(&IpcRequest::Shutdown).unwrap(),
+        IpcResponse::Ack
+    );
+    handle.join().expect("daemon thread should exit cleanly");
 }

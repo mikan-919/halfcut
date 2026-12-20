@@ -56,10 +56,7 @@ pub fn generate_ibus_component_xml(binary_path: &str, socket_path: &str) -> Stri
 }
 
 fn sanitize_ini_value(input: &str) -> String {
-    input
-        .chars()
-        .filter(|&c| c != '\r' && c != '\n')
-        .collect()
+    input.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
 fn xml_escape(input: &str) -> String {

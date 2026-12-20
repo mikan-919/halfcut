@@ -20,11 +20,18 @@ mod tests;
 
 pub use aligner::{AlignConfig, AlignedClause, AlignedSegment, ReadingAligner};
 pub use dict::ReadingTrie;
-pub use noise::{corrupt_clause, CorruptionMode, CurriculumWeights};
+pub use noise::{CorruptionMode, CurriculumWeights, corrupt_clause};
 pub use prng::Xorshift64Star;
-pub use romaji::{is_kana, is_kanji, kana_to_morae, kana_to_romaji, to_hiragana, RomajiOptions, RomajiScheme};
-pub use splitter::{sanitize_control_bytes, split_clauses, SplitConfig, TOK_ALT, TOK_COMMIT, TOK_IN, TOK_OUT};
-pub use stream::{format_inspect, parse_stream, validate_stream, write_record, StreamRecord, StreamValidationError};
+pub use romaji::{
+    RomajiOptions, RomajiScheme, is_kana, is_kanji, kana_to_morae, kana_to_romaji, to_hiragana,
+};
+pub use splitter::{
+    SplitConfig, TOK_ALT, TOK_COMMIT, TOK_IN, TOK_OUT, sanitize_control_bytes, split_clauses,
+};
+pub use stream::{
+    StreamRecord, StreamValidationError, format_inspect, parse_stream, validate_stream,
+    write_record,
+};
 
 /// Summary statistics emitted by the generation pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

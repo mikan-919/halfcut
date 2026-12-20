@@ -13,6 +13,8 @@ const REQ_RESET_SESSION: u8 = 0x06;
 const REQ_GET_STATS: u8 = 0x07;
 const REQ_SAVE_DELTA: u8 = 0x08;
 const REQ_SHUTDOWN: u8 = 0x09;
+const REQ_GET_DAEMON_INFO: u8 = 0x0A;
+const REQ_RELOAD_MODEL: u8 = 0x0B;
 
 const RESP_PONG: u8 = 0x81;
 const RESP_KEY_OUTCOME: u8 = 0x82;
@@ -20,6 +22,7 @@ const RESP_CANDIDATES: u8 = 0x83;
 const RESP_STATS: u8 = 0x84;
 const RESP_ACK: u8 = 0x85;
 const RESP_ERROR: u8 = 0x86;
+const RESP_DAEMON_INFO: u8 = 0x87;
 
 const KEY_CHAR: u8 = 0x01;
 const KEY_BACKSPACE: u8 = 0x02;
@@ -260,6 +263,11 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
             put_str(&mut out, path);
         }
         IpcRequest::Shutdown => put_u8(&mut out, REQ_SHUTDOWN),
+        IpcRequest::GetDaemonInfo => put_u8(&mut out, REQ_GET_DAEMON_INFO),
+        IpcRequest::ReloadModel { model_path } => {
+            put_u8(&mut out, REQ_RELOAD_MODEL);
+            put_opt_str(&mut out, model_path);
+        }
     }
     out
 }
@@ -290,6 +298,10 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest, String> {
             path: cur.get_str()?,
         },
         REQ_SHUTDOWN => IpcRequest::Shutdown,
+        REQ_GET_DAEMON_INFO => IpcRequest::GetDaemonInfo,
+        REQ_RELOAD_MODEL => IpcRequest::ReloadModel {
+            model_path: cur.get_opt_str()?,
+        },
         other => return Err(format!("unknown IpcRequest tag: {other:#x}")),
     };
     cur.finish()?;
@@ -326,6 +338,24 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             put_u64(&mut out, *zbt_updates);
             put_u64(&mut out, *last_latency_us);
         }
+        IpcResponse::DaemonInfo {
+            version,
+            model_path,
+            preset,
+            step,
+            state_bytes,
+            committed_clauses,
+            zbt_updates,
+        } => {
+            put_u8(&mut out, RESP_DAEMON_INFO);
+            put_str(&mut out, version);
+            put_str(&mut out, model_path);
+            put_str(&mut out, preset);
+            put_u64(&mut out, *step);
+            put_u64(&mut out, *state_bytes);
+            put_u64(&mut out, *committed_clauses);
+            put_u64(&mut out, *zbt_updates);
+        }
         IpcResponse::Ack => put_u8(&mut out, RESP_ACK),
         IpcResponse::Error(msg) => {
             put_u8(&mut out, RESP_ERROR);
@@ -351,6 +381,15 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse, String> {
             committed_clauses: cur.get_u64()?,
             zbt_updates: cur.get_u64()?,
             last_latency_us: cur.get_u64()?,
+        },
+        RESP_DAEMON_INFO => IpcResponse::DaemonInfo {
+            version: cur.get_str()?,
+            model_path: cur.get_str()?,
+            preset: cur.get_str()?,
+            step: cur.get_u64()?,
+            state_bytes: cur.get_u64()?,
+            committed_clauses: cur.get_u64()?,
+            zbt_updates: cur.get_u64()?,
         },
         RESP_ACK => IpcResponse::Ack,
         RESP_ERROR => IpcResponse::Error(cur.get_str()?),

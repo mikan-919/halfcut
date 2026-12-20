@@ -1,11 +1,18 @@
+pub mod candidate_ui;
 pub mod com_tsf;
 pub mod composition;
+pub mod daemon_launcher;
 pub mod key_mapper;
 pub mod registry;
+pub mod tsf_abi;
 
-pub use composition::{
-    IpcTransport, TextRange, TransportBackend, TsfEditAction, TsfTipController,
+pub use candidate_ui::{CandidatePopupLayout, ScreenRect};
+pub use com_tsf::{
+    ClassFactory, HalfcutEditSession, HalfcutTipService, active_dll_ref_count,
+    dll_can_unload_now_impl, dll_get_class_object_impl,
 };
+pub use composition::{IpcTransport, TextRange, TransportBackend, TsfEditAction, TsfTipController};
+pub use daemon_launcher::{candidate_daemon_paths, resolve_existing_daemon_binary};
 pub use key_mapper::{
     KeyAction, KeyContext, KeyModifiers, VK_0, VK_1, VK_9, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL,
     VK_ESCAPE, VK_KANJI, VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
@@ -13,18 +20,26 @@ pub use key_mapper::{
     VK_SPACE, VK_TAB, VK_Z, is_ime_toggle, map_vk_to_key, map_vk_to_wire_key,
 };
 pub use registry::{
-    CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD, Guid, HALFCUT_DLL_NAME,
-    HALFCUT_LANGID_JA_JP, HALFCUT_TIP_NAME, generate_registration_reg_script,
-    generate_unregistration_reg_script,
+    ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SECUREMODE,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, Guid, HALFCUT_DLL_NAME,
+    HALFCUT_LANGID_JA_JP, HALFCUT_TIP_NAME, generate_hklm_registration_reg_script,
+    generate_registration_reg_script, generate_unregistration_reg_script,
 };
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::{Arc, Mutex};
 
     use halfcut_ipc::{IpcRequest, IpcResponse, WireImeView, WireKey};
 
     use super::*;
+    use crate::tsf_abi::*;
 
     struct MockTransport {
         responses: VecDeque<Result<IpcResponse, String>>,
@@ -151,13 +166,11 @@ mod tests {
         assert!(is_ime_toggle(VK_SPACE, KeyModifiers::ctrl()));
         assert!(!is_ime_toggle(VK_SPACE, KeyModifiers::none()));
 
-        // Idle + IME enabled: eats printable letters, passes Return/Back/Ctrl+C.
         assert!(!ctrl.on_test_key_down(VK_RETURN, KeyModifiers::none()));
         assert!(!ctrl.on_test_key_down(VK_BACK, KeyModifiers::none()));
         assert!(ctrl.on_test_key_down(VK_A, KeyModifiers::none()));
         assert!(!ctrl.on_test_key_down(b'C' as u16, KeyModifiers::ctrl()));
 
-        // Toggle off with Ctrl+Space.
         ctrl.backend_mut().push_response(Ok(IpcResponse::Ack));
         assert!(ctrl.on_test_key_down(VK_SPACE, KeyModifiers::ctrl()));
         let (eat, actions) = ctrl.on_key_down(VK_SPACE, KeyModifiers::ctrl());
@@ -165,7 +178,6 @@ mod tests {
         assert!(actions.is_empty());
         assert!(!ctrl.is_ime_enabled());
 
-        // IME disabled: printable letters pass through, toggle is still eaten.
         assert!(!ctrl.on_test_key_down(VK_A, KeyModifiers::none()));
         let (eat, _) = ctrl.on_key_down(VK_A, KeyModifiers::none());
         assert!(!eat);
@@ -179,7 +191,6 @@ mod tests {
     #[test]
     fn test_full_composition_lifecycle_candidate_select_and_focus_loss() {
         let mut mock = MockTransport::new();
-        // 'k' -> StartComposition + preedit "k"
         mock.push_response(Ok(key_outcome(
             false,
             None,
@@ -192,7 +203,6 @@ mod tests {
                 selected_idx: 0,
             },
         )));
-        // 'a' -> preedit "か"
         mock.push_response(Ok(key_outcome(
             false,
             None,
@@ -205,7 +215,6 @@ mod tests {
                 selected_idx: 0,
             },
         )));
-        // Space -> selecting candidates
         mock.push_response(Ok(key_outcome(
             false,
             None,
@@ -218,12 +227,7 @@ mod tests {
                 selected_idx: 0,
             },
         )));
-        // '2' (VK_2 -> Select(1)) -> EndCompositionCommit("課") + hide popup
-        mock.push_response(Ok(key_outcome(
-            false,
-            Some("課"),
-            WireImeView::default(),
-        )));
+        mock.push_response(Ok(key_outcome(false, Some("課"), WireImeView::default())));
 
         let mut ctrl = TsfTipController::new(7, mock);
 
@@ -296,7 +300,6 @@ mod tests {
             }
         );
 
-        // Focus loss sends ResetPreedit unconditionally.
         ctrl.backend_mut().push_response(Ok(IpcResponse::Ack));
         let focus_actions = ctrl.on_set_focus(false);
         assert!(focus_actions.is_empty());
@@ -309,7 +312,6 @@ mod tests {
     #[test]
     fn test_reconnect_and_graceful_disconnect_fallback() {
         let mut mock = MockTransport::new();
-        // First call fails -> reconnect succeeds -> retry succeeds.
         mock.push_response(Err("broken pipe".to_owned()));
         mock.push_reconnect(Ok(()));
         mock.push_response(Ok(key_outcome(
@@ -332,7 +334,6 @@ mod tests {
         assert!(ctrl.is_composing());
         assert_eq!(actions.len(), 2);
 
-        // Next call fails permanently even after reconnect -> cancels composition & passes through.
         ctrl.backend_mut()
             .push_response(Err("daemon down".to_owned()));
         ctrl.backend_mut()
@@ -345,12 +346,12 @@ mod tests {
     }
 
     #[test]
-    fn test_reg_script_generation_contains_clsid_and_japanese_profile() {
-        let script = generate_registration_reg_script(r"C:\Program Files\Halfcut\halfcut_win_tsf.dll");
+    fn test_reg_script_generation_contains_clsid_and_all_win11_categories() {
+        let script =
+            generate_registration_reg_script(r"C:\Program Files\Halfcut\halfcut_win_tsf.dll");
         assert!(script.starts_with("Windows Registry Editor Version 5.00\r\n"));
         let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
         let profile = GUID_HALFCUT_PROFILE.to_windows_guid_string();
-        let cat = GUID_TFCAT_TIP_KEYBOARD.to_windows_guid_string();
 
         assert!(script.contains(&format!(
             r"[HKEY_CURRENT_USER\Software\Classes\CLSID\{clsid}\InprocServer32]"
@@ -360,14 +361,699 @@ mod tests {
         assert!(script.contains(&format!(
             r"[HKEY_CURRENT_USER\Software\Microsoft\CTF\TIP\{clsid}\LanguageProfile\0x00000411\{profile}]"
         )));
-        assert!(script.contains(&cat));
+        for cat in ALL_HALFCUT_TIP_CATEGORIES {
+            assert!(script.contains(&cat.to_windows_guid_string()));
+        }
+
+        let hklm = generate_hklm_registration_reg_script(
+            r"C:\Program Files\Halfcut\tsf\0.1.0-a1b2c3d4\halfcut_win_tsf.dll",
+        );
+        assert!(hklm.contains("HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID"));
+        assert!(hklm.contains(&GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT.to_windows_guid_string()));
+        assert!(hklm.contains(&GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT.to_windows_guid_string()));
 
         let unreg = generate_unregistration_reg_script();
         assert!(unreg.contains(&format!(
-            r"[-HKEY_CURRENT_USER\Software\Microsoft\CTF\TIP\{clsid}]"
+            r"[-HKEY_LOCAL_MACHINE\Software\Microsoft\CTF\TIP\{clsid}]"
         )));
         assert!(unreg.contains(&format!(
             r"[-HKEY_CURRENT_USER\Software\Classes\CLSID\{clsid}]"
         )));
+    }
+
+    #[test]
+    fn test_candidate_popup_layout_flips_above_bottom_edge_and_clamps_right() {
+        let work = ScreenRect::new(0, 0, 1920, 1040);
+        let items = vec![
+            "日本語".to_string(),
+            "にほんご".to_string(),
+            "日本".to_string(),
+        ];
+
+        // Normal placement below caret
+        let normal =
+            CandidatePopupLayout::compute(ScreenRect::new(300, 200, 302, 224), work, &items, 1)
+                .expect("layout");
+        assert_eq!(normal.x, 300);
+        assert_eq!(normal.y, 228);
+        assert!(!normal.flipped_above_caret);
+        assert_eq!(normal.selected, 1);
+        assert_eq!(normal.formatted_rows[0], "1. 日本語");
+
+        // Near bottom-right corner -> flips above caret and clamps right edge
+        let flipped =
+            CandidatePopupLayout::compute(ScreenRect::new(1880, 1000, 1882, 1024), work, &items, 0)
+                .expect("layout");
+        assert!(flipped.flipped_above_caret);
+        assert!(flipped.y + flipped.height <= 1000);
+        assert!(flipped.x + flipped.width <= 1920);
+    }
+
+    #[test]
+    fn test_daemon_launcher_discovers_side_by_side_tsf_slot_layout() {
+        let dll = Path::new("/opt/Halfcut/tsf/0.1.0-deadbeef/halfcut_win_tsf.dll");
+        let cands = candidate_daemon_paths(
+            Some(dll),
+            None,
+            Some(Path::new("/home/user/AppData/Local")),
+            Some(Path::new("/opt/ProgramFiles")),
+        );
+        let exe_name = if cfg!(windows) {
+            "halfcutd.exe"
+        } else {
+            "halfcutd"
+        };
+        assert!(
+            cands
+                .iter()
+                .any(|p| p == &Path::new("/opt/Halfcut/bin").join(exe_name)),
+            "expected grandparent bin/<exe> for side-by-side tsf/<slot>/ layout, got: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn test_com_class_factory_create_instance_and_all_tearoff_interfaces() {
+        let base_refs = active_dll_ref_count();
+        let mut cf_ptr: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            dll_get_class_object_impl(&CLSID_HALFCUT_TIP, &IID_ICLASS_FACTORY, &mut cf_ptr)
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!cf_ptr.is_null());
+
+        let cf_vtbl = unsafe { &**(cf_ptr as *const *const IClassFactoryVtbl) };
+        let mut tip_ex_ptr: *mut c_void = ptr::null_mut();
+        let hr_inst = unsafe {
+            (cf_vtbl.create_instance)(
+                cf_ptr,
+                ptr::null_mut(),
+                &IID_ITF_TEXT_INPUT_PROCESSOR_EX,
+                &mut tip_ex_ptr,
+            )
+        };
+        assert_eq!(hr_inst, S_OK);
+        assert!(!tip_ex_ptr.is_null());
+
+        // Query every TSF sink tear-off interface and back to IUnknown!
+        for iid in [
+            IID_IUNKNOWN,
+            IID_ITF_TEXT_INPUT_PROCESSOR,
+            IID_ITF_KEY_EVENT_SINK,
+            IID_ITF_THREAD_FOCUS_SINK,
+            IID_ITF_COMPOSITION_SINK,
+        ] {
+            let iface =
+                unsafe { com_query_interface(tip_ex_ptr, &iid).expect("QI should succeed") };
+            let back_unk =
+                unsafe { com_query_interface(iface, &IID_IUNKNOWN).expect("QI back to IUnknown") };
+            assert_eq!(back_unk, tip_ex_ptr);
+            unsafe {
+                com_release(back_unk);
+                com_release(iface);
+            }
+        }
+
+        unsafe {
+            com_release(tip_ex_ptr);
+            com_release(cf_ptr);
+        }
+        assert_eq!(active_dll_ref_count(), base_refs);
+    }
+
+    // Mock TSF Host Objects for End-to-End COM Typing -> Composition -> Commit Test
+    #[derive(Default)]
+    struct MockHostDoc {
+        text_utf16: Vec<u16>,
+        composition_started: u32,
+        composition_ended: u32,
+        advised_key_sink: Option<*mut c_void>,
+        advised_focus_sink: Option<*mut c_void>,
+    }
+
+    unsafe impl Send for MockHostDoc {}
+
+    #[repr(C)]
+    struct FakeThreadMgr {
+        vtbl: *const ITfThreadMgrVtbl,
+        ks_vtbl: *const ITfKeystrokeMgrVtbl,
+        src_vtbl: *const ITfSourceVtbl,
+        doc: Arc<Mutex<MockHostDoc>>,
+    }
+
+    #[repr(C)]
+    struct FakeContext {
+        vtbl: *const ITfContextVtbl,
+        ias_vtbl: *const ITfInsertAtSelectionVtbl,
+        cc_vtbl: *const ITfContextCompositionVtbl,
+        comp_vtbl: *const ITfCompositionVtbl,
+        range_vtbl: *const ITfRangeVtbl,
+        view_vtbl: *const ITfContextViewVtbl,
+        doc: Arc<Mutex<MockHostDoc>>,
+    }
+
+    unsafe extern "system" fn noop_add_ref(_this: *mut c_void) -> ULONG {
+        2
+    }
+    unsafe extern "system" fn noop_release(_this: *mut c_void) -> ULONG {
+        1
+    }
+
+    unsafe extern "system" fn fake_tm_qi(
+        this: *mut c_void,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let tm = this as *mut FakeThreadMgr;
+        let iid = unsafe { *riid };
+        unsafe {
+            if iid == IID_IUNKNOWN || iid == IID_ITF_THREAD_MGR {
+                *ppv = tm as *mut c_void;
+                S_OK
+            } else if iid == IID_ITF_KEYSTROKE_MGR {
+                *ppv = (&raw mut (*tm).ks_vtbl) as *mut c_void;
+                S_OK
+            } else if iid == IID_ITF_SOURCE {
+                *ppv = (&raw mut (*tm).src_vtbl) as *mut c_void;
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+
+    unsafe extern "system" fn fake_tm_stub(_this: *mut c_void) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn fake_tm_act(_this: *mut c_void, _ptid: *mut TfClientId) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn fake_tm_focus(
+        _this: *mut c_void,
+        ppdim: *mut *mut c_void,
+    ) -> HRESULT {
+        unsafe {
+            *ppdim = ptr::null_mut();
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ks_advise(
+        this: *mut c_void,
+        _tid: TfClientId,
+        psink: *mut c_void,
+        _fg: BOOL,
+    ) -> HRESULT {
+        let tm = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeThreadMgr, ks_vtbl))
+                as *mut FakeThreadMgr
+        };
+        unsafe { (*tm).doc.lock().unwrap().advised_key_sink = Some(psink) };
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ks_unadvise(_this: *mut c_void, _tid: TfClientId) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_src_advise(
+        this: *mut c_void,
+        _riid: *const Guid,
+        punk: *mut c_void,
+        pdw_cookie: *mut DWORD,
+    ) -> HRESULT {
+        let tm = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeThreadMgr, src_vtbl))
+                as *mut FakeThreadMgr
+        };
+        unsafe {
+            (*tm).doc.lock().unwrap().advised_focus_sink = Some(punk);
+            *pdw_cookie = 77;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_src_unadvise(_this: *mut c_void, _cookie: DWORD) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ctx_qi(
+        this: *mut c_void,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let ctx = this as *mut FakeContext;
+        let iid = unsafe { *riid };
+        unsafe {
+            if iid == IID_IUNKNOWN || iid == IID_ITF_CONTEXT {
+                *ppv = ctx as *mut c_void;
+                S_OK
+            } else if iid == IID_ITF_INSERT_AT_SELECTION {
+                *ppv = (&raw mut (*ctx).ias_vtbl) as *mut c_void;
+                S_OK
+            } else if iid == IID_ITF_CONTEXT_COMPOSITION {
+                *ppv = (&raw mut (*ctx).cc_vtbl) as *mut c_void;
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+
+    unsafe extern "system" fn fake_ctx_req_edit(
+        _this: *mut c_void,
+        _tid: TfClientId,
+        pes: *mut c_void,
+        _flags: DWORD,
+        phr: *mut HRESULT,
+    ) -> HRESULT {
+        let es_vtbl = unsafe { &**(pes as *const *const ITfEditSessionVtbl) };
+        let hr = unsafe { (es_vtbl.do_edit_session)(pes, 0xCAFE) };
+        unsafe {
+            *phr = hr;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ctx_set_sel(
+        _this: *mut c_void,
+        _ec: TfEditCookie,
+        _cnt: ULONG,
+        _sel: *const TF_SELECTION,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ctx_get_view(
+        this: *mut c_void,
+        pp_view: *mut *mut ITfContextView,
+    ) -> HRESULT {
+        let ctx = this as *mut FakeContext;
+        unsafe {
+            *pp_view = (&raw mut (*ctx).view_vtbl) as *mut ITfContextView;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_ias_insert(
+        this: *mut c_void,
+        _ec: TfEditCookie,
+        flags: DWORD,
+        pch: *const u16,
+        cch: i32,
+        pp_range: *mut *mut ITfRange,
+    ) -> HRESULT {
+        let ctx = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeContext, ias_vtbl)) as *mut FakeContext
+        };
+        if (flags & TF_IAS_QUERYONLY) == 0 && !pch.is_null() && cch > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(pch, cch as usize) };
+            unsafe { (*ctx).doc.lock().unwrap().text_utf16 = slice.to_vec() };
+        }
+        unsafe {
+            *pp_range = (&raw mut (*ctx).range_vtbl) as *mut ITfRange;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_cc_start(
+        this: *mut c_void,
+        _ec: TfEditCookie,
+        _range: *mut ITfRange,
+        _sink: *mut c_void,
+        pp_comp: *mut *mut ITfComposition,
+    ) -> HRESULT {
+        let ctx = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeContext, cc_vtbl)) as *mut FakeContext
+        };
+        unsafe {
+            (*ctx).doc.lock().unwrap().composition_started += 1;
+            *pp_comp = (&raw mut (*ctx).comp_vtbl) as *mut ITfComposition;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_comp_get_range(
+        this: *mut c_void,
+        pp_range: *mut *mut ITfRange,
+    ) -> HRESULT {
+        let ctx = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeContext, comp_vtbl)) as *mut FakeContext
+        };
+        unsafe {
+            *pp_range = (&raw mut (*ctx).range_vtbl) as *mut ITfRange;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_comp_end(this: *mut c_void, _ec: TfEditCookie) -> HRESULT {
+        let ctx = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeContext, comp_vtbl)) as *mut FakeContext
+        };
+        unsafe {
+            (*ctx).doc.lock().unwrap().composition_ended += 1;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_range_set_text(
+        this: *mut c_void,
+        _ec: TfEditCookie,
+        _flags: DWORD,
+        pch: *const u16,
+        cch: i32,
+    ) -> HRESULT {
+        let ctx = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeContext, range_vtbl)) as *mut FakeContext
+        };
+        let slice = if pch.is_null() || cch <= 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(pch, cch as usize) }
+        };
+        unsafe {
+            (*ctx).doc.lock().unwrap().text_utf16 = slice.to_vec();
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_range_collapse(
+        _this: *mut c_void,
+        _ec: TfEditCookie,
+        _pos: u32,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_range_clone(
+        this: *mut c_void,
+        pp_clone: *mut *mut ITfRange,
+    ) -> HRESULT {
+        unsafe {
+            *pp_clone = this as *mut ITfRange;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn fake_view_get_ext(
+        _this: *mut c_void,
+        _ec: TfEditCookie,
+        _range: *mut ITfRange,
+        prc: *mut TsfRect,
+        pf_clipped: *mut BOOL,
+    ) -> HRESULT {
+        unsafe {
+            *prc = TsfRect {
+                left: 420,
+                top: 300,
+                right: 460,
+                bottom: 324,
+            };
+            *pf_clipped = 0;
+        }
+        S_OK
+    }
+
+    #[test]
+    fn test_end_to_end_tsf_com_typing_preedit_popup_and_commit_into_host_document() {
+        static FAKE_TM_VTBL: ITfThreadMgrVtbl = ITfThreadMgrVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_tm_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            activate: fake_tm_act,
+            deactivate: fake_tm_stub,
+            create_document_mgr: ptr::null(),
+            enum_document_mgrs: ptr::null(),
+            get_focus: fake_tm_focus,
+            set_focus: ptr::null(),
+            associate_focus: ptr::null(),
+            is_thread_focus: ptr::null(),
+            get_function_provider: ptr::null(),
+            enum_function_providers: ptr::null(),
+            get_global_compartment: ptr::null(),
+        };
+        static FAKE_KS_VTBL: ITfKeystrokeMgrVtbl = ITfKeystrokeMgrVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_tm_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            advise_key_event_sink: fake_ks_advise,
+            unadvise_key_event_sink: fake_ks_unadvise,
+            _unused: [ptr::null(); 11],
+        };
+        static FAKE_SRC_VTBL: ITfSourceVtbl = ITfSourceVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_tm_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            advise_sink: fake_src_advise,
+            unadvise_sink: fake_src_unadvise,
+        };
+        static FAKE_CTX_VTBL: ITfContextVtbl = ITfContextVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_ctx_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            request_edit_session: fake_ctx_req_edit,
+            in_write_session: ptr::null(),
+            get_selection: ptr::null(),
+            set_selection: fake_ctx_set_sel,
+            get_start: ptr::null(),
+            get_end: ptr::null(),
+            get_active_view: fake_ctx_get_view,
+            _unused: [ptr::null(); 8],
+        };
+        static FAKE_IAS_VTBL: ITfInsertAtSelectionVtbl = ITfInsertAtSelectionVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_ctx_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            insert_text_at_selection: fake_ias_insert,
+        };
+        static FAKE_CC_VTBL: ITfContextCompositionVtbl = ITfContextCompositionVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_ctx_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            start_composition: fake_cc_start,
+            enum_compositions: ptr::null(),
+            find_composition: ptr::null(),
+            take_ownership: ptr::null(),
+        };
+        static FAKE_COMP_VTBL: ITfCompositionVtbl = ITfCompositionVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_ctx_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            get_range: fake_comp_get_range,
+            shift_start: ptr::null(),
+            shift_end: ptr::null(),
+            end_composition: fake_comp_end,
+        };
+        static FAKE_RANGE_VTBL: ITfRangeVtbl = ITfRangeVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_ctx_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            get_text: ptr::null(),
+            set_text: fake_range_set_text,
+            get_formatted_text: ptr::null(),
+            get_embedded: ptr::null(),
+            insert_embedded: ptr::null(),
+            shift_start: ptr::null(),
+            shift_end: ptr::null(),
+            shift_start_to_range: ptr::null(),
+            shift_end_to_range: ptr::null(),
+            shift_start_region: ptr::null(),
+            shift_end_region: ptr::null(),
+            is_empty: ptr::null(),
+            collapse: fake_range_collapse,
+            is_equal_start: ptr::null(),
+            is_equal_end: ptr::null(),
+            compare_start: ptr::null(),
+            compare_end: ptr::null(),
+            adjust_for_insert: ptr::null(),
+            get_gravity: ptr::null(),
+            set_gravity: ptr::null(),
+            clone_range: fake_range_clone,
+            get_context: ptr::null(),
+        };
+        static FAKE_VIEW_VTBL: ITfContextViewVtbl = ITfContextViewVtbl {
+            base: IUnknownVtbl {
+                query_interface: fake_ctx_qi,
+                add_ref: noop_add_ref,
+                release: noop_release,
+            },
+            get_range_from_point: ptr::null(),
+            get_text_ext: fake_view_get_ext,
+            get_screen_ext: ptr::null(),
+            get_wnd: ptr::null(),
+        };
+
+        let mut mock = MockTransport::new();
+        // 1. Key 'n' -> composing "n"
+        mock.push_response(Ok(key_outcome(
+            false,
+            None,
+            WireImeView {
+                composing: true,
+                selecting: false,
+                raw_preedit: "nhng".to_owned(),
+                display_preedit: "日本語".to_owned(),
+                candidates: Vec::new(),
+                selected_idx: 0,
+            },
+        )));
+        // 2. Space -> selecting candidates ["日本語", "にほんご"]
+        mock.push_response(Ok(key_outcome(
+            false,
+            None,
+            WireImeView {
+                composing: true,
+                selecting: true,
+                raw_preedit: "nhng".to_owned(),
+                display_preedit: "日本語".to_owned(),
+                candidates: vec!["日本語".to_owned(), "にほんご".to_owned()],
+                selected_idx: 0,
+            },
+        )));
+        // 3. Return -> commit "日本語"
+        mock.push_response(Ok(key_outcome(
+            false,
+            Some("日本語"),
+            WireImeView::default(),
+        )));
+        // 4. Deactivate ResetPreedit Ack
+        mock.push_response(Ok(IpcResponse::Ack));
+
+        let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+        let mut tm = FakeThreadMgr {
+            vtbl: &FAKE_TM_VTBL,
+            ks_vtbl: &FAKE_KS_VTBL,
+            src_vtbl: &FAKE_SRC_VTBL,
+            doc: Arc::clone(&doc),
+        };
+        let mut ctx = FakeContext {
+            vtbl: &FAKE_CTX_VTBL,
+            ias_vtbl: &FAKE_IAS_VTBL,
+            cc_vtbl: &FAKE_CC_VTBL,
+            comp_vtbl: &FAKE_COMP_VTBL,
+            range_vtbl: &FAKE_RANGE_VTBL,
+            view_vtbl: &FAKE_VIEW_VTBL,
+            doc: Arc::clone(&doc),
+        };
+
+        let tip = HalfcutTipService::new_boxed_with_backend(Box::new(mock));
+        let tip_vtbl = unsafe { &**(tip as *const *const ITfTextInputProcessorExVtbl) };
+
+        // ActivateEx
+        let hr_act = unsafe {
+            (tip_vtbl.activate_ex)(
+                tip as *mut c_void,
+                (&raw mut tm) as *mut ITfThreadMgr,
+                11,
+                0,
+            )
+        };
+        assert_eq!(hr_act, S_OK);
+        let key_sink = doc
+            .lock()
+            .unwrap()
+            .advised_key_sink
+            .expect("ITfKeyEventSink should be advised");
+        let ks_vtbl = unsafe { &**(key_sink as *const *const ITfKeyEventSinkVtbl) };
+
+        // OnTestKeyDown('N')
+        let mut eaten: BOOL = 0;
+        assert_eq!(
+            unsafe {
+                (ks_vtbl.on_test_key_down)(
+                    key_sink,
+                    (&raw mut ctx) as *mut ITfContext,
+                    b'N' as usize,
+                    0,
+                    &mut eaten,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(eaten, 1);
+
+        // OnKeyDown('N') -> starts composition and writes UTF-16 preedit "日本語"
+        assert_eq!(
+            unsafe {
+                (ks_vtbl.on_key_down)(
+                    key_sink,
+                    (&raw mut ctx) as *mut ITfContext,
+                    b'N' as usize,
+                    0,
+                    &mut eaten,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(eaten, 1);
+        assert_eq!(
+            String::from_utf16_lossy(&doc.lock().unwrap().text_utf16),
+            "日本語"
+        );
+        assert_eq!(doc.lock().unwrap().composition_started, 1);
+
+        // OnKeyDown(VK_SPACE) -> shows candidate popup positioned at caret (420, 328)
+        assert_eq!(
+            unsafe {
+                (ks_vtbl.on_key_down)(
+                    key_sink,
+                    (&raw mut ctx) as *mut ITfContext,
+                    VK_SPACE as usize,
+                    0,
+                    &mut eaten,
+                )
+            },
+            S_OK
+        );
+        let layout = unsafe { (*tip).last_popup_layout().expect("popup layout active") };
+        assert_eq!(layout.x, 420);
+        assert_eq!(layout.y, 328);
+        assert_eq!(layout.formatted_rows, vec!["1. 日本語", "2. にほんご"]);
+
+        // OnKeyDown(VK_RETURN) -> commits "日本語", hides popup, ends composition
+        assert_eq!(
+            unsafe {
+                (ks_vtbl.on_key_down)(
+                    key_sink,
+                    (&raw mut ctx) as *mut ITfContext,
+                    VK_RETURN as usize,
+                    0,
+                    &mut eaten,
+                )
+            },
+            S_OK
+        );
+        assert!(unsafe { (*tip).last_popup_layout().is_none() });
+        assert_eq!(
+            String::from_utf16_lossy(&doc.lock().unwrap().text_utf16),
+            "日本語"
+        );
+        assert_eq!(doc.lock().unwrap().composition_ended, 1);
+
+        // Deactivate & Release
+        assert_eq!(
+            unsafe { (tip_vtbl.base.deactivate)(tip as *mut c_void) },
+            S_OK
+        );
+        unsafe {
+            com_release(tip as *mut c_void);
+        }
     }
 }

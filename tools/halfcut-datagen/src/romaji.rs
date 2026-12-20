@@ -413,7 +413,10 @@ pub fn kana_to_morae(input: &str, opts: RomajiOptions) -> Vec<String> {
         let c = hira[i];
 
         if c == 'ー' {
-            if let Some(prev) = morae.last().and_then(|s: &String| s.as_bytes().last().copied()) {
+            if let Some(prev) = morae
+                .last()
+                .and_then(|s: &String| s.as_bytes().last().copied())
+            {
                 if is_vowel_byte(prev) {
                     morae.push((prev as char).to_string());
                     i += 1;

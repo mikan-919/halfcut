@@ -1,0 +1,153 @@
+[CmdletBinding()]
+param(
+    [string]$InstallRoot = "$env:ProgramFiles\Halfcut",
+    [string]$SourceDir = $PSScriptRoot,
+    [switch]$NoAutoStart,
+    [switch]$SelfElevate
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+function Test-IsAdmin {
+    $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
+    return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-IsAdmin)) {
+    if ($SelfElevate) {
+        $ArgList = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "`"$PSCommandPath`"",
+            "-InstallRoot", "`"$InstallRoot`"",
+            "-SourceDir", "`"$SourceDir`""
+        )
+        if ($NoAutoStart) {
+            $ArgList += "-NoAutoStart"
+        }
+        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait
+        exit $LASTEXITCODE
+    }
+    Write-Error "Administrator privileges are required to register Halfcut TSF under HKLM and Program Files. Re-run in an elevated PowerShell or pass -SelfElevate."
+    exit 1
+}
+
+function Resolve-BinaryDir([string]$Base) {
+    $Candidates = @(
+        (Join-Path $Base "bin"),
+        $Base,
+        (Join-Path $Base "..\..\target\x86_64-pc-windows-msvc\release"),
+        (Join-Path $Base "..\..\target\release")
+    )
+    foreach ($C in $Candidates) {
+        if (Test-Path (Join-Path $C "halfcut_win_tsf.dll")) {
+            return (Resolve-Path $C).Path
+        }
+    }
+    throw "Could not find halfcut_win_tsf.dll, halfcutd.exe, and halfcut.exe under '$Base'. Run 'cargo build --release' or 'packaging\windows\build-package.ps1' first."
+}
+
+function Resolve-ModelDir([string]$Base) {
+    foreach ($C in @((Join-Path $Base "models"), (Join-Path $Base "..\..\models"))) {
+        if (Test-Path $C) {
+            return (Resolve-Path $C).Path
+        }
+    }
+    return $null
+}
+
+$BinSrc = Resolve-BinaryDir $SourceDir
+$ModelSrc = Resolve-ModelDir $SourceDir
+
+$Version = "0.1.0"
+$ManifestFile = Join-Path $SourceDir "manifest.json"
+if (Test-Path $ManifestFile) {
+    try {
+        $M = Get-Content -Raw $ManifestFile | ConvertFrom-Json
+        if ($M.version) { $Version = [string]$M.version }
+    } catch {}
+}
+
+$DllSrc = Join-Path $BinSrc "halfcut_win_tsf.dll"
+$DllHash8 = (Get-FileHash -Algorithm SHA256 -Path $DllSrc).Hash.Substring(0, 8).ToLowerInvariant()
+$SlotId = "$Version-$DllHash8"
+
+$DestBin = Join-Path $InstallRoot "bin"
+$DestModels = Join-Path $InstallRoot "models"
+$DestTsfRoot = Join-Path $InstallRoot "tsf"
+$DestSlotDir = Join-Path $DestTsfRoot $SlotId
+$DestDll = Join-Path $DestSlotDir "halfcut_win_tsf.dll"
+
+# 1. Gracefully stop any running halfcutd.exe (flushing user ZBT delta) before replacing executables.
+$ExistingCli = Join-Path $DestBin "halfcut.exe"
+if (Test-Path $ExistingCli) {
+    try { & $ExistingCli daemon-stop | Out-Null } catch {}
+}
+Start-Sleep -Milliseconds 150
+Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# 2. Deploy executables, models, and side-by-side immutable TSF DLL slot.
+New-Item -ItemType Directory -Force -Path $DestBin | Out-Null
+New-Item -ItemType Directory -Force -Path $DestModels | Out-Null
+New-Item -ItemType Directory -Force -Path $DestSlotDir | Out-Null
+
+Copy-Item -Force (Join-Path $BinSrc "halfcutd.exe") (Join-Path $DestBin "halfcutd.exe")
+Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.exe")
+Copy-Item -Force $DllSrc $DestDll
+
+foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1")) {
+    $HSrc = Join-Path $PSScriptRoot $Helper
+    if (Test-Path $HSrc) {
+        Copy-Item -Force $HSrc (Join-Path $InstallRoot $Helper)
+    }
+}
+
+if ($ModelSrc) {
+    $Hcpts = @(Get-ChildItem -Path $ModelSrc -Filter "*.hcpt" -File -ErrorAction SilentlyContinue)
+    foreach ($H in $Hcpts) {
+        Copy-Item -Force $H.FullName (Join-Path $DestModels $H.Name)
+    }
+}
+
+$SlotId | Set-Content -Encoding ASCII (Join-Path $InstallRoot "current_slot.txt")
+
+# 3. Grant Read & Execute ACLs to AppContainer well-known SIDs so UWP / Edge / Windows Terminal / WinUI3
+#    can load halfcut_win_tsf.dll across all localized (including Japanese) Windows 10/11 editions.
+& icacls.exe $InstallRoot /grant "*S-1-15-2-1:(OI)(CI)(RX)" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /Q | Out-Null
+
+# 4. Register TSF COM DLL (HKLM + MSCTF language profile 0x0411 + all 7 Windows 10/11 Immersive categories).
+$RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$DestDll`"") -Wait -PassThru
+if ($RegProc.ExitCode -ne 0) {
+    throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $DestDll"
+}
+
+# 5. Opportunistically clean up unlocked older tsf\* slots.
+foreach ($Dir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction SilentlyContinue) {
+    if ($Dir.Name -ne $SlotId) {
+        Remove-Item -Recurse -Force $Dir.FullName -ErrorAction SilentlyContinue
+    }
+}
+
+# 6. Configure user logon auto-start and launch halfcutd.exe in background.
+$DaemonExe = Join-Path $DestBin "halfcutd.exe"
+$CliExe = Join-Path $DestBin "halfcut.exe"
+if (-not $NoAutoStart) {
+    $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (-not (Test-Path $RunKey)) {
+        New-Item -Path $RunKey -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RunKey -Name "HalfcutDaemon" -Value "`"$DaemonExe`" --default-user-delta"
+}
+
+Start-Process -FilePath $DaemonExe -ArgumentList @("--default-user-delta") -WorkingDirectory $InstallRoot -WindowStyle Hidden
+Start-Sleep -Milliseconds 350
+
+Write-Host "[Halfcut] Installed Halfcut Japanese IME (slot: $SlotId) under $InstallRoot"
+try {
+    & $CliExe daemon-status
+} catch {
+    Write-Warning "halfcutd started; status check will become available once model finishes loading."
+}
+Write-Host "[Halfcut] Press Win + Space to select 'Halfcut Japanese IME'."

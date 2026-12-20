@@ -47,6 +47,10 @@ pub enum IpcRequest {
         path: String,
     },
     Shutdown,
+    GetDaemonInfo,
+    ReloadModel {
+        model_path: Option<String>,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -73,6 +77,15 @@ pub enum IpcResponse {
         committed_clauses: u64,
         zbt_updates: u64,
         last_latency_us: u64,
+    },
+    DaemonInfo {
+        version: String,
+        model_path: String,
+        preset: String,
+        step: u64,
+        state_bytes: u64,
+        committed_clauses: u64,
+        zbt_updates: u64,
     },
     Ack,
     Error(String),
@@ -106,6 +119,11 @@ mod tests {
                 path: "/tmp/test.hczbt".to_string(),
             },
             IpcRequest::Shutdown,
+            IpcRequest::GetDaemonInfo,
+            IpcRequest::ReloadModel { model_path: None },
+            IpcRequest::ReloadModel {
+                model_path: Some("models/galois_03a_mini8m_i8.hcpt".to_string()),
+            },
         ];
 
         for req in requests {
@@ -142,6 +160,15 @@ mod tests {
                 committed_clauses: 42,
                 zbt_updates: 17,
                 last_latency_us: 380,
+            },
+            IpcResponse::DaemonInfo {
+                version: "0.1.0".to_string(),
+                model_path: "models/galois_03a_mini8m_i8.hcpt".to_string(),
+                preset: "mini-8m".to_string(),
+                step: 13_000,
+                state_bytes: 2_459_686,
+                committed_clauses: 9,
+                zbt_updates: 9,
             },
             IpcResponse::Ack,
             IpcResponse::Error("something failed".to_string()),

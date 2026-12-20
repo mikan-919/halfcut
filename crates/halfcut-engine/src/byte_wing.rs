@@ -31,10 +31,8 @@ fn g02_engram4_slots(hist_bytes: &[u16; 6]) -> [usize; 4] {
     let b5 = hist_bytes[4] as u64;
     let b6 = hist_bytes[5] as u64;
 
-    let h2 = (b2
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
-    .wrapping_mul(0x94D0_49BB_1331_11EB);
+    let h2 = (b2.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_mul(0x94D0_49BB_1331_11EB);
     let h3 = (b3.wrapping_mul(0xD6E8_FEB8_6659_FD93)
         ^ b2.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9))
@@ -157,7 +155,9 @@ impl ByteBlockWeights {
         cache.push(k_slice, v_slice, pos);
 
         let mut attn = vec![0.0; d];
-        ring_swa_attend(q_slice, &cache.k, &cache.v, cache.len, d, num_heads, &mut attn);
+        ring_swa_attend(
+            q_slice, &cache.k, &cache.v, cache.len, d, num_heads, &mut attn,
+        );
         let mut attn_o = vec![0.0; d];
         self.w_o.gemv(&attn, &mut attn_o);
         axpy_inplace(x, &attn_o, 1.0);
@@ -554,10 +554,8 @@ impl ByteWing {
         let slots = g02_engram4_slots(&state.hist_bytes);
         let mut eng_cat = vec![0.0; 4 * self.hd_eng];
         for (oi, &slot) in slots.iter().enumerate() {
-            self.engram[oi].copy_row_to_f32(
-                slot,
-                &mut eng_cat[oi * self.hd_eng..(oi + 1) * self.hd_eng],
-            );
+            self.engram[oi]
+                .copy_row_to_f32(slot, &mut eng_cat[oi * self.hd_eng..(oi + 1) * self.hd_eng]);
         }
         self.w_engram_proj.gemv_add(&eng_cat, out);
 

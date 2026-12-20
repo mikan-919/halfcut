@@ -78,7 +78,9 @@ fn test_dict_longest_match_and_strict_kanji() {
             strict_kanji: false,
         },
     );
-    let lenient = lenient_aligner.align_clause("鬱").expect("lenient allows unknown kanji");
+    let lenient = lenient_aligner
+        .align_clause("鬱")
+        .expect("lenient allows unknown kanji");
     assert!(lenient.had_unknown_kanji);
 }
 
@@ -120,12 +122,28 @@ fn test_deterministic_reproducibility_for_fixed_seed() {
     let mut out1 = Vec::new();
     let mut stats1 = GenerationStats::default();
     let mut rng1 = Xorshift64Star::new(999);
-    process_raw_text(sample, &aligner, cfg, &weights, &mut rng1, &mut out1, &mut stats1);
+    process_raw_text(
+        sample,
+        &aligner,
+        cfg,
+        &weights,
+        &mut rng1,
+        &mut out1,
+        &mut stats1,
+    );
 
     let mut out2 = Vec::new();
     let mut stats2 = GenerationStats::default();
     let mut rng2 = Xorshift64Star::new(999);
-    process_raw_text(sample, &aligner, cfg, &weights, &mut rng2, &mut out2, &mut stats2);
+    process_raw_text(
+        sample,
+        &aligner,
+        cfg,
+        &weights,
+        &mut rng2,
+        &mut out2,
+        &mut stats2,
+    );
 
     assert_eq!(out1, out2);
     assert_eq!(stats1, stats2);

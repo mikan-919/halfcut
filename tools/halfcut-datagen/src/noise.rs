@@ -4,7 +4,7 @@
 
 use crate::aligner::{AlignedClause, AlignedSegment};
 use crate::prng::Xorshift64Star;
-use crate::romaji::{kana_to_morae, RomajiOptions, RomajiScheme};
+use crate::romaji::{RomajiOptions, RomajiScheme, kana_to_morae};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorruptionMode {
@@ -192,7 +192,11 @@ pub fn apply_partial_vowel_omission(morae: &[String], rng: &mut Xorshift64Star) 
 
         for (c_idx, ch) in mora.chars().enumerate() {
             let is_initial = m_idx == 0 && c_idx == 0;
-            if !is_initial && ch.is_ascii() && is_ascii_vowel(ch as u8) && rng.chance_percent(drop_prob) {
+            if !is_initial
+                && ch.is_ascii()
+                && is_ascii_vowel(ch as u8)
+                && rng.chance_percent(drop_prob)
+            {
                 continue;
             }
             out.push(ch);
@@ -218,7 +222,12 @@ pub fn apply_consonant_skeleton(morae: &[String], rng: &mut Xorshift64Star) -> S
     let mut out = String::new();
 
     for (m_idx, mora) in morae.iter().enumerate() {
-        let is_sokuon_chunk = mora == "xtu" || mora == "ltu" || (mora.len() == 1 && m_idx + 1 < morae.len() && morae[m_idx + 1].starts_with(mora.as_str()) && !is_ascii_vowel(mora.as_bytes()[0]));
+        let is_sokuon_chunk = mora == "xtu"
+            || mora == "ltu"
+            || (mora.len() == 1
+                && m_idx + 1 < morae.len()
+                && morae[m_idx + 1].starts_with(mora.as_str())
+                && !is_ascii_vowel(mora.as_bytes()[0]));
         if is_sokuon_chunk && sokuon_to_x {
             out.push('x');
             continue;

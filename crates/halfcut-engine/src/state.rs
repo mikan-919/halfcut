@@ -551,13 +551,7 @@ impl ByteWingState {
         }
     }
 
-    pub fn reset(
-        &mut self,
-        init_k: &[f32],
-        init_v: &[f32],
-        byte_bos: &[f32],
-        w_bos: &[f32],
-    ) {
+    pub fn reset(&mut self, init_k: &[f32], init_v: &[f32], byte_bos: &[f32], w_bos: &[f32]) {
         for c in &mut self.left_caches {
             c.reset();
         }

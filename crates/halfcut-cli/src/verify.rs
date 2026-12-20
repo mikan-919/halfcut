@@ -60,7 +60,9 @@ fn gate_v1_utf8_dfa() -> GateResult {
             }
 
             if mask_no_commit[byte as usize] && step_strict.is_none() {
-                failures.push(format!("mask allowed invalid byte at state={state} byte=0x{b:02x}"));
+                failures.push(format!(
+                    "mask allowed invalid byte at state={state} byte=0x{b:02x}"
+                ));
                 break;
             }
             if mask_commit[byte as usize] && step_strict.is_none() {
@@ -70,7 +72,9 @@ fn gate_v1_utf8_dfa() -> GateResult {
                 break;
             }
             if state != 0 && mask_no_commit[byte as usize] != step_strict.is_some() {
-                failures.push(format!("continuation mask mismatch at state={state} byte=0x{b:02x}"));
+                failures.push(format!(
+                    "continuation mask mismatch at state={state} byte=0x{b:02x}"
+                ));
                 break;
             }
         }

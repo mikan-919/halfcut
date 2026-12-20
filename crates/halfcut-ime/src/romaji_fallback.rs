@@ -80,11 +80,7 @@ pub fn romaji_to_hiragana_best_effort(input: &str) -> String {
             continue;
         }
 
-        if c0.is_ascii_alphabetic()
-            && !is_vowel(c0)
-            && c0 != 'n'
-            && lower.get(i + 1) == Some(&c0)
-        {
+        if c0.is_ascii_alphabetic() && !is_vowel(c0) && c0 != 'n' && lower.get(i + 1) == Some(&c0) {
             out.push('っ');
             i += 1;
             continue;

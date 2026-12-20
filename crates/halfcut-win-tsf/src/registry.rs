@@ -70,50 +70,126 @@ pub const GUID_TFCAT_TIP_KEYBOARD: Guid = Guid::new(
     [0x8B, 0x67, 0x5E, 0x12, 0xC8, 0x70, 0x1A, 0x31],
 );
 
+/// TSF capability: secure desktop / credential prompt support (`GUID_TFCAT_TIPCAP_SECUREMODE`).
+pub const GUID_TFCAT_TIPCAP_SECUREMODE: Guid = Guid::new(
+    0x49D2_F9CE,
+    0x1F5E,
+    0x11D7,
+    [0xA6, 0xD3, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+);
+
+/// TSF capability: UIElement enabled (`GUID_TFCAT_TIPCAP_UIELEMENTENABLED`).
+pub const GUID_TFCAT_TIPCAP_UIELEMENTENABLED: Guid = Guid::new(
+    0x49D2_F9CF,
+    0x1F5E,
+    0x11D7,
+    [0xA6, 0xD3, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+);
+
+/// TSF capability: input mode compartment (`GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT`).
+pub const GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT: Guid = Guid::new(
+    0xCCF0_5DD7,
+    0x4A87,
+    0x11D7,
+    [0xA6, 0xE2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+);
+
+/// TSF capability: COM-less activation (`GUID_TFCAT_TIPCAP_COMLESS`).
+pub const GUID_TFCAT_TIPCAP_COMLESS: Guid = Guid::new(
+    0x3642_15D9,
+    0x75BC,
+    0x11D7,
+    [0xA6, 0xEF, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+);
+
+/// Windows 10/11 Modern/UWP/WebView2/WinUI3 Immersive support (`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT`).
+pub const GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT: Guid = Guid::new(
+    0x13A0_16DF,
+    0x560B,
+    0x46CD,
+    [0x94, 0x7A, 0x4C, 0x3A, 0xF1, 0xE0, 0xE3, 0x5D],
+);
+
+/// Windows 10/11 system tray IME indicator support (`GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT`).
+pub const GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT: Guid = Guid::new(
+    0x2550_4FB4,
+    0x7BAB,
+    0x4BC1,
+    [0x9C, 0x69, 0xCF, 0x81, 0x89, 0x0F, 0x0E, 0xF5],
+);
+
+/// Full set of TSF categories required for Windows 10/11 Win32 + UWP/Modern apps.
+pub const ALL_HALFCUT_TIP_CATEGORIES: &[Guid] = &[
+    GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_SECUREMODE,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    GUID_TFCAT_TIPCAP_COMLESS,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+];
+
 /// Windows `LANGID` for Japanese (Japan).
 pub const HALFCUT_LANGID_JA_JP: u16 = 0x0411;
 
 pub const HALFCUT_TIP_NAME: &str = "Halfcut Japanese IME";
 pub const HALFCUT_DLL_NAME: &str = "halfcut_win_tsf.dll";
 
-/// Generates a Windows Registry Editor `.reg` script registering Halfcut under `HKCU`.
-pub fn generate_registration_reg_script(dll_path: &str) -> String {
+fn generate_reg_script_for_hive(hive: &str, dll_path: &str) -> String {
     let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
     let profile = GUID_HALFCUT_PROFILE.to_windows_guid_string();
-    let cat_keyboard = GUID_TFCAT_TIP_KEYBOARD.to_windows_guid_string();
     let langid = format!("0x{HALFCUT_LANGID_JA_JP:08X}");
     let escaped_dll = escape_reg_string(dll_path);
 
-    format!(
+    let mut out = format!(
         "Windows Registry Editor Version 5.00\r\n\
 \r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{clsid}]\r\n\
+[{hive}\\Software\\Classes\\CLSID\\{clsid}]\r\n\
 @=\"{HALFCUT_TIP_NAME}\"\r\n\
 \r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{clsid}\\InprocServer32]\r\n\
+[{hive}\\Software\\Classes\\CLSID\\{clsid}\\InprocServer32]\r\n\
 @=\"{escaped_dll}\"\r\n\
 \"ThreadingModel\"=\"Apartment\"\r\n\
 \r\n\
-[HKEY_CURRENT_USER\\Software\\Microsoft\\CTF\\TIP\\{clsid}]\r\n\
+[{hive}\\Software\\Microsoft\\CTF\\TIP\\{clsid}]\r\n\
 \r\n\
-[HKEY_CURRENT_USER\\Software\\Microsoft\\CTF\\TIP\\{clsid}\\LanguageProfile\\{langid}\\{profile}]\r\n\
+[{hive}\\Software\\Microsoft\\CTF\\TIP\\{clsid}\\LanguageProfile\\{langid}\\{profile}]\r\n\
 \"Description\"=\"{HALFCUT_TIP_NAME}\"\r\n\
 \"IconFile\"=\"{escaped_dll}\"\r\n\
 \"IconIndex\"=dword:00000000\r\n\
-\"Enable\"=dword:00000001\r\n\
-\r\n\
-[HKEY_CURRENT_USER\\Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Item\\{clsid}\\{cat_keyboard}]\r\n\
-\r\n\
-[HKEY_CURRENT_USER\\Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Category\\{cat_keyboard}\\{clsid}]\r\n"
-    )
+\"Enable\"=dword:00000001\r\n"
+    );
+
+    for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
+        let cat = cat_guid.to_windows_guid_string();
+        out.push_str(&format!(
+            "\r\n[{hive}\\Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Item\\{clsid}\\{cat}]\r\n\
+\r\n[{hive}\\Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Category\\{cat}\\{clsid}]\r\n"
+        ));
+    }
+
+    out
 }
 
-/// Generates a Windows Registry Editor `.reg` script removing Halfcut's `HKCU` registration.
+/// Generates a Windows Registry Editor `.reg` script registering Halfcut under `HKCU`.
+pub fn generate_registration_reg_script(dll_path: &str) -> String {
+    generate_reg_script_for_hive("HKEY_CURRENT_USER", dll_path)
+}
+
+/// Generates a system-wide Windows 10/11 `.reg` script registering Halfcut under `HKLM`
+/// (recommended for UWP / Modern / Immersive app visibility).
+pub fn generate_hklm_registration_reg_script(dll_path: &str) -> String {
+    generate_reg_script_for_hive("HKEY_LOCAL_MACHINE", dll_path)
+}
+
+/// Generates a Windows Registry Editor `.reg` script removing Halfcut's `HKLM` and `HKCU` keys.
 pub fn generate_unregistration_reg_script() -> String {
     let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
     format!(
         "Windows Registry Editor Version 5.00\r\n\
 \r\n\
+[-HKEY_LOCAL_MACHINE\\Software\\Microsoft\\CTF\\TIP\\{clsid}]\r\n\
+[-HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID\\{clsid}]\r\n\
 [-HKEY_CURRENT_USER\\Software\\Microsoft\\CTF\\TIP\\{clsid}]\r\n\
 [-HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{clsid}]\r\n"
     )

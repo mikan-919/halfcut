@@ -1,4 +1,5 @@
-//! `halfcut` CLI: convert, verify (5 gates), bench (4 categories), and dump-micro.
+//! `halfcut` CLI: convert, verify (5 gates), bench (4 categories), dump-micro,
+//! and live daemon lifecycle / hot-reload management (`daemon-status`, `reload-model`, `daemon-stop`).
 
 #![forbid(unsafe_code)]
 
@@ -7,12 +8,12 @@ mod metrics;
 mod verify;
 
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use halfcut_engine::{ConvertOptions, HalfcutEngine};
-use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse};
+use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, default_endpoint};
 
 const DEFAULT_MICRO_SEED: u64 = 0x4841_4c46_4355_5431; // "HALFCUT1"
 
@@ -35,6 +36,16 @@ enum Command {
     DumpMicro {
         out_path: String,
     },
+    DaemonStatus {
+        daemon: Option<String>,
+    },
+    ReloadModel {
+        daemon: Option<String>,
+        model: Option<String>,
+    },
+    DaemonStop {
+        daemon: Option<String>,
+    },
     Help,
 }
 
@@ -42,10 +53,13 @@ fn usage() -> &'static str {
     "halfcut - Zero-dependency O(1)-memory neural Japanese IME CLI
 
 USAGE:
-  halfcut convert [--model <path.hcpt>] [--daemon <endpoint>] [--top-k 4] [--commit] <raw_keys...>
-  halfcut verify  [--model <path.hcpt>]
-  halfcut bench   [--model <path.hcpt>] [--iters 20]
-  halfcut dump-micro <out.hcpt>
+  halfcut convert       [--model <path.hcpt>] [--daemon <endpoint>] [--top-k 4] [--commit] <raw_keys...>
+  halfcut verify        [--model <path.hcpt>]
+  halfcut bench         [--model <path.hcpt>] [--iters 20]
+  halfcut dump-micro    <out.hcpt>
+  halfcut daemon-status [--daemon <endpoint>]
+  halfcut reload-model  [--daemon <endpoint>] [--model <path.hcpt>]
+  halfcut daemon-stop   [--daemon <endpoint>]
 "
 }
 
@@ -67,8 +81,62 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 out_path: args[1].clone(),
             })
         }
+        "daemon-status" => parse_daemon_only("daemon-status", &args[1..])
+            .map(|daemon| Command::DaemonStatus { daemon }),
+        "reload-model" => parse_reload_model(&args[1..]),
+        "daemon-stop" => parse_daemon_only("daemon-stop", &args[1..])
+            .map(|daemon| Command::DaemonStop { daemon }),
         other => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_daemon_only(subcmd: &str, args: &[String]) -> Result<Option<String>, String> {
+    let mut daemon = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--daemon" => {
+                i += 1;
+                daemon = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--daemon requires an endpoint".to_string())?
+                        .clone(),
+                );
+            }
+            other => return Err(format!("unknown argument for {subcmd}: {other}")),
+        }
+        i += 1;
+    }
+    Ok(daemon)
+}
+
+fn parse_reload_model(args: &[String]) -> Result<Command, String> {
+    let mut daemon = None;
+    let mut model = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--daemon" => {
+                i += 1;
+                daemon = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--daemon requires an endpoint".to_string())?
+                        .clone(),
+                );
+            }
+            "--model" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--model requires a path".to_string())?
+                        .clone(),
+                );
+            }
+            other => return Err(format!("unknown argument for reload-model: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Command::ReloadModel { daemon, model })
 }
 
 fn parse_convert(args: &[String]) -> Result<Command, String> {
@@ -192,11 +260,11 @@ fn parse_bench(args: &[String]) -> Result<Command, String> {
     Ok(Command::Bench { model, iters })
 }
 
-fn discover_default_model_path() -> Option<std::path::PathBuf> {
+fn discover_default_model_path() -> Option<PathBuf> {
     if let Ok(env_path) = env::var("HALFCUT_MODEL")
         && !env_path.is_empty()
     {
-        let p = std::path::PathBuf::from(env_path);
+        let p = PathBuf::from(env_path);
         if p.is_file() {
             return Some(p);
         }
@@ -215,6 +283,19 @@ fn discover_default_model_path() -> Option<std::path::PathBuf> {
         for ancestor in exe.ancestors().skip(1).take(4) {
             for rel in rel_candidates {
                 let p = ancestor.join(rel);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    for env_key in ["LOCALAPPDATA", "ProgramFiles"] {
+        if let Some(base) = env::var_os(env_key)
+            && !base.is_empty()
+        {
+            let root = PathBuf::from(base).join("Halfcut");
+            for rel in rel_candidates {
+                let p = root.join(rel);
                 if p.is_file() {
                     return Some(p);
                 }
@@ -330,7 +411,7 @@ fn run_bench(model: Option<&str>, iters: usize) -> Result<(), String> {
         "{:<26} {:>5} {:>8} {:>10} {:>10} {:>10}",
         "Category", "Cases", "CER", "p50 ms", "p95 ms", "p99 ms"
     );
-    for r in reports {
+    for r in &reports {
         println!(
             "{:<26} {:>5} {:>7.2}% {:>10.4} {:>10.4} {:>10.4}",
             r.name,
@@ -341,6 +422,7 @@ fn run_bench(model: Option<&str>, iters: usize) -> Result<(), String> {
             r.latency.p99_ms
         );
     }
+
     Ok(())
 }
 
@@ -349,14 +431,73 @@ fn run_dump_micro(out_path: &str) -> Result<(), String> {
     let bundle = engine.to_hcpt();
     bundle
         .save_to_file(Path::new(out_path))
-        .map_err(|e| e.to_string())?;
-    println!("wrote deterministic micro checkpoint to {out_path}");
+        .map_err(|e| format!("failed to write '{out_path}': {e}"))?;
+    println!("wrote micro .hcpt checkpoint to {out_path}");
     Ok(())
 }
 
+fn print_daemon_info(endpoint: &str, resp: IpcResponse) -> Result<(), String> {
+    match resp {
+        IpcResponse::DaemonInfo {
+            version,
+            model_path,
+            preset,
+            step,
+            state_bytes,
+            committed_clauses,
+            zbt_updates,
+        } => {
+            println!("halfcutd status ({endpoint}):");
+            println!("  version:           {version}");
+            println!("  model_path:        {model_path}");
+            println!("  preset:            {preset} (step={step})");
+            println!("  state_bytes:       {state_bytes} B");
+            println!("  committed_clauses: {committed_clauses}");
+            println!("  zbt_updates:       {zbt_updates}");
+            Ok(())
+        }
+        IpcResponse::Error(msg) => Err(format!("daemon error: {msg}")),
+        other => Err(format!("unexpected daemon response: {other:?}")),
+    }
+}
+
+fn run_daemon_status(daemon: Option<&str>) -> Result<(), String> {
+    let endpoint = daemon.map(str::to_owned).unwrap_or_else(default_endpoint);
+    let mut client = IpcClient::connect(&endpoint)
+        .map_err(|e| format!("halfcutd is not reachable at {endpoint}: {e}"))?;
+    let resp = client.call(&IpcRequest::GetDaemonInfo)?;
+    print_daemon_info(&endpoint, resp)
+}
+
+fn run_reload_model(daemon: Option<&str>, model: Option<&str>) -> Result<(), String> {
+    let endpoint = daemon.map(str::to_owned).unwrap_or_else(default_endpoint);
+    let mut client = IpcClient::connect(&endpoint)
+        .map_err(|e| format!("halfcutd is not reachable at {endpoint}: {e}"))?;
+    let resp = client.call(&IpcRequest::ReloadModel {
+        model_path: model.map(str::to_owned),
+    })?;
+    print_daemon_info(&endpoint, resp)
+}
+
+fn run_daemon_stop(daemon: Option<&str>) -> Result<(), String> {
+    let endpoint = daemon.map(str::to_owned).unwrap_or_else(default_endpoint);
+    let Ok(mut client) = IpcClient::connect(&endpoint) else {
+        println!("halfcutd is not running ({endpoint})");
+        return Ok(());
+    };
+    match client.call(&IpcRequest::Shutdown)? {
+        IpcResponse::Ack => {
+            println!("halfcutd stopped cleanly ({endpoint})");
+            Ok(())
+        }
+        IpcResponse::Error(msg) => Err(format!("daemon shutdown error: {msg}")),
+        other => Err(format!("unexpected shutdown response: {other:?}")),
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = match parse_args(&args) {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let cmd = match parse_args(&raw_args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}\n\n{}", usage());
@@ -375,11 +516,17 @@ fn main() -> ExitCode {
             top_k,
             commit,
             clauses,
-        } => run_convert(model.as_deref(), daemon.as_deref(), top_k, commit, &clauses)
-            .map(|()| true),
+        } => {
+            run_convert(model.as_deref(), daemon.as_deref(), top_k, commit, &clauses).map(|()| true)
+        }
         Command::Verify { model } => run_verify(model.as_deref()),
         Command::Bench { model, iters } => run_bench(model.as_deref(), iters).map(|()| true),
         Command::DumpMicro { out_path } => run_dump_micro(&out_path).map(|()| true),
+        Command::DaemonStatus { daemon } => run_daemon_status(daemon.as_deref()).map(|()| true),
+        Command::ReloadModel { daemon, model } => {
+            run_reload_model(daemon.as_deref(), model.as_deref()).map(|()| true)
+        }
+        Command::DaemonStop { daemon } => run_daemon_stop(daemon.as_deref()).map(|()| true),
     };
 
     match res {
@@ -431,6 +578,29 @@ mod tests {
             Ok(Command::DumpMicro {
                 out_path: "/tmp/m.hcpt".to_string()
             })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&["daemon-status", "--daemon", "127.0.0.1:41919"])),
+            Ok(Command::DaemonStatus {
+                daemon: Some("127.0.0.1:41919".to_string())
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&[
+                "reload-model",
+                "--daemon",
+                "127.0.0.1:41919",
+                "--model",
+                "models/new.hcpt"
+            ])),
+            Ok(Command::ReloadModel {
+                daemon: Some("127.0.0.1:41919".to_string()),
+                model: Some("models/new.hcpt".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&["daemon-stop"])),
+            Ok(Command::DaemonStop { daemon: None })
         );
         assert!(parse_args(&vec_str(&["convert"])).is_err());
         assert!(parse_args(&vec_str(&["unknown"])).is_err());

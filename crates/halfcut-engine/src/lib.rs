@@ -235,12 +235,7 @@ impl HalfcutEngine {
     /// Observes a single byte `b`, advancing Right KV, Left encoder, 3-Tier Causal Cutter,
     /// Delayed `m' <= M - 2` `U-MES-KV`, and `WordTrunk` (when `step.word_completed` fires).
     /// Returns `s_byte[t]` at the position where `b` was observed.
-    fn observe_byte(
-        &self,
-        b: u8,
-        bw: &mut ByteWingState,
-        tr: &mut WordTrunkState,
-    ) -> Vec<f32> {
+    fn observe_byte(&self, b: u8, bw: &mut ByteWingState, tr: &mut WordTrunkState) -> Vec<f32> {
         let s_byte = self.byte_wing.advance_right_hidden(bw);
         self.byte_wing.step_left_only(b, bw);
 
@@ -276,12 +271,7 @@ impl HalfcutEngine {
     }
 
     /// Streams `<IN>{raw_keys}<OUT>` through the exact `Galois-03a` causal graph.
-    fn observe_preedit(
-        &self,
-        raw_keys: &[u8],
-        bw: &mut ByteWingState,
-        tr: &mut WordTrunkState,
-    ) {
+    fn observe_preedit(&self, raw_keys: &[u8], bw: &mut ByteWingState, tr: &mut WordTrunkState) {
         let _ = self.observe_byte(TOK_IN, bw, tr);
         for &b in raw_keys {
             if !(TOK_IN..=0x1F).contains(&b) {

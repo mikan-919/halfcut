@@ -31,6 +31,16 @@ pub trait TransportBackend {
     fn reconnect(&mut self) -> Result<(), String>;
 }
 
+impl<T: TransportBackend + ?Sized> TransportBackend for Box<T> {
+    fn send_request(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {
+        (**self).send_request(req)
+    }
+
+    fn reconnect(&mut self) -> Result<(), String> {
+        (**self).reconnect()
+    }
+}
+
 /// Real `halfcut-ipc` transport with lazy connect and automatic reconnect on daemon restart.
 pub struct IpcTransport {
     endpoint: String,

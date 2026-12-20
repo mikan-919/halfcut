@@ -1,66 +1,1176 @@
-//! Minimal zero-dependency Windows COM / TSF entrypoints and registry FFI.
+//! Complete zero-dependency Windows COM / TSF Text Input Processor (`HalfcutTipService`),
+//! `HalfcutEditSession`, `ClassFactory`, `DllMain`, and system-wide `HKLM` / `MSCTF` registration.
 //!
-//! On Windows targets this module exports:
-//! - `DllGetClassObject`
-//! - `DllCanUnloadNow`
-//! - `DllRegisterServer`
-//! - `DllUnregisterServer`
-//!
-//! On non-Windows targets it compiles cleanly as a lightweight stub so the
-//! platform-independent TSF controller and registration helpers remain testable
-//! on Linux/macOS without external crates.
+//! All COM objects (`ClassFactory`, `HalfcutTipService`, `HalfcutEditSession`) compile on every
+//! platform so their exact `#[repr(C)]` multi-vtable tear-offs, reference counting, and edit
+//! session pipelines are tested directly under `cargo test` on Linux as well as Windows.
 
+use std::ffi::c_void;
+use std::mem::offset_of;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::Mutex;
 #[cfg(target_os = "windows")]
-mod win {
-    use std::ffi::c_void;
-    use std::ptr;
-    use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::registry::{
-        CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD, Guid,
-        HALFCUT_DLL_NAME, HALFCUT_LANGID_JA_JP, HALFCUT_TIP_NAME,
+use crate::candidate_ui::{CandidatePopupLayout, ScreenRect};
+use crate::composition::{IpcTransport, TransportBackend, TsfEditAction, TsfTipController};
+use crate::daemon_launcher::ensure_daemon_running;
+use crate::key_mapper::KeyModifiers;
+use crate::registry::{CLSID_HALFCUT_TIP, Guid};
+use crate::tsf_abi::*;
+
+pub static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "windows")]
+static DLL_HINSTANCE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static NEXT_CLIENT_COOKIE: AtomicU32 = AtomicU32::new(1);
+
+pub fn active_dll_ref_count() -> u32 {
+    DLL_REF_COUNT.load(Ordering::Acquire)
+}
+
+fn query_keyboard_modifiers() -> KeyModifiers {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetKeyboardState(lp_key_state: *mut u8) -> BOOL;
+        }
+        let mut state = [0u8; 256];
+        let ok = unsafe { GetKeyboardState(state.as_mut_ptr()) };
+        if ok != 0 {
+            return KeyModifiers::from_keyboard_state(&state);
+        }
+    }
+    KeyModifiers::none()
+}
+
+pub fn current_dll_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        win_reg::get_this_dll_path().ok().map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+struct TipRuntimeState {
+    controller: TsfTipController<Box<dyn TransportBackend + Send>>,
+    thread_mgr: *mut ITfThreadMgr,
+    tid: TfClientId,
+    focus_sink_cookie: DWORD,
+    key_sink_advised: bool,
+    composition: *mut ITfComposition,
+    last_caret_rect: ScreenRect,
+    last_popup_layout: Option<CandidatePopupLayout>,
+    #[cfg(target_os = "windows")]
+    popup_window: Option<crate::candidate_ui::win32_popup::Win32CandidateWindow>,
+}
+
+// Raw COM pointers inside `TipRuntimeState` are accessed only on the apartment-threaded TSF STA
+// under `Mutex<TipRuntimeState>`.
+unsafe impl Send for TipRuntimeState {}
+
+/// Multi-vtable `#[repr(C)]` COM Text Input Processor object implementing:
+/// - `IUnknown` / `ITfTextInputProcessor` / `ITfTextInputProcessorEx` (offset 0)
+/// - `ITfKeyEventSink` (`key_sink_vtbl`)
+/// - `ITfThreadFocusSink` (`focus_sink_vtbl`)
+/// - `ITfCompositionSink` (`comp_sink_vtbl`)
+#[repr(C)]
+pub struct HalfcutTipService {
+    tip_ex_vtbl: *const ITfTextInputProcessorExVtbl,
+    key_sink_vtbl: *const ITfKeyEventSinkVtbl,
+    focus_sink_vtbl: *const ITfThreadFocusSinkVtbl,
+    comp_sink_vtbl: *const ITfCompositionSinkVtbl,
+    ref_count: AtomicU32,
+    state: Mutex<TipRuntimeState>,
+}
+
+impl HalfcutTipService {
+    pub fn new_boxed_with_backend(backend: Box<dyn TransportBackend + Send>) -> *mut Self {
+        DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
+        let client_id = NEXT_CLIENT_COOKIE.fetch_add(1, Ordering::Relaxed);
+        Box::into_raw(Box::new(Self {
+            tip_ex_vtbl: &TIP_EX_VTBL,
+            key_sink_vtbl: &KEY_EVENT_SINK_VTBL,
+            focus_sink_vtbl: &THREAD_FOCUS_SINK_VTBL,
+            comp_sink_vtbl: &COMPOSITION_SINK_VTBL,
+            ref_count: AtomicU32::new(1),
+            state: Mutex::new(TipRuntimeState {
+                controller: TsfTipController::new(client_id, backend),
+                thread_mgr: ptr::null_mut(),
+                tid: TF_CLIENTID_NULL,
+                focus_sink_cookie: TF_INVALID_COOKIE,
+                key_sink_advised: false,
+                composition: ptr::null_mut(),
+                last_caret_rect: ScreenRect::new(100, 100, 102, 124),
+                last_popup_layout: None,
+                #[cfg(target_os = "windows")]
+                popup_window: None,
+            }),
+        }))
+    }
+
+    pub fn new_boxed_default() -> *mut Self {
+        Self::new_boxed_with_backend(Box::new(IpcTransport::with_default_endpoint()))
+    }
+
+    /// Inspects the most recently computed candidate popup layout (useful for cross-platform tests).
+    pub fn last_popup_layout(&self) -> Option<CandidatePopupLayout> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.last_popup_layout.clone())
+    }
+
+    #[inline]
+    unsafe fn from_key_sink(this: *mut c_void) -> *mut Self {
+        unsafe { (this as *mut u8).sub(offset_of!(Self, key_sink_vtbl)) as *mut Self }
+    }
+
+    #[inline]
+    unsafe fn from_focus_sink(this: *mut c_void) -> *mut Self {
+        unsafe { (this as *mut u8).sub(offset_of!(Self, focus_sink_vtbl)) as *mut Self }
+    }
+
+    #[inline]
+    unsafe fn from_comp_sink(this: *mut c_void) -> *mut Self {
+        unsafe { (this as *mut u8).sub(offset_of!(Self, comp_sink_vtbl)) as *mut Self }
+    }
+
+    #[inline]
+    fn key_sink_ptr(this: *mut Self) -> *mut c_void {
+        unsafe { (&raw mut (*this).key_sink_vtbl) as *mut c_void }
+    }
+
+    #[inline]
+    fn focus_sink_ptr(this: *mut Self) -> *mut c_void {
+        unsafe { (&raw mut (*this).focus_sink_vtbl) as *mut c_void }
+    }
+
+    #[inline]
+    fn comp_sink_ptr(this: *mut Self) -> *mut c_void {
+        unsafe { (&raw mut (*this).comp_sink_vtbl) as *mut c_void }
+    }
+
+    unsafe fn qi_outer(
+        outer: *mut Self,
+        riid: *const Guid,
+        ppv_object: *mut *mut c_void,
+    ) -> HRESULT {
+        if ppv_object.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            *ppv_object = ptr::null_mut();
+        }
+        if outer.is_null() || riid.is_null() {
+            return E_POINTER;
+        }
+        let iid = unsafe { *riid };
+        let out_ptr = if iid == IID_IUNKNOWN
+            || iid == IID_ITF_TEXT_INPUT_PROCESSOR
+            || iid == IID_ITF_TEXT_INPUT_PROCESSOR_EX
+        {
+            outer as *mut c_void
+        } else if iid == IID_ITF_KEY_EVENT_SINK {
+            Self::key_sink_ptr(outer)
+        } else if iid == IID_ITF_THREAD_FOCUS_SINK {
+            Self::focus_sink_ptr(outer)
+        } else if iid == IID_ITF_COMPOSITION_SINK {
+            Self::comp_sink_ptr(outer)
+        } else {
+            return E_NOINTERFACE;
+        };
+
+        unsafe {
+            *ppv_object = out_ptr;
+            Self::add_ref_outer(outer);
+        }
+        S_OK
+    }
+
+    unsafe fn add_ref_outer(outer: *mut Self) -> ULONG {
+        let svc = unsafe { &*outer };
+        svc.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe fn release_outer(outer: *mut Self) -> ULONG {
+        let svc = unsafe { &*outer };
+        let prev = svc.ref_count.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            unsafe {
+                let _ = tip_deactivate(outer as *mut c_void);
+                drop(Box::from_raw(outer));
+            }
+            DLL_REF_COUNT.fetch_sub(1, Ordering::Release);
+        }
+        prev.saturating_sub(1)
+    }
+}
+
+static TIP_EX_VTBL: ITfTextInputProcessorExVtbl = ITfTextInputProcessorExVtbl {
+    base: ITfTextInputProcessorVtbl {
+        base: IUnknownVtbl {
+            query_interface: tip_qi,
+            add_ref: tip_add_ref,
+            release: tip_release,
+        },
+        activate: tip_activate,
+        deactivate: tip_deactivate,
+    },
+    activate_ex: tip_activate_ex,
+};
+
+static KEY_EVENT_SINK_VTBL: ITfKeyEventSinkVtbl = ITfKeyEventSinkVtbl {
+    base: IUnknownVtbl {
+        query_interface: key_sink_qi,
+        add_ref: key_sink_add_ref,
+        release: key_sink_release,
+    },
+    on_set_focus: key_sink_on_set_focus,
+    on_test_key_down: key_sink_on_test_key_down,
+    on_test_key_up: key_sink_on_test_key_up,
+    on_key_down: key_sink_on_key_down,
+    on_key_up: key_sink_on_key_up,
+    on_preserved_key: key_sink_on_preserved_key,
+};
+
+static THREAD_FOCUS_SINK_VTBL: ITfThreadFocusSinkVtbl = ITfThreadFocusSinkVtbl {
+    base: IUnknownVtbl {
+        query_interface: focus_sink_qi,
+        add_ref: focus_sink_add_ref,
+        release: focus_sink_release,
+    },
+    on_set_thread_focus: focus_sink_on_set,
+    on_kill_thread_focus: focus_sink_on_kill,
+};
+
+static COMPOSITION_SINK_VTBL: ITfCompositionSinkVtbl = ITfCompositionSinkVtbl {
+    base: IUnknownVtbl {
+        query_interface: comp_sink_qi,
+        add_ref: comp_sink_add_ref,
+        release: comp_sink_release,
+    },
+    on_composition_terminated: comp_sink_on_terminated,
+};
+
+unsafe extern "system" fn tip_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { HalfcutTipService::qi_outer(this as *mut HalfcutTipService, riid, ppv) }
+}
+unsafe extern "system" fn tip_add_ref(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::add_ref_outer(this as *mut HalfcutTipService) }
+}
+unsafe extern "system" fn tip_release(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::release_outer(this as *mut HalfcutTipService) }
+}
+
+unsafe extern "system" fn key_sink_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { HalfcutTipService::qi_outer(HalfcutTipService::from_key_sink(this), riid, ppv) }
+}
+unsafe extern "system" fn key_sink_add_ref(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::add_ref_outer(HalfcutTipService::from_key_sink(this)) }
+}
+unsafe extern "system" fn key_sink_release(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::release_outer(HalfcutTipService::from_key_sink(this)) }
+}
+
+unsafe extern "system" fn focus_sink_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { HalfcutTipService::qi_outer(HalfcutTipService::from_focus_sink(this), riid, ppv) }
+}
+unsafe extern "system" fn focus_sink_add_ref(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::add_ref_outer(HalfcutTipService::from_focus_sink(this)) }
+}
+unsafe extern "system" fn focus_sink_release(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::release_outer(HalfcutTipService::from_focus_sink(this)) }
+}
+
+unsafe extern "system" fn comp_sink_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    unsafe { HalfcutTipService::qi_outer(HalfcutTipService::from_comp_sink(this), riid, ppv) }
+}
+unsafe extern "system" fn comp_sink_add_ref(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::add_ref_outer(HalfcutTipService::from_comp_sink(this)) }
+}
+unsafe extern "system" fn comp_sink_release(this: *mut c_void) -> ULONG {
+    unsafe { HalfcutTipService::release_outer(HalfcutTipService::from_comp_sink(this)) }
+}
+
+unsafe extern "system" fn tip_activate(
+    this: *mut c_void,
+    ptim: *mut ITfThreadMgr,
+    tid: TfClientId,
+) -> HRESULT {
+    unsafe { tip_activate_ex(this, ptim, tid, 0) }
+}
+
+unsafe extern "system" fn tip_activate_ex(
+    this: *mut c_void,
+    ptim: *mut ITfThreadMgr,
+    tid: TfClientId,
+    _dw_flags: DWORD,
+) -> HRESULT {
+    if this.is_null() || ptim.is_null() {
+        return E_POINTER;
+    }
+    let outer = this as *mut HalfcutTipService;
+    let dll_path = current_dll_path();
+    ensure_daemon_running(dll_path.as_deref());
+
+    let svc = unsafe { &*outer };
+    let Ok(mut guard) = svc.state.lock() else {
+        return E_FAIL;
     };
 
-    #[allow(non_camel_case_types)]
-    pub type HRESULT = i32;
-    #[allow(non_camel_case_types)]
-    pub type BOOL = i32;
-    #[allow(non_camel_case_types)]
-    pub type ULONG = u32;
-    #[allow(non_camel_case_types)]
-    pub type DWORD = u32;
-    #[allow(non_camel_case_types)]
-    pub type HKEY = *mut c_void;
+    if !guard.thread_mgr.is_null() {
+        drop(guard);
+        unsafe {
+            let _ = tip_deactivate(this);
+        }
+        guard = match svc.state.lock() {
+            Ok(g) => g,
+            Err(_) => return E_FAIL,
+        };
+    }
 
-    pub const S_OK: HRESULT = 0;
-    pub const S_FALSE: HRESULT = 1;
-    pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-    pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
-    pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
-    pub const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110_u32 as i32;
-    pub const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111_u32 as i32;
-    pub const SELFREG_E_CLASS: HRESULT = 0x8004_0201_u32 as i32;
+    unsafe {
+        com_add_ref(ptim as *mut c_void);
+    }
+    guard.thread_mgr = ptim;
+    guard.tid = tid;
+
+    // Advise ITfKeyEventSink on ITfKeystrokeMgr.
+    if let Ok(ks_ptr) = unsafe { com_query_interface(ptim as *mut c_void, &IID_ITF_KEYSTROKE_MGR) }
+    {
+        let ks = ks_ptr as *mut ITfKeystrokeMgr;
+        let hr = unsafe {
+            ((*(*ks).lp_vtbl).advise_key_event_sink)(
+                ks_ptr,
+                tid,
+                HalfcutTipService::key_sink_ptr(outer),
+                1,
+            )
+        };
+        unsafe {
+            com_release(ks_ptr);
+        }
+        if hr >= 0 {
+            guard.key_sink_advised = true;
+        }
+    }
+
+    // Advise ITfThreadFocusSink on ITfSource.
+    if let Ok(src_ptr) = unsafe { com_query_interface(ptim as *mut c_void, &IID_ITF_SOURCE) } {
+        let src = src_ptr as *mut ITfSource;
+        let mut cookie: DWORD = TF_INVALID_COOKIE;
+        let hr = unsafe {
+            ((*(*src).lp_vtbl).advise_sink)(
+                src_ptr,
+                &IID_ITF_THREAD_FOCUS_SINK,
+                HalfcutTipService::focus_sink_ptr(outer),
+                &mut cookie,
+            )
+        };
+        unsafe {
+            com_release(src_ptr);
+        }
+        if hr >= 0 {
+            guard.focus_sink_cookie = cookie;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let hinst = DLL_HINSTANCE.load(Ordering::Acquire);
+        guard.popup_window = Some(crate::candidate_ui::win32_popup::Win32CandidateWindow::new(
+            hinst,
+        ));
+    }
+
+    S_OK
+}
+
+unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    let outer = this as *mut HalfcutTipService;
+    let svc = unsafe { &*outer };
+    let Ok(mut guard) = svc.state.lock() else {
+        return E_FAIL;
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(mut win) = guard.popup_window.take() {
+            win.hide();
+        }
+    }
+    guard.last_popup_layout = None;
+
+    if !guard.composition.is_null() {
+        let comp = guard.composition;
+        guard.composition = ptr::null_mut();
+        unsafe {
+            com_release(comp as *mut c_void);
+        }
+    }
+
+    let ptim = guard.thread_mgr;
+    let tid = guard.tid;
+    let cookie = guard.focus_sink_cookie;
+    let key_advised = guard.key_sink_advised;
+
+    guard.thread_mgr = ptr::null_mut();
+    guard.tid = TF_CLIENTID_NULL;
+    guard.focus_sink_cookie = TF_INVALID_COOKIE;
+    guard.key_sink_advised = false;
+    let _ = guard.controller.on_set_focus(false);
+    drop(guard);
+
+    if !ptim.is_null() {
+        if cookie != TF_INVALID_COOKIE
+            && let Ok(src_ptr) =
+                unsafe { com_query_interface(ptim as *mut c_void, &IID_ITF_SOURCE) }
+        {
+            let src = src_ptr as *mut ITfSource;
+            unsafe {
+                let _ = ((*(*src).lp_vtbl).unadvise_sink)(src_ptr, cookie);
+                com_release(src_ptr);
+            }
+        }
+        if key_advised
+            && let Ok(ks_ptr) =
+                unsafe { com_query_interface(ptim as *mut c_void, &IID_ITF_KEYSTROKE_MGR) }
+        {
+            let ks = ks_ptr as *mut ITfKeystrokeMgr;
+            unsafe {
+                let _ = ((*(*ks).lp_vtbl).unadvise_key_event_sink)(ks_ptr, tid);
+                com_release(ks_ptr);
+            }
+        }
+        unsafe {
+            com_release(ptim as *mut c_void);
+        }
+    }
+
+    S_OK
+}
+
+unsafe extern "system" fn key_sink_on_set_focus(this: *mut c_void, f_foreground: BOOL) -> HRESULT {
+    let outer = unsafe { HalfcutTipService::from_key_sink(this) };
+    let svc = unsafe { &*outer };
+    if let Ok(mut guard) = svc.state.lock()
+        && f_foreground == 0
+    {
+        let _ = guard.controller.on_set_focus(false);
+        guard.last_popup_layout = None;
+        #[cfg(target_os = "windows")]
+        if let Some(ref mut win) = guard.popup_window {
+            win.hide();
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn key_sink_on_test_key_down(
+    this: *mut c_void,
+    _pic: *mut ITfContext,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+    pf_eaten: *mut BOOL,
+) -> HRESULT {
+    if pf_eaten.is_null() {
+        return E_POINTER;
+    }
+    let outer = unsafe { HalfcutTipService::from_key_sink(this) };
+    let svc = unsafe { &*outer };
+    let vk = (wparam & 0xFFFF) as u16;
+    let mods = query_keyboard_modifiers();
+    let eat = svc
+        .state
+        .lock()
+        .map(|g| g.controller.on_test_key_down(vk, mods))
+        .unwrap_or(false);
+    unsafe {
+        *pf_eaten = if eat { 1 } else { 0 };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn key_sink_on_test_key_up(
+    _this: *mut c_void,
+    _pic: *mut ITfContext,
+    _wparam: WPARAM,
+    _lparam: LPARAM,
+    pf_eaten: *mut BOOL,
+) -> HRESULT {
+    if pf_eaten.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pf_eaten = 0;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn key_sink_on_key_down(
+    this: *mut c_void,
+    pic: *mut ITfContext,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+    pf_eaten: *mut BOOL,
+) -> HRESULT {
+    if pf_eaten.is_null() {
+        return E_POINTER;
+    }
+    let outer = unsafe { HalfcutTipService::from_key_sink(this) };
+    let svc = unsafe { &*outer };
+    let vk = (wparam & 0xFFFF) as u16;
+    let mods = query_keyboard_modifiers();
+
+    let (eat, actions, tid) = match svc.state.lock() {
+        Ok(mut g) => {
+            let (e, a) = g.controller.on_key_down(vk, mods);
+            (e, a, g.tid)
+        }
+        Err(_) => (false, Vec::new(), TF_CLIENTID_NULL),
+    };
+
+    unsafe {
+        *pf_eaten = if eat { 1 } else { 0 };
+    }
+
+    if !actions.is_empty() && !pic.is_null() {
+        let session = unsafe { HalfcutEditSession::new_boxed(outer, pic, actions) };
+        let mut hr_session: HRESULT = S_OK;
+        unsafe {
+            let _ = ((*(*pic).lp_vtbl).request_edit_session)(
+                pic as *mut c_void,
+                tid,
+                session as *mut c_void,
+                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                &mut hr_session,
+            );
+            com_release(session as *mut c_void);
+        }
+    }
+
+    S_OK
+}
+
+unsafe extern "system" fn key_sink_on_key_up(
+    _this: *mut c_void,
+    _pic: *mut ITfContext,
+    _wparam: WPARAM,
+    _lparam: LPARAM,
+    pf_eaten: *mut BOOL,
+) -> HRESULT {
+    if pf_eaten.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pf_eaten = 0;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn key_sink_on_preserved_key(
+    _this: *mut c_void,
+    _pic: *mut ITfContext,
+    _rguid: *const Guid,
+    pf_eaten: *mut BOOL,
+) -> HRESULT {
+    if pf_eaten.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pf_eaten = 0;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn focus_sink_on_set(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn focus_sink_on_kill(this: *mut c_void) -> HRESULT {
+    let outer = unsafe { HalfcutTipService::from_focus_sink(this) };
+    let svc = unsafe { &*outer };
+    if let Ok(mut guard) = svc.state.lock() {
+        let _ = guard.controller.on_set_focus(false);
+        guard.last_popup_layout = None;
+        #[cfg(target_os = "windows")]
+        if let Some(ref mut win) = guard.popup_window {
+            win.hide();
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn comp_sink_on_terminated(
+    this: *mut c_void,
+    _ec_write: TfEditCookie,
+    _p_composition: *mut ITfComposition,
+) -> HRESULT {
+    let outer = unsafe { HalfcutTipService::from_comp_sink(this) };
+    let svc = unsafe { &*outer };
+    if let Ok(mut guard) = svc.state.lock() {
+        if !guard.composition.is_null() {
+            let comp = guard.composition;
+            guard.composition = ptr::null_mut();
+            unsafe {
+                com_release(comp as *mut c_void);
+            }
+        }
+        let _ = guard.controller.on_set_focus(false);
+        guard.last_popup_layout = None;
+        #[cfg(target_os = "windows")]
+        if let Some(ref mut win) = guard.popup_window {
+            win.hide();
+        }
+    }
+    S_OK
+}
+
+// ============================================================================
+// ITfEditSession implementation (`HalfcutEditSession`)
+// ============================================================================
+
+#[repr(C)]
+pub struct HalfcutEditSession {
+    lp_vtbl: *const ITfEditSessionVtbl,
+    ref_count: AtomicU32,
+    tip: *mut HalfcutTipService,
+    context: *mut ITfContext,
+    actions: Mutex<Vec<TsfEditAction>>,
+}
+
+static EDIT_SESSION_VTBL: ITfEditSessionVtbl = ITfEditSessionVtbl {
+    base: IUnknownVtbl {
+        query_interface: edit_session_qi,
+        add_ref: edit_session_add_ref,
+        release: edit_session_release,
+    },
+    do_edit_session: edit_session_do,
+};
+
+impl HalfcutEditSession {
+    /// Allocates a new heap-backed COM `ITfEditSession` retaining strong references to `tip` and `context`.
+    ///
+    /// # Safety
+    /// `tip` must point to a live `HalfcutTipService` allocation and `context` must be a valid COM `ITfContext` pointer.
+    pub unsafe fn new_boxed(
+        tip: *mut HalfcutTipService,
+        context: *mut ITfContext,
+        actions: Vec<TsfEditAction>,
+    ) -> *mut Self {
+        unsafe {
+            HalfcutTipService::add_ref_outer(tip);
+            com_add_ref(context as *mut c_void);
+        }
+        Box::into_raw(Box::new(Self {
+            lp_vtbl: &EDIT_SESSION_VTBL,
+            ref_count: AtomicU32::new(1),
+            tip,
+            context,
+            actions: Mutex::new(actions),
+        }))
+    }
+}
+
+unsafe extern "system" fn edit_session_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *ppv = ptr::null_mut();
+    }
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = unsafe { *riid };
+    if iid == IID_IUNKNOWN || iid == IID_ITF_EDIT_SESSION {
+        unsafe {
+            *ppv = this;
+            edit_session_add_ref(this);
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn edit_session_add_ref(this: *mut c_void) -> ULONG {
+    let es = unsafe { &*(this as *const HalfcutEditSession) };
+    es.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn edit_session_release(this: *mut c_void) -> ULONG {
+    let es = unsafe { &*(this as *const HalfcutEditSession) };
+    let prev = es.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe {
+            let boxed = Box::from_raw(this as *mut HalfcutEditSession);
+            com_release(boxed.context as *mut c_void);
+            HalfcutTipService::release_outer(boxed.tip);
+        }
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe fn start_tsf_composition_if_needed(
+    tip: *mut HalfcutTipService,
+    pic: *mut ITfContext,
+    ec: TfEditCookie,
+    guard: &mut TipRuntimeState,
+) {
+    if !guard.composition.is_null() {
+        return;
+    }
+    let Ok(ias_ptr) =
+        (unsafe { com_query_interface(pic as *mut c_void, &IID_ITF_INSERT_AT_SELECTION) })
+    else {
+        return;
+    };
+    let ias = ias_ptr as *mut ITfInsertAtSelection;
+    let mut range: *mut ITfRange = ptr::null_mut();
+    let hr_ins = unsafe {
+        ((*(*ias).lp_vtbl).insert_text_at_selection)(
+            ias_ptr,
+            ec,
+            TF_IAS_QUERYONLY,
+            ptr::null(),
+            0,
+            &mut range,
+        )
+    };
+    unsafe {
+        com_release(ias_ptr);
+    }
+    if hr_ins < 0 || range.is_null() {
+        return;
+    }
+
+    if let Ok(cc_ptr) =
+        unsafe { com_query_interface(pic as *mut c_void, &IID_ITF_CONTEXT_COMPOSITION) }
+    {
+        let cc = cc_ptr as *mut ITfContextComposition;
+        let mut comp: *mut ITfComposition = ptr::null_mut();
+        let hr_comp = unsafe {
+            ((*(*cc).lp_vtbl).start_composition)(
+                cc_ptr,
+                ec,
+                range,
+                HalfcutTipService::comp_sink_ptr(tip),
+                &mut comp,
+            )
+        };
+        unsafe {
+            com_release(cc_ptr);
+        }
+        if hr_comp >= 0 && !comp.is_null() {
+            guard.composition = comp;
+        }
+    }
+    unsafe {
+        com_release(range as *mut c_void);
+    }
+}
+
+unsafe fn set_range_text_and_move_caret(
+    pic: *mut ITfContext,
+    ec: TfEditCookie,
+    range: *mut ITfRange,
+    text: &str,
+    out_caret_rect: &mut ScreenRect,
+) {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let ptr_w = if utf16.is_empty() {
+        ptr::null()
+    } else {
+        utf16.as_ptr()
+    };
+    unsafe {
+        let _ =
+            ((*(*range).lp_vtbl).set_text)(range as *mut c_void, ec, 0, ptr_w, utf16.len() as i32);
+    }
+
+    // Query caret screen coordinates from ITfContextView::GetTextExt.
+    let mut view: *mut ITfContextView = ptr::null_mut();
+    if unsafe { ((*(*pic).lp_vtbl).get_active_view)(pic as *mut c_void, &mut view) } >= 0
+        && !view.is_null()
+    {
+        let mut rc = TsfRect::default();
+        let mut clipped: BOOL = 0;
+        if unsafe {
+            ((*(*view).lp_vtbl).get_text_ext)(view as *mut c_void, ec, range, &mut rc, &mut clipped)
+        } >= 0
+            && (rc.right > rc.left || rc.bottom > rc.top)
+        {
+            *out_caret_rect = ScreenRect::new(rc.left, rc.top, rc.right, rc.bottom);
+        }
+        unsafe {
+            com_release(view as *mut c_void);
+        }
+    }
+
+    // Clone & collapse to end so the host app's caret tracks the end of the text.
+    let mut sel_range: *mut ITfRange = ptr::null_mut();
+    if unsafe { ((*(*range).lp_vtbl).clone_range)(range as *mut c_void, &mut sel_range) } >= 0
+        && !sel_range.is_null()
+    {
+        unsafe {
+            let _ = ((*(*sel_range).lp_vtbl).collapse)(sel_range as *mut c_void, ec, TF_ANCHOR_END);
+            let sel = TF_SELECTION {
+                range: sel_range,
+                style: TF_SELECTIONSTYLE {
+                    ase: TF_AE_NONE,
+                    fInterimChar: 0,
+                },
+            };
+            let _ = ((*(*pic).lp_vtbl).set_selection)(pic as *mut c_void, ec, 1, &sel);
+            com_release(sel_range as *mut c_void);
+        }
+    }
+}
+
+unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    let es = unsafe { &*(this as *const HalfcutEditSession) };
+    let actions = match es.actions.lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
+        Err(_) => return E_FAIL,
+    };
+    let svc = unsafe { &*es.tip };
+    let Ok(mut guard) = svc.state.lock() else {
+        return E_FAIL;
+    };
+
+    for action in actions {
+        match action {
+            TsfEditAction::StartComposition => unsafe {
+                start_tsf_composition_if_needed(es.tip, es.context, ec, &mut guard);
+            },
+            TsfEditAction::UpdateCompositionText { text, .. } => unsafe {
+                start_tsf_composition_if_needed(es.tip, es.context, ec, &mut guard);
+                if !guard.composition.is_null() {
+                    let mut range: *mut ITfRange = ptr::null_mut();
+                    if ((*(*guard.composition).lp_vtbl).get_range)(
+                        guard.composition as *mut c_void,
+                        &mut range,
+                    ) >= 0
+                        && !range.is_null()
+                    {
+                        set_range_text_and_move_caret(
+                            es.context,
+                            ec,
+                            range,
+                            &text,
+                            &mut guard.last_caret_rect,
+                        );
+                        com_release(range as *mut c_void);
+                    }
+                }
+            },
+            TsfEditAction::EndCompositionCommit { text } => unsafe {
+                if !guard.composition.is_null() {
+                    let comp = guard.composition;
+                    guard.composition = ptr::null_mut();
+                    let mut range: *mut ITfRange = ptr::null_mut();
+                    if ((*(*comp).lp_vtbl).get_range)(comp as *mut c_void, &mut range) >= 0
+                        && !range.is_null()
+                    {
+                        set_range_text_and_move_caret(
+                            es.context,
+                            ec,
+                            range,
+                            &text,
+                            &mut guard.last_caret_rect,
+                        );
+                        com_release(range as *mut c_void);
+                    }
+                    let _ = ((*(*comp).lp_vtbl).end_composition)(comp as *mut c_void, ec);
+                    com_release(comp as *mut c_void);
+                } else if let Ok(ias_ptr) =
+                    com_query_interface(es.context as *mut c_void, &IID_ITF_INSERT_AT_SELECTION)
+                {
+                    let ias = ias_ptr as *mut ITfInsertAtSelection;
+                    let utf16: Vec<u16> = text.encode_utf16().collect();
+                    let mut range: *mut ITfRange = ptr::null_mut();
+                    let _ = ((*(*ias).lp_vtbl).insert_text_at_selection)(
+                        ias_ptr,
+                        ec,
+                        0,
+                        utf16.as_ptr(),
+                        utf16.len() as i32,
+                        &mut range,
+                    );
+                    if !range.is_null() {
+                        com_release(range as *mut c_void);
+                    }
+                    com_release(ias_ptr);
+                }
+            },
+            TsfEditAction::CancelComposition => unsafe {
+                if !guard.composition.is_null() {
+                    let comp = guard.composition;
+                    guard.composition = ptr::null_mut();
+                    let mut range: *mut ITfRange = ptr::null_mut();
+                    if ((*(*comp).lp_vtbl).get_range)(comp as *mut c_void, &mut range) >= 0
+                        && !range.is_null()
+                    {
+                        set_range_text_and_move_caret(
+                            es.context,
+                            ec,
+                            range,
+                            "",
+                            &mut guard.last_caret_rect,
+                        );
+                        com_release(range as *mut c_void);
+                    }
+                    let _ = ((*(*comp).lp_vtbl).end_composition)(comp as *mut c_void, ec);
+                    com_release(comp as *mut c_void);
+                }
+            },
+            TsfEditAction::UpdateCandidatePopup {
+                visible,
+                items,
+                selected,
+            } => {
+                if visible && !items.is_empty() {
+                    #[cfg(target_os = "windows")]
+                    let work_area = crate::candidate_ui::win32_popup::query_primary_work_area();
+                    #[cfg(not(target_os = "windows"))]
+                    let work_area = ScreenRect::new(0, 0, 1920, 1080);
+
+                    let layout = CandidatePopupLayout::compute(
+                        guard.last_caret_rect,
+                        work_area,
+                        &items,
+                        selected,
+                    );
+                    #[cfg(target_os = "windows")]
+                    if let (Some(win), Some(lay)) = (guard.popup_window.as_mut(), layout.as_ref()) {
+                        win.show_layout(lay);
+                    }
+                    guard.last_popup_layout = layout;
+                } else {
+                    guard.last_popup_layout = None;
+                    #[cfg(target_os = "windows")]
+                    if let Some(ref mut win) = guard.popup_window {
+                        win.hide();
+                    }
+                }
+            }
+        }
+    }
+
+    S_OK
+}
+
+// ============================================================================
+// IClassFactory & DLL Entrypoints
+// ============================================================================
+
+static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
+    base: IUnknownVtbl {
+        query_interface: cf_query_interface,
+        add_ref: cf_add_ref,
+        release: cf_release,
+    },
+    create_instance: cf_create_instance,
+    lock_server: cf_lock_server,
+};
+
+#[repr(C)]
+pub struct ClassFactory {
+    lp_vtbl: *const IClassFactoryVtbl,
+    ref_count: AtomicU32,
+}
+
+impl ClassFactory {
+    pub fn new_boxed() -> *mut Self {
+        DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
+        Box::into_raw(Box::new(Self {
+            lp_vtbl: &CLASS_FACTORY_VTBL,
+            ref_count: AtomicU32::new(1),
+        }))
+    }
+}
+
+unsafe extern "system" fn cf_query_interface(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv_object: *mut *mut c_void,
+) -> HRESULT {
+    if ppv_object.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *ppv_object = ptr::null_mut();
+    }
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = unsafe { *riid };
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        unsafe {
+            *ppv_object = this;
+            cf_add_ref(this);
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn cf_add_ref(this: *mut c_void) -> ULONG {
+    let cf = unsafe { &*(this as *const ClassFactory) };
+    cf.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn cf_release(this: *mut c_void) -> ULONG {
+    let cf = unsafe { &*(this as *const ClassFactory) };
+    let prev = cf.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe {
+            drop(Box::from_raw(this as *mut ClassFactory));
+        }
+        DLL_REF_COUNT.fetch_sub(1, Ordering::Release);
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn cf_create_instance(
+    _this: *mut c_void,
+    p_unk_outer: *mut c_void,
+    riid: *const Guid,
+    ppv_object: *mut *mut c_void,
+) -> HRESULT {
+    if ppv_object.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *ppv_object = ptr::null_mut();
+    }
+    if !p_unk_outer.is_null() {
+        return CLASS_E_NOAGGREGATION;
+    }
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    let tip = HalfcutTipService::new_boxed_default();
+    let hr = unsafe { HalfcutTipService::qi_outer(tip, riid, ppv_object) };
+    unsafe {
+        HalfcutTipService::release_outer(tip);
+    }
+    hr
+}
+
+unsafe extern "system" fn cf_lock_server(_this: *mut c_void, f_lock: BOOL) -> HRESULT {
+    if f_lock != 0 {
+        DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        DLL_REF_COUNT.fetch_sub(1, Ordering::Release);
+    }
+    S_OK
+}
+
+/// Cross-platform entry helper implementing `DllGetClassObject` semantics.
+///
+/// # Safety
+/// If non-null, `rclsid`, `riid`, and `ppv` must point to valid readable/writable COM memory for the duration of the call.
+pub unsafe fn dll_get_class_object_impl(
+    rclsid: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *ppv = ptr::null_mut();
+    }
+    if rclsid.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let clsid = unsafe { *rclsid };
+    if clsid != CLSID_HALFCUT_TIP {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    let factory = ClassFactory::new_boxed() as *mut c_void;
+    let hr = unsafe { cf_query_interface(factory, riid, ppv) };
+    unsafe {
+        cf_release(factory);
+    }
+    hr
+}
+
+pub fn dll_can_unload_now_impl() -> HRESULT {
+    if active_dll_ref_count() == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_reg {
+    use super::*;
+    use crate::registry::{
+        ALL_HALFCUT_TIP_CATEGORIES, GUID_HALFCUT_PROFILE, HALFCUT_DLL_NAME, HALFCUT_LANGID_JA_JP,
+        HALFCUT_TIP_NAME,
+    };
+
+    type HKEY = *mut c_void;
 
     const HKEY_CURRENT_USER: HKEY = 0x8000_0001_usize as HKEY;
+    const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002_usize as HKEY;
     const KEY_WRITE: DWORD = 0x0002_0006;
     const REG_OPTION_NON_VOLATILE: DWORD = 0;
     const REG_SZ: DWORD = 1;
     const REG_DWORD: DWORD = 4;
     const ERROR_SUCCESS: i32 = 0;
+    const ERROR_ACCESS_DENIED: i32 = 5;
 
-    pub const IID_IUNKNOWN: Guid = Guid::new(
-        0x0000_0000,
-        0x0000,
-        0x0000,
-        [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-    );
+    const DLL_PROCESS_ATTACH: DWORD = 1;
+    const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+    const CLSCTX_INPROC_SERVER: DWORD = 0x1;
 
-    pub const IID_ICLASS_FACTORY: Guid = Guid::new(
-        0x0000_0001,
-        0x0000,
-        0x0000,
-        [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-    );
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: DWORD)
+        -> DWORD;
+        fn DisableThreadLibraryCalls(h_lib_module: *mut c_void) -> BOOL;
+    }
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -75,7 +1185,6 @@ mod win {
             phk_result: *mut HKEY,
             lpdw_disposition: *mut DWORD,
         ) -> i32;
-
         fn RegSetValueExW(
             h_key: HKEY,
             lp_value_name: *const u16,
@@ -84,140 +1193,43 @@ mod win {
             lp_data: *const u8,
             cb_data: DWORD,
         ) -> i32;
-
         fn RegCloseKey(h_key: HKEY) -> i32;
-
         fn RegDeleteTreeW(h_key: HKEY, lp_sub_key: *const u16) -> i32;
     }
 
-    static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
-
-    #[repr(C)]
-    pub struct IUnknownVtbl {
-        pub query_interface: unsafe extern "system" fn(
-            this: *mut c_void,
-            riid: *const Guid,
-            ppv_object: *mut *mut c_void,
-        ) -> HRESULT,
-        pub add_ref: unsafe extern "system" fn(this: *mut c_void) -> ULONG,
-        pub release: unsafe extern "system" fn(this: *mut c_void) -> ULONG,
-    }
-
-    #[repr(C)]
-    pub struct IClassFactoryVtbl {
-        pub base: IUnknownVtbl,
-        pub create_instance: unsafe extern "system" fn(
-            this: *mut c_void,
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: DWORD) -> HRESULT;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
             p_unk_outer: *mut c_void,
+            dw_cls_context: DWORD,
             riid: *const Guid,
-            ppv_object: *mut *mut c_void,
-        ) -> HRESULT,
-        pub lock_server: unsafe extern "system" fn(this: *mut c_void, f_lock: BOOL) -> HRESULT,
-    }
-
-    static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
-        base: IUnknownVtbl {
-            query_interface: cf_query_interface,
-            add_ref: cf_add_ref,
-            release: cf_release,
-        },
-        create_instance: cf_create_instance,
-        lock_server: cf_lock_server,
-    };
-
-    #[repr(C)]
-    pub struct ClassFactory {
-        lp_vtbl: *const IClassFactoryVtbl,
-        ref_count: AtomicU32,
-    }
-
-    impl ClassFactory {
-        pub fn new_boxed() -> *mut Self {
-            DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
-            Box::into_raw(Box::new(Self {
-                lp_vtbl: &CLASS_FACTORY_VTBL,
-                ref_count: AtomicU32::new(1),
-            }))
-        }
-    }
-
-    unsafe extern "system" fn cf_query_interface(
-        this: *mut c_void,
-        riid: *const Guid,
-        ppv_object: *mut *mut c_void,
-    ) -> HRESULT {
-        if ppv_object.is_null() {
-            return E_POINTER;
-        }
-        unsafe {
-            *ppv_object = ptr::null_mut();
-        }
-        if this.is_null() || riid.is_null() {
-            return E_POINTER;
-        }
-        let iid = unsafe { *riid };
-        if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
-            unsafe {
-                *ppv_object = this;
-                cf_add_ref(this);
-            }
-            S_OK
-        } else {
-            E_NOINTERFACE
-        }
-    }
-
-    unsafe extern "system" fn cf_add_ref(this: *mut c_void) -> ULONG {
-        let cf = unsafe { &*(this as *const ClassFactory) };
-        cf.ref_count.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    unsafe extern "system" fn cf_release(this: *mut c_void) -> ULONG {
-        let cf = unsafe { &*(this as *const ClassFactory) };
-        let prev = cf.ref_count.fetch_sub(1, Ordering::Release);
-        if prev == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            unsafe {
-                drop(Box::from_raw(this as *mut ClassFactory));
-            }
-            DLL_REF_COUNT.fetch_sub(1, Ordering::Release);
-        }
-        prev.saturating_sub(1)
-    }
-
-    unsafe extern "system" fn cf_create_instance(
-        _this: *mut c_void,
-        p_unk_outer: *mut c_void,
-        _riid: *const Guid,
-        ppv_object: *mut *mut c_void,
-    ) -> HRESULT {
-        if ppv_object.is_null() {
-            return E_POINTER;
-        }
-        unsafe {
-            *ppv_object = ptr::null_mut();
-        }
-        if !p_unk_outer.is_null() {
-            return CLASS_E_NOAGGREGATION;
-        }
-        // Full ITfTextInputProcessor COM object instantiation connects to TsfTipController.
-        CLASS_E_CLASSNOTAVAILABLE
-    }
-
-    unsafe extern "system" fn cf_lock_server(_this: *mut c_void, f_lock: BOOL) -> HRESULT {
-        if f_lock != 0 {
-            DLL_REF_COUNT.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DLL_REF_COUNT.fetch_sub(1, Ordering::Release);
-        }
-        S_OK
+            ppv: *mut *mut c_void,
+        ) -> HRESULT;
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn reg_set_sz(subkey: &str, name: Option<&str>, value: &str) -> Result<(), HRESULT> {
+    pub fn get_this_dll_path() -> Result<String, HRESULT> {
+        let hinst = DLL_HINSTANCE.load(Ordering::Acquire);
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe { GetModuleFileNameW(hinst, buf.as_mut_ptr(), buf.len() as DWORD) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return Ok(HALFCUT_DLL_NAME.to_string());
+        }
+        Ok(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn reg_set_sz_hive(
+        hive: HKEY,
+        subkey: &str,
+        name: Option<&str>,
+        value: &str,
+    ) -> Result<(), i32> {
         let subkey_w = to_wide_null(subkey);
         let value_w = to_wide_null(value);
         let name_w = name.map(to_wide_null);
@@ -226,7 +1238,7 @@ mod win {
         let mut hkey: HKEY = ptr::null_mut();
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                hive,
                 subkey_w.as_ptr(),
                 0,
                 ptr::null(),
@@ -238,7 +1250,7 @@ mod win {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(E_FAIL);
+            return Err(status);
         }
 
         let byte_len = (value_w.len() * std::mem::size_of::<u16>()) as DWORD;
@@ -258,17 +1270,17 @@ mod win {
         if set_status == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(E_FAIL)
+            Err(set_status)
         }
     }
 
-    fn reg_set_dword(subkey: &str, name: &str, value: u32) -> Result<(), HRESULT> {
+    fn reg_set_dword_hive(hive: HKEY, subkey: &str, name: &str, value: u32) -> Result<(), i32> {
         let subkey_w = to_wide_null(subkey);
         let name_w = to_wide_null(name);
         let mut hkey: HKEY = ptr::null_mut();
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                hive,
                 subkey_w.as_ptr(),
                 0,
                 ptr::null(),
@@ -280,7 +1292,7 @@ mod win {
             )
         };
         if status != ERROR_SUCCESS {
-            return Err(E_FAIL);
+            return Err(status);
         }
 
         let bytes = value.to_le_bytes();
@@ -300,90 +1312,263 @@ mod win {
         if set_status == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(E_FAIL)
+            Err(set_status)
         }
     }
 
+    fn write_registry_tree(hive: HKEY, dll_path: &str) -> Result<(), i32> {
+        let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
+        let profile = GUID_HALFCUT_PROFILE.to_windows_guid_string();
+        let langid = format!("0x{HALFCUT_LANGID_JA_JP:08X}");
+
+        let clsid_key = format!("Software\\Classes\\CLSID\\{clsid}");
+        let inproc_key = format!("{clsid_key}\\InprocServer32");
+        let tip_key =
+            format!("Software\\Microsoft\\CTF\\TIP\\{clsid}\\LanguageProfile\\{langid}\\{profile}");
+
+        reg_set_sz_hive(hive, &clsid_key, None, HALFCUT_TIP_NAME)?;
+        reg_set_sz_hive(hive, &inproc_key, None, dll_path)?;
+        reg_set_sz_hive(hive, &inproc_key, Some("ThreadingModel"), "Apartment")?;
+        reg_set_sz_hive(hive, &tip_key, Some("Description"), HALFCUT_TIP_NAME)?;
+        reg_set_sz_hive(hive, &tip_key, Some("IconFile"), dll_path)?;
+        reg_set_dword_hive(hive, &tip_key, "IconIndex", 0)?;
+        reg_set_dword_hive(hive, &tip_key, "Enable", 1)?;
+
+        for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
+            let cat = cat_guid.to_windows_guid_string();
+            let cat_item_key =
+                format!("Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Item\\{clsid}\\{cat}");
+            let cat_rev_key = format!(
+                "Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Category\\{cat}\\{clsid}"
+            );
+            reg_set_sz_hive(hive, &cat_item_key, None, "")?;
+            reg_set_sz_hive(hive, &cat_rev_key, None, "")?;
+        }
+        Ok(())
+    }
+
+    fn register_with_msctf(dll_path: &str) {
+        let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+
+        let mut prof_ptr: *mut c_void = ptr::null_mut();
+        if unsafe {
+            CoCreateInstance(
+                &CLSID_TF_INPUT_PROCESSOR_PROFILES,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_INPUT_PROCESSOR_PROFILES,
+                &mut prof_ptr,
+            )
+        } >= 0
+            && !prof_ptr.is_null()
+        {
+            let prof = prof_ptr as *mut ITfInputProcessorProfiles;
+            let desc_w: Vec<u16> = HALFCUT_TIP_NAME.encode_utf16().collect();
+            let dll_w: Vec<u16> = dll_path.encode_utf16().collect();
+            unsafe {
+                let _ = ((*(*prof).lp_vtbl).register)(prof_ptr, &CLSID_HALFCUT_TIP);
+                let _ = ((*(*prof).lp_vtbl).add_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    desc_w.as_ptr(),
+                    desc_w.len() as ULONG,
+                    dll_w.as_ptr(),
+                    dll_w.len() as ULONG,
+                    0,
+                );
+                let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    1,
+                );
+                let _ = ((*(*prof).lp_vtbl).enable_language_profile_by_default)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                    1,
+                );
+                com_release(prof_ptr);
+            }
+        }
+
+        let mut cat_ptr: *mut c_void = ptr::null_mut();
+        if unsafe {
+            CoCreateInstance(
+                &CLSID_TF_CATEGORY_MGR,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_CATEGORY_MGR,
+                &mut cat_ptr,
+            )
+        } >= 0
+            && !cat_ptr.is_null()
+        {
+            let cat_mgr = cat_ptr as *mut ITfCategoryMgr;
+            for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
+                unsafe {
+                    let _ = ((*(*cat_mgr).lp_vtbl).register_category)(
+                        cat_ptr,
+                        &CLSID_HALFCUT_TIP,
+                        cat_guid,
+                        &CLSID_HALFCUT_TIP,
+                    );
+                }
+            }
+            unsafe {
+                com_release(cat_ptr);
+            }
+        }
+
+        if should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    fn unregister_with_msctf() {
+        let hr_init = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+
+        let mut cat_ptr: *mut c_void = ptr::null_mut();
+        if unsafe {
+            CoCreateInstance(
+                &CLSID_TF_CATEGORY_MGR,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_CATEGORY_MGR,
+                &mut cat_ptr,
+            )
+        } >= 0
+            && !cat_ptr.is_null()
+        {
+            let cat_mgr = cat_ptr as *mut ITfCategoryMgr;
+            for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
+                unsafe {
+                    let _ = ((*(*cat_mgr).lp_vtbl).unregister_category)(
+                        cat_ptr,
+                        &CLSID_HALFCUT_TIP,
+                        cat_guid,
+                        &CLSID_HALFCUT_TIP,
+                    );
+                }
+            }
+            unsafe {
+                com_release(cat_ptr);
+            }
+        }
+
+        let mut prof_ptr: *mut c_void = ptr::null_mut();
+        if unsafe {
+            CoCreateInstance(
+                &CLSID_TF_INPUT_PROCESSOR_PROFILES,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITF_INPUT_PROCESSOR_PROFILES,
+                &mut prof_ptr,
+            )
+        } >= 0
+            && !prof_ptr.is_null()
+        {
+            let prof = prof_ptr as *mut ITfInputProcessorProfiles;
+            unsafe {
+                let _ = ((*(*prof).lp_vtbl).remove_language_profile)(
+                    prof_ptr,
+                    &CLSID_HALFCUT_TIP,
+                    HALFCUT_LANGID_JA_JP,
+                    &GUID_HALFCUT_PROFILE,
+                );
+                let _ = ((*(*prof).lp_vtbl).unregister)(prof_ptr, &CLSID_HALFCUT_TIP);
+                com_release(prof_ptr);
+            }
+        }
+
+        if should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    /// Windows DLL load entry point recording the module handle for `GetModuleFileNameW`.
+    ///
+    /// # Safety
+    /// Invoked by the Windows loader with a valid `HINSTANCE` when `fdw_reason == DLL_PROCESS_ATTACH`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn DllMain(
+        hinst_dll: *mut c_void,
+        fdw_reason: DWORD,
+        _lpv_reserved: *mut c_void,
+    ) -> BOOL {
+        if fdw_reason == DLL_PROCESS_ATTACH {
+            DLL_HINSTANCE.store(hinst_dll, Ordering::Release);
+            unsafe {
+                let _ = DisableThreadLibraryCalls(hinst_dll);
+            }
+        }
+        1
+    }
+
+    /// Windows COM class factory entry point exported by `halfcut_win_tsf.dll`.
+    ///
+    /// # Safety
+    /// If non-null, `rclsid`, `riid`, and `ppv` must point to valid readable/writable COM memory.
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn DllGetClassObject(
         rclsid: *const Guid,
         riid: *const Guid,
         ppv: *mut *mut c_void,
     ) -> HRESULT {
-        if ppv.is_null() {
-            return E_POINTER;
-        }
-        unsafe {
-            *ppv = ptr::null_mut();
-        }
-        if rclsid.is_null() || riid.is_null() {
-            return E_POINTER;
-        }
-        let clsid = unsafe { *rclsid };
-        if clsid != CLSID_HALFCUT_TIP {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-        let factory = ClassFactory::new_boxed() as *mut c_void;
-        let hr = unsafe { cf_query_interface(factory, riid, ppv) };
-        unsafe {
-            cf_release(factory);
-        }
-        hr
+        unsafe { dll_get_class_object_impl(rclsid, riid, ppv) }
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-        if DLL_REF_COUNT.load(Ordering::Acquire) == 0 {
-            S_OK
-        } else {
-            S_FALSE
-        }
+        dll_can_unload_now_impl()
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn DllRegisterServer() -> HRESULT {
-        let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
-        let profile = GUID_HALFCUT_PROFILE.to_windows_guid_string();
-        let cat = GUID_TFCAT_TIP_KEYBOARD.to_windows_guid_string();
-        let langid = format!("0x{HALFCUT_LANGID_JA_JP:08X}");
+        let Ok(dll_path) = get_this_dll_path() else {
+            return SELFREG_E_CLASS;
+        };
 
-        let clsid_key = format!("Software\\Classes\\CLSID\\{clsid}");
-        let inproc_key = format!("{clsid_key}\\InprocServer32");
-        let tip_key = format!(
-            "Software\\Microsoft\\CTF\\TIP\\{clsid}\\LanguageProfile\\{langid}\\{profile}"
-        );
-        let cat_item_key = format!("Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Item\\{clsid}\\{cat}");
-        let cat_rev_key =
-            format!("Software\\Microsoft\\CTF\\TIP\\{clsid}\\Category\\Category\\{cat}\\{clsid}");
-
-        let res = reg_set_sz(&clsid_key, None, HALFCUT_TIP_NAME)
-            .and_then(|()| reg_set_sz(&inproc_key, None, HALFCUT_DLL_NAME))
-            .and_then(|()| reg_set_sz(&inproc_key, Some("ThreadingModel"), "Apartment"))
-            .and_then(|()| reg_set_sz(&tip_key, Some("Description"), HALFCUT_TIP_NAME))
-            .and_then(|()| reg_set_sz(&tip_key, Some("IconFile"), HALFCUT_DLL_NAME))
-            .and_then(|()| reg_set_dword(&tip_key, "IconIndex", 0))
-            .and_then(|()| reg_set_dword(&tip_key, "Enable", 1))
-            .and_then(|()| reg_set_sz(&cat_item_key, None, ""))
-            .and_then(|()| reg_set_sz(&cat_rev_key, None, ""));
-
-        match res {
-            Ok(()) => S_OK,
-            Err(_) => SELFREG_E_CLASS,
+        let reg_res = match write_registry_tree(HKEY_LOCAL_MACHINE, &dll_path) {
+            Ok(()) => Ok(()),
+            Err(ERROR_ACCESS_DENIED) => write_registry_tree(HKEY_CURRENT_USER, &dll_path),
+            Err(e) => Err(e),
+        };
+        if reg_res.is_err() {
+            return SELFREG_E_CLASS;
         }
+
+        register_with_msctf(&dll_path);
+        S_OK
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn DllUnregisterServer() -> HRESULT {
+        unregister_with_msctf();
         let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
         let tip_key = to_wide_null(&format!("Software\\Microsoft\\CTF\\TIP\\{clsid}"));
         let clsid_key = to_wide_null(&format!("Software\\Classes\\CLSID\\{clsid}"));
-        unsafe {
-            RegDeleteTreeW(HKEY_CURRENT_USER, tip_key.as_ptr());
-            RegDeleteTreeW(HKEY_CURRENT_USER, clsid_key.as_ptr());
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            unsafe {
+                RegDeleteTreeW(hive, tip_key.as_ptr());
+                RegDeleteTreeW(hive, clsid_key.as_ptr());
+            }
         }
         S_OK
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use win::*;
+pub use win_reg::{
+    DllCanUnloadNow, DllGetClassObject, DllMain, DllRegisterServer, DllUnregisterServer,
+};

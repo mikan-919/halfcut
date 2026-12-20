@@ -505,7 +505,11 @@ mod tests {
             }
             let accepted = ok && state == 0;
             assert_eq!(accepted, expected, "seq={seq:02X?}");
-            assert_eq!(accepted, core::str::from_utf8(seq).is_ok(), "seq={seq:02X?}");
+            assert_eq!(
+                accepted,
+                core::str::from_utf8(seq).is_ok(),
+                "seq={seq:02X?}"
+            );
         }
     }
 

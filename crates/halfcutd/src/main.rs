@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use halfcut_engine::HalfcutEngine;
 use halfcut_format::ZbtSessionDelta;
 use halfcut_ipc::default_endpoint;
-use halfcutd::{DaemonConfig, run_server};
+use halfcutd::{
+    DaemonConfig, default_user_delta_path, discover_default_model_path, run_server_with_model_path,
+};
 
 const DEFAULT_MICRO_SEED: u64 = 20261220;
 
@@ -14,6 +16,7 @@ struct CliArgs {
     endpoint: String,
     model: Option<PathBuf>,
     micro: bool,
+    default_user_delta: bool,
     load_delta: Option<PathBuf>,
     auto_save_delta: Option<PathBuf>,
     help: bool,
@@ -24,6 +27,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         endpoint: default_endpoint(),
         model: None,
         micro: false,
+        default_user_delta: false,
         load_delta: None,
         auto_save_delta: None,
         help: false,
@@ -46,6 +50,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             }
             "--micro" => {
                 cli.micro = true;
+            }
+            "--default-user-delta" => {
+                cli.default_user_delta = true;
             }
             "--load-delta" => {
                 let val = iter
@@ -77,32 +84,12 @@ fn print_usage() {
          Options:\n\
            --endpoint <addr>          TCP addr (default: 127.0.0.1:41919) or unix:// path\n\
            --model <path.hcpt>        Load model checkpoint (.hcpt)\n\
-           --micro                    Initialize random micro engine (default if --model omitted)\n\
+           --micro                    Initialize random micro engine (default if no .hcpt found)\n\
+           --default-user-delta       Load & auto-save per-user ZBT delta in LOCALAPPDATA / XDG_DATA_HOME\n\
            --load-delta <path.hczbt>  Load ZBT delta state on startup\n\
            --auto-save-delta <path>   Save ZBT delta state on graceful shutdown\n\
            -h, --help                 Show this help message"
     );
-}
-
-fn discover_default_model_path() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("HALFCUT_MODEL")
-        && !env_path.is_empty()
-    {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    for rel in [
-        "models/galois_03a_mini8m_i8.hcpt",
-        "models/galois_03a_mini8m_bf16.hcpt",
-    ] {
-        let p = PathBuf::from(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
 }
 
 fn run() -> Result<(), String> {
@@ -112,27 +99,55 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut engine = if cli.micro {
-        HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED)
+    let (mut engine, model_label) = if cli.micro {
+        (
+            HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED),
+            format!("<micro:{DEFAULT_MICRO_SEED}>"),
+        )
     } else if let Some(ref model_path) = cli.model {
-        HalfcutEngine::load_hcpt_file(model_path)?
+        (
+            HalfcutEngine::load_hcpt_file(model_path)?,
+            model_path.to_string_lossy().into_owned(),
+        )
     } else if let Some(default_path) = discover_default_model_path() {
-        HalfcutEngine::load_hcpt_file(&default_path)?
+        (
+            HalfcutEngine::load_hcpt_file(&default_path)?,
+            default_path.to_string_lossy().into_owned(),
+        )
     } else {
-        HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED)
+        (
+            HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED),
+            format!("<micro:{DEFAULT_MICRO_SEED}>"),
+        )
     };
 
-    if let Some(ref delta_path) = cli.load_delta {
+    let mut load_delta = cli.load_delta;
+    let mut auto_save_delta = cli.auto_save_delta;
+    if cli.default_user_delta
+        && let Some(default_delta) = default_user_delta_path()
+    {
+        if load_delta.is_none() && default_delta.is_file() {
+            load_delta = Some(default_delta.clone());
+        }
+        if auto_save_delta.is_none() {
+            auto_save_delta = Some(default_delta);
+        }
+    }
+
+    if let Some(ref delta_path) = load_delta
+        && delta_path.is_file()
+    {
         let delta = ZbtSessionDelta::load_from_file(delta_path).map_err(|e| e.to_string())?;
-        engine.import_zbt_delta(&delta)?;
+        let _ = engine.import_zbt_delta(&delta);
     }
 
     let config = DaemonConfig {
         endpoint: cli.endpoint,
-        auto_save_delta: cli.auto_save_delta,
+        auto_save_delta,
     };
 
-    run_server(config, engine).map_err(|e| format!("halfcutd failed: {e}"))
+    run_server_with_model_path(config, engine, model_label)
+        .map_err(|e| format!("halfcutd failed: {e}"))
 }
 
 fn main() -> ExitCode {

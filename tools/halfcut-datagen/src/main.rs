@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::process;
 
 use halfcut_datagen::{
-    format_inspect, process_raw_text, process_tsv_text, validate_stream, AlignConfig,
-    CurriculumWeights, GenerationStats, ReadingAligner, ReadingTrie, SplitConfig, Xorshift64Star,
+    AlignConfig, CurriculumWeights, GenerationStats, ReadingAligner, ReadingTrie, SplitConfig,
+    Xorshift64Star, format_inspect, process_raw_text, process_tsv_text, validate_stream,
 };
 
 fn print_usage() {
@@ -273,8 +273,9 @@ fn main() {
             .and_then(|a| run_generate(a).map_err(|e| e.to_string())),
         "inspect" => run_inspect(&raw_args[1..]),
         "validate" => run_validate(&raw_args[1..]),
-        _ => parse_generate_args(&raw_args)
-            .and_then(|a| run_generate(a).map_err(|e| e.to_string())),
+        _ => {
+            parse_generate_args(&raw_args).and_then(|a| run_generate(a).map_err(|e| e.to_string()))
+        }
     };
 
     if let Err(err) = result {

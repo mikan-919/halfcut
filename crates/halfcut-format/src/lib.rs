@@ -450,9 +450,8 @@ impl HcptBundle {
         }
         buf.extend_from_slice(&self.spec.rope_base.to_le_bytes());
         buf.extend_from_slice(&self.spec.dfa_penalty.to_le_bytes());
-        let n_tensors = u32::try_from(self.tensors.len()).map_err(|_| {
-            FormatError::InvalidShape("tensor count exceeds u32::MAX".to_string())
-        })?;
+        let n_tensors = u32::try_from(self.tensors.len())
+            .map_err(|_| FormatError::InvalidShape("tensor count exceeds u32::MAX".to_string()))?;
         buf.extend_from_slice(&n_tensors.to_le_bytes());
         for t in &self.tensors {
             write_tensor(&mut buf, t)?;
@@ -577,9 +576,8 @@ impl ZbtSessionDelta {
         write_str(&mut buf, &self.preset)?;
         buf.extend_from_slice(&self.r_fast.to_le_bytes());
         buf.extend_from_slice(&self.commit_count.to_le_bytes());
-        let n_adapters = u32::try_from(self.adapters.len()).map_err(|_| {
-            FormatError::InvalidShape("adapter count exceeds u32::MAX".to_string())
-        })?;
+        let n_adapters = u32::try_from(self.adapters.len())
+            .map_err(|_| FormatError::InvalidShape("adapter count exceeds u32::MAX".to_string()))?;
         buf.extend_from_slice(&n_adapters.to_le_bytes());
         for a in &self.adapters {
             write_tensor(&mut buf, a)?;
@@ -669,9 +667,8 @@ fn verify_and_strip_footer<'a>(
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) -> Result<(), FormatError> {
-    let len = u32::try_from(s.len()).map_err(|_| {
-        FormatError::InvalidShape("string length exceeds u32::MAX".to_string())
-    })?;
+    let len = u32::try_from(s.len())
+        .map_err(|_| FormatError::InvalidShape("string length exceeds u32::MAX".to_string()))?;
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
     Ok(())
@@ -679,9 +676,8 @@ fn write_str(buf: &mut Vec<u8>, s: &str) -> Result<(), FormatError> {
 
 fn write_tensor(buf: &mut Vec<u8>, t: &TensorRecord) -> Result<(), FormatError> {
     write_str(buf, &t.name)?;
-    let ndim = u32::try_from(t.shape.len()).map_err(|_| {
-        FormatError::InvalidShape("tensor ndim exceeds u32::MAX".to_string())
-    })?;
+    let ndim = u32::try_from(t.shape.len())
+        .map_err(|_| FormatError::InvalidShape("tensor ndim exceeds u32::MAX".to_string()))?;
     buf.extend_from_slice(&ndim.to_le_bytes());
     for &d in &t.shape {
         buf.extend_from_slice(&(d as u64).to_le_bytes());
@@ -710,7 +706,9 @@ fn read_tensor(cur: &mut Cursor<'_>) -> Result<TensorRecord, FormatError> {
     for _ in 0..ndim {
         let d_u64 = cur.read_u64()?;
         let d = usize::try_from(d_u64).map_err(|_| {
-            FormatError::InvalidShape(format!("tensor '{name}': dimension {d_u64} overflows usize"))
+            FormatError::InvalidShape(format!(
+                "tensor '{name}': dimension {d_u64} overflows usize"
+            ))
         })?;
         shape.push(d);
     }
@@ -1025,7 +1023,11 @@ mod tests {
             spec: Galois03aArchSpec::mini_8m(),
             step: 99,
             val_bpb: 0.9876,
-            tensors: vec![TensorRecord::from_f32("emb", vec![4], &[1.0, 2.0, 3.0, 4.0])],
+            tensors: vec![TensorRecord::from_f32(
+                "emb",
+                vec![4],
+                &[1.0, 2.0, 3.0, 4.0],
+            )],
         };
         let path = temp_path("hcpt");
         bundle.save_to_file(&path).unwrap();

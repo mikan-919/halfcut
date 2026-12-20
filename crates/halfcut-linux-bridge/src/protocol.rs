@@ -520,10 +520,7 @@ mod tests {
             translate_keysym(XK_ZENKAKU_HANKAKU, 0, false),
             KeyAction::ToggleMode
         );
-        assert_eq!(
-            translate_keysym(XK_HENKAN, 0, true),
-            KeyAction::ToggleMode
-        );
+        assert_eq!(translate_keysym(XK_HENKAN, 0, true), KeyAction::ToggleMode);
     }
 
     #[test]

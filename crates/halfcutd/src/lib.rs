@@ -23,11 +23,91 @@ pub struct DaemonConfig {
     pub auto_save_delta: Option<PathBuf>,
 }
 
+/// Discovers the default `.hcpt` checkpoint across `HALFCUT_MODEL`, CWD `models/`,
+/// executable ancestor directories, `%LOCALAPPDATA%\Halfcut\models`, and `%ProgramFiles%\Halfcut\models`.
+pub fn discover_default_model_path() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("HALFCUT_MODEL")
+        && !env_path.trim().is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let model_names = ["galois_03a_mini8m_i8.hcpt", "galois_03a_mini8m_bf16.hcpt"];
+
+    for name in model_names {
+        let p = PathBuf::from("models").join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            for name in model_names {
+                let p = ancestor.join("models").join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    for env_key in ["LOCALAPPDATA", "ProgramFiles"] {
+        if let Some(base) = std::env::var_os(env_key)
+            && !base.is_empty()
+        {
+            let models_dir = PathBuf::from(base).join("Halfcut").join("models");
+            for name in model_names {
+                let p = models_dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Computes the standard per-user `user_zbt.hczbt` delta file path on Windows and Unix.
+pub fn default_user_delta_path() -> Option<PathBuf> {
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA")
+        && !local_app.is_empty()
+    {
+        return Some(
+            PathBuf::from(local_app)
+                .join("Halfcut")
+                .join("user_zbt.hczbt"),
+        );
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("halfcut").join("user_zbt.hczbt"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("halfcut")
+                .join("user_zbt.hczbt"),
+        );
+    }
+    None
+}
+
 pub struct DaemonCore {
     session: ImeSession,
     active_client_id: Option<u32>,
     last_latency_us: u64,
     auto_save_delta: Option<PathBuf>,
+    model_path: String,
 }
 
 impl DaemonCore {
@@ -37,6 +117,26 @@ impl DaemonCore {
             active_client_id: None,
             last_latency_us: 0,
             auto_save_delta,
+            model_path: "<in-memory>".to_string(),
+        }
+    }
+
+    pub fn with_model_path(mut self, model_path: impl Into<String>) -> Self {
+        self.model_path = model_path.into();
+        self
+    }
+
+    pub fn daemon_info_response(&self) -> IpcResponse {
+        let eng = self.session.engine();
+        let st = eng.stats();
+        IpcResponse::DaemonInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            model_path: self.model_path.clone(),
+            preset: eng.spec().preset.clone(),
+            step: eng.step(),
+            state_bytes: st.state_bytes as u64,
+            committed_clauses: st.committed_clauses,
+            zbt_updates: st.zbt_updates,
         }
     }
 
@@ -46,8 +146,47 @@ impl DaemonCore {
     }
 
     pub fn save_delta(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create delta directory {}: {e}", parent.display())
+            })?;
+        }
         let delta = self.session.engine().export_zbt_delta();
         delta.save_to_file(path).map_err(|e| e.to_string())
+    }
+
+    fn reload_model(&mut self, requested: Option<String>) -> Result<IpcResponse, String> {
+        let target_path = match requested {
+            Some(ref p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => {
+                let current = PathBuf::from(&self.model_path);
+                if current.is_file() {
+                    current
+                } else if let Some(discovered) = discover_default_model_path() {
+                    discovered
+                } else {
+                    return Err(
+                        "no .hcpt model path specified and no default checkpoint found".to_string(),
+                    );
+                }
+            }
+        };
+
+        let mut new_engine = HalfcutEngine::load_hcpt_file(&target_path)?;
+        let saved_delta = self.session.engine().export_zbt_delta();
+        if let Some(ref auto_path) = self.auto_save_delta {
+            let _ = self.save_delta(auto_path);
+        }
+        if new_engine.spec().preset == saved_delta.preset {
+            let _ = new_engine.import_zbt_delta(&saved_delta);
+        }
+
+        self.session = ImeSession::new(new_engine);
+        self.active_client_id = None;
+        self.model_path = target_path.to_string_lossy().into_owned();
+        Ok(self.daemon_info_response())
     }
 
     pub fn handle_request(&mut self, req: IpcRequest) -> (IpcResponse, bool) {
@@ -137,6 +276,11 @@ impl DaemonCore {
                 }
                 (IpcResponse::Ack, true)
             }
+            IpcRequest::GetDaemonInfo => (self.daemon_info_response(), false),
+            IpcRequest::ReloadModel { model_path } => match self.reload_model(model_path) {
+                Ok(info) => (info, false),
+                Err(err) => (IpcResponse::Error(err), false),
+            },
         }
     }
 }
@@ -306,11 +450,7 @@ fn handle_client(
     }
 }
 
-fn serve_loop(
-    listener: DaemonListener,
-    core: Arc<Mutex<DaemonCore>>,
-    shutdown: Arc<AtomicBool>,
-) {
+fn serve_loop(listener: DaemonListener, core: Arc<Mutex<DaemonCore>>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok(stream) => {
@@ -332,9 +472,19 @@ fn serve_loop(
 }
 
 pub fn run_server(config: DaemonConfig, engine: HalfcutEngine) -> io::Result<()> {
+    run_server_with_model_path(config, engine, "<in-memory>")
+}
+
+pub fn run_server_with_model_path(
+    config: DaemonConfig,
+    engine: HalfcutEngine,
+    model_path: impl Into<String>,
+) -> io::Result<()> {
     let (listener, bound) = DaemonListener::bind(&config.endpoint)?;
     eprintln!("halfcutd listening on {bound}");
-    let core = Arc::new(Mutex::new(DaemonCore::new(engine, config.auto_save_delta)));
+    let core = Arc::new(Mutex::new(
+        DaemonCore::new(engine, config.auto_save_delta).with_model_path(model_path),
+    ));
     let shutdown = Arc::new(AtomicBool::new(false));
     serve_loop(listener, core, shutdown);
     Ok(())

@@ -6,8 +6,8 @@
 use halfcut_dfa::MAX_B_PER_WORD;
 use halfcut_format::{Galois03aArchSpec, HcptBundle, TensorRecord};
 use halfcut_tensor::{
-    WeightMatrix, axpy_inplace, gopa_spin4_op_block, quat_conj_f32, quat_exp_su2_f32,
-    quat_mul_f32, quat_normalize_f32, relu2_inplace, rmsnorm, softmax_inplace, sphere2_project,
+    WeightMatrix, axpy_inplace, gopa_spin4_op_block, quat_conj_f32, quat_exp_su2_f32, quat_mul_f32,
+    quat_normalize_f32, relu2_inplace, rmsnorm, softmax_inplace, sphere2_project,
 };
 
 use crate::helpers::{
@@ -15,8 +15,8 @@ use crate::helpers::{
     sigmoid, silu,
 };
 use crate::state::{
-    CoreLatticeStepState, MAX_LOOP_EMBS, MEM_HEAD_DIM, MEM_MAT_ELEMS, NUM_MEM_EXPERTS,
-    RingKvCache, SpinRotorChain, TrunkWordPlan, WordTrunkState,
+    CoreLatticeStepState, MAX_LOOP_EMBS, MEM_HEAD_DIM, MEM_MAT_ELEMS, NUM_MEM_EXPERTS, RingKvCache,
+    SpinRotorChain, TrunkWordPlan, WordTrunkState,
 };
 
 /// Steps `SpinRotorChain` (`use_base_clock = 1, na_scale = 0.25, transport_v = 3`),
@@ -342,7 +342,11 @@ impl CoreBlock {
             &self.theta_qaks,
         );
         push_mat(tensors, format!("{prefix}.w_router"), &self.w_router);
-        push_mat(tensors, format!("{prefix}.w_write_gate"), &self.w_write_gate);
+        push_mat(
+            tensors,
+            format!("{prefix}.w_write_gate"),
+            &self.w_write_gate,
+        );
         push_mat(tensors, format!("{prefix}.w_o_mem"), &self.w_o_mem);
         push_vec(
             tensors,
@@ -986,7 +990,11 @@ impl WordTrunk {
             &self.norm_out,
         );
         self.op_head.save_hcpt(tensors);
-        push_mat(tensors, "tr.w_word_to_byte_slots", &self.w_word_to_byte_slots);
+        push_mat(
+            tensors,
+            "tr.w_word_to_byte_slots",
+            &self.w_word_to_byte_slots,
+        );
         push_mat(tensors, "tr.w_to_byte_ctx", &self.w_to_byte_ctx);
         self.arl.save_hcpt(tensors);
     }
@@ -1099,8 +1107,9 @@ impl WordTrunk {
         let mut h_norm = vec![0.0; d];
         rmsnorm(&c_cur, &self.norm_out, RMS_EPS, &mut h_norm);
 
-        let (modes, mode_probs, k_star, h_plan) =
-            self.op_head.compute_modes_from_zprev_and_hnorm(z_prev, &h_norm);
+        let (modes, mode_probs, k_star, h_plan) = self
+            .op_head
+            .compute_modes_from_zprev_and_hnorm(z_prev, &h_norm);
 
         self.w_word_to_byte_slots.gemv(&h_plan, out_slots);
         self.w_to_byte_ctx.gemv(&h_plan, out_byte_ctx);

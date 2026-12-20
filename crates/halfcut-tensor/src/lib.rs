@@ -140,7 +140,11 @@ impl WeightMatrix {
 
     /// Copies a single row (clamped to `0..rows-1`) into `out` without allocating the full matrix.
     pub fn copy_row_to_f32(&self, row: usize, out: &mut [f32]) {
-        assert_eq!(out.len(), self.cols, "copy_row_to_f32 output length mismatch");
+        assert_eq!(
+            out.len(),
+            self.cols,
+            "copy_row_to_f32 output length mismatch"
+        );
         if self.rows == 0 || self.cols == 0 {
             out.fill(0.0);
             return;
@@ -1063,7 +1067,8 @@ mod tests {
         let mut out = vec![0.0_f32; 32];
         sphere2_project(&x, &mut out);
         for blk in out.chunks_exact(4) {
-            let norm = (blk[0] * blk[0] + blk[1] * blk[1] + blk[2] * blk[2] + blk[3] * blk[3]).sqrt();
+            let norm =
+                (blk[0] * blk[0] + blk[1] * blk[1] + blk[2] * blk[2] + blk[3] * blk[3]).sqrt();
             assert!((norm - 2.0).abs() < 1e-5);
         }
     }

@@ -77,7 +77,8 @@ fn is_hard_boundary(c: char) -> bool {
 /// Returns true if `c` belongs to an inline ASCII identifier, number, or operator.
 #[inline]
 fn is_ascii_ident_or_code(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+' | '=' | '<' | '>' | ';')
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '-' | '.' | '/' | ':' | '+' | '=' | '<' | '>' | ';')
 }
 
 /// Splits a long clause safely at at most `max_chars` characters without breaking
@@ -127,8 +128,10 @@ fn push_wrapped(span: &str, cfg: SplitConfig, out: &mut Vec<String>) {
                 break_at = Some(idx);
                 break;
             }
-            if matches!(prev, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'も' | 'へ' | 'や')
-                && !is_ascii_ident_or_code(curr)
+            if matches!(
+                prev,
+                'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'も' | 'へ' | 'や'
+            ) && !is_ascii_ident_or_code(curr)
             {
                 break_at = Some(idx);
                 break;
@@ -140,7 +143,10 @@ fn push_wrapped(span: &str, cfg: SplitConfig, out: &mut Vec<String>) {
             Some(pos) => pos,
             None => {
                 let mut safe = hard_end;
-                while safe > start && is_ascii_ident_or_code(chars[safe - 1]) && is_ascii_ident_or_code(chars[safe]) {
+                while safe > start
+                    && is_ascii_ident_or_code(chars[safe - 1])
+                    && is_ascii_ident_or_code(chars[safe])
+                {
                     safe -= 1;
                 }
                 if safe <= start + cfg.min_chars {

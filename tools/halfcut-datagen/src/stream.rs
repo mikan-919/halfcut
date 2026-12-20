@@ -72,7 +72,10 @@ pub fn validate_stream(bytes: &[u8]) -> Result<usize, StreamValidationError> {
             if bytes[i] == TOK_IN || bytes[i] == TOK_COMMIT || bytes[i] == TOK_ALT {
                 return Err(StreamValidationError {
                     offset: i,
-                    message: format!("unexpected control byte 0x{:02X} inside <IN> span", bytes[i]),
+                    message: format!(
+                        "unexpected control byte 0x{:02X} inside <IN> span",
+                        bytes[i]
+                    ),
                 });
             }
             i += 1;
@@ -96,7 +99,10 @@ pub fn validate_stream(bytes: &[u8]) -> Result<usize, StreamValidationError> {
             if bytes[i] == TOK_IN || bytes[i] == TOK_OUT || bytes[i] == TOK_ALT {
                 return Err(StreamValidationError {
                     offset: i,
-                    message: format!("unexpected control byte 0x{:02X} inside <OUT> span", bytes[i]),
+                    message: format!(
+                        "unexpected control byte 0x{:02X} inside <OUT> span",
+                        bytes[i]
+                    ),
                 });
             }
             i += 1;
@@ -139,7 +145,10 @@ pub fn parse_stream(bytes: &[u8]) -> Result<Vec<StreamRecord>, StreamValidationE
             if bytes[i] == TOK_IN || bytes[i] == TOK_COMMIT || bytes[i] == TOK_ALT {
                 return Err(StreamValidationError {
                     offset: i,
-                    message: format!("unexpected control byte 0x{:02X} inside <IN> span", bytes[i]),
+                    message: format!(
+                        "unexpected control byte 0x{:02X} inside <IN> span",
+                        bytes[i]
+                    ),
                 });
             }
             i += 1;
@@ -163,7 +172,10 @@ pub fn parse_stream(bytes: &[u8]) -> Result<Vec<StreamRecord>, StreamValidationE
             if bytes[i] == TOK_IN || bytes[i] == TOK_OUT || bytes[i] == TOK_ALT {
                 return Err(StreamValidationError {
                     offset: i,
-                    message: format!("unexpected control byte 0x{:02X} inside <OUT> span", bytes[i]),
+                    message: format!(
+                        "unexpected control byte 0x{:02X} inside <OUT> span",
+                        bytes[i]
+                    ),
                 });
             }
             i += 1;
@@ -189,10 +201,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<Vec<StreamRecord>, StreamValidationE
 }
 
 /// Pretty-prints up to `limit` records from a binary stream (all if `limit` is `None`).
-pub fn format_inspect(
-    bytes: &[u8],
-    limit: Option<usize>,
-) -> Result<String, StreamValidationError> {
+pub fn format_inspect(bytes: &[u8], limit: Option<usize>) -> Result<String, StreamValidationError> {
     let records = parse_stream(bytes)?;
     let take_n = limit.unwrap_or(records.len()).min(records.len());
     let mut out = String::new();
