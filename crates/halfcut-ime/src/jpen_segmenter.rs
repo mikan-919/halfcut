@@ -1479,7 +1479,30 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
             idx += 2;
             continue;
         }
-        if matches!(b, b'l' | b'q' | b'v' | b'x') {
+        // Allow explicit Japanese `x`-prefix kana rules (`xn` -> `ん`, `xa..xo` -> `ぁ..ぉ`,
+        // `xtu`/`xtsu` -> `っ`, `xya`/`xyu`/`xyo` -> `ゃ`/`ゅ`/`ょ`, `xwa` -> `ゎ`) as valid Japanese!
+        if b == b'x' {
+            let b1 = bytes.get(idx + 1).copied().unwrap_or(0);
+            let b2 = bytes.get(idx + 2).copied().unwrap_or(0);
+            let b3 = bytes.get(idx + 3).copied().unwrap_or(0);
+            if b1 == b'n' || matches!(b1, b'a' | b'i' | b'u' | b'e' | b'o') {
+                idx += 2;
+                continue;
+            }
+            if (b1 == b't' && b2 == b'u')
+                || (b1 == b'y' && matches!(b2, b'a' | b'u' | b'o'))
+                || (b1 == b'w' && b2 == b'a')
+            {
+                idx += 3;
+                continue;
+            }
+            if b1 == b't' && b2 == b's' && b3 == b'u' {
+                idx += 4;
+                continue;
+            }
+            return None;
+        }
+        if matches!(b, b'l' | b'q' | b'v') {
             return None;
         }
         if b == b'c' {
@@ -1698,8 +1721,11 @@ fn ends_with_japanese_clause_boundary(jp_prefix_lower: &str) -> bool {
         return true;
     }
     let last = jp_prefix_lower.as_bytes()[jp_prefix_lower.len() - 1];
-    // Must end on a completed vowel or `"nn"` (never mid-consonant!)
-    if !matches!(last, b'a' | b'i' | b'u' | b'e' | b'o') && !jp_prefix_lower.ends_with("nn") {
+    // Must end on a completed vowel or explicit `'ん'` (`"nn"` / `"xn"`)
+    if !matches!(last, b'a' | b'i' | b'u' | b'e' | b'o')
+        && !jp_prefix_lower.ends_with("nn")
+        && !jp_prefix_lower.ends_with("xn")
+    {
         return false;
     }
     const SUFFIXES: &[&str] = &[
@@ -2587,8 +2613,9 @@ mod tests {
     #[test]
     fn native_japanese_words_never_suffer_false_english_splits() {
         // Must NEVER split `kotomade` (`made`), `not`, `tan`, or `gawarui` (`war|ui`)!
+        // (`totannni` uses 3 `'n'`s for `'ん' + 'に'`, while `tannin` with 2 `'n'`s is `'たんいん'`!)
         let long_jp = segment_mixed_input(
-            "itttakotononaikotomadeittekurunototanniseidogawarui",
+            "itttakotononaikotomadeittekurunototannniseidogawarui",
             None,
             true,
             |_| None,
@@ -2596,6 +2623,20 @@ mod tests {
         assert_eq!(
             long_jp.mixed_yomi_convert,
             "いっったことのないことまでいってくるのとたんにせいどがわるい"
+        );
+
+        // Verify `nn` + vowel commits `'ん'` + `あ/い/う/え/お`, and `xn` commits `'ん'`!
+        assert_eq!(
+            segment_mixed_input("rennai", None, true, |_| None).mixed_yomi_convert,
+            "れんあい"
+        );
+        assert_eq!(
+            segment_mixed_input("tannin", None, true, |_| None).mixed_yomi_convert,
+            "たんいん"
+        );
+        assert_eq!(
+            segment_mixed_input("rexnai", None, true, |_| None).mixed_yomi_convert,
+            "れんあい"
         );
         assert!(!long_jp.ends_with_english);
 

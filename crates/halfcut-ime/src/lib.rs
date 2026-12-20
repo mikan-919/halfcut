@@ -1468,9 +1468,17 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn make_engine_with_konnnichiha_helper_check() {
+        assert_eq!(
+            romaji_fallback::romaji_to_hiragana_best_effort("konnnichiha"),
+            "こんにちは"
+        );
+    }
+
     fn make_engine_with_konnichiha() -> HalfcutEngine {
         let mut engine = HalfcutEngine::new_random_micro(42);
-        engine.commit_clause(b"konnichiha", "今日は");
+        engine.commit_clause(b"konnnichiha", "今日は");
         engine.reset_session();
         engine
     }
@@ -1612,7 +1620,7 @@ mod tests {
     #[test]
     fn composing_space_tab_cycling_and_enter_commit() {
         let mut session = ImeSession::new(make_engine_with_konnichiha());
-        for ch in "konnichiha".chars() {
+        for ch in "konnnichiha".chars() {
             session.handle_key(KeyInput::Char(ch));
         }
         assert_eq!(session.view().display_preedit, "こんにちは");
@@ -1630,7 +1638,7 @@ mod tests {
     #[test]
     fn selecting_next_letter_auto_commits_and_starts_new_preedit() {
         let mut session = ImeSession::new(make_engine_with_konnichiha());
-        for ch in "konnichiha".chars() {
+        for ch in "konnnichiha".chars() {
             session.handle_key(KeyInput::Char(ch));
         }
         session.handle_key(KeyInput::Space);
@@ -1645,7 +1653,7 @@ mod tests {
     #[test]
     fn candidate_index_commits_immediately() {
         let mut session = ImeSession::new(make_engine_with_konnichiha());
-        for ch in "konnichiha".chars() {
+        for ch in "konnnichiha".chars() {
             session.handle_key(KeyInput::Char(ch));
         }
         session.handle_key(KeyInput::Space);
@@ -1655,7 +1663,7 @@ mod tests {
         else {
             panic!("expected Committed");
         };
-        assert_eq!(text, "konnichiha");
+        assert_eq!(text, "konnnichiha");
     }
 
     #[test]

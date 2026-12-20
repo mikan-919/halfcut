@@ -2012,6 +2012,12 @@ fn shorthand_transitions_at(
         }
     }
 
+    // 2.5. Explicit `'xn'` -> `'ん'` (`0` penalty, consumes 2 bytes cleanly before any vowel/consonant)
+    if rem >= 2 && b0 == b'x' && b1 == b'n' {
+        out.push((2, "ん", 0, 0));
+        return out;
+    }
+
     // 3. Explicit 2-byte CV Romaji syllables (`ka`..`wo`)
     if rem >= 2 && is_v(b1) {
         let exact2 = match (b0, b1) {
@@ -2115,8 +2121,9 @@ fn shorthand_transitions_at(
             out.push((2, "ん", 0, 0));
             return out;
         }
-        if b1 == b'n' && !matches!(b2, b'a' | b'i' | b'u' | b'e' | b'o' | b'y') {
-            // `"nn"` can be explicit single `'ん'` (`2` bytes, `0` cost) OR `'ん'` (`1` byte) + `な..の` (`knnchwa` -> `こ`+`ん`+`に`+`ち`+`は`)!
+        if b1 == b'n' {
+            // `"nn"` can ALWAYS be explicit single `'ん'` (`2` bytes, `0` cost, e.g. `rennai` -> `れんあい`,
+            // `nna` -> `んあ`) AND in shorthand (`knnchwa`) can also be `'ん'` (`1` byte) + `な..の`!
             out.push((2, "ん", 0, 0));
         }
         out.push((1, "ん", 0, 0));

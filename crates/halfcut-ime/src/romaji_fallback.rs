@@ -28,7 +28,7 @@ pub fn is_pure_consonant_skeleton(raw_input: &str) -> bool {
     if !bytes.iter().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
-    if raw_input == "nn" || is_z_symbol_shortcut(raw_input) {
+    if matches!(raw_input, "nn" | "xn") || is_z_symbol_shortcut(raw_input) {
         return false;
     }
     // Only return `false` if the ENTIRE string is composed exclusively of `z`-symbol pairs (`zhzjzkzl`);
@@ -109,6 +109,7 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
             )
     }) || chars.windows(2).any(|w| {
         (w[0].eq_ignore_ascii_case(&'n') && w[1].eq_ignore_ascii_case(&'n'))
+            || (w[0].eq_ignore_ascii_case(&'x') && w[1].eq_ignore_ascii_case(&'n'))
             || match_z_symbol(w[0], w[1]).is_some()
     });
 
@@ -202,14 +203,13 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
                     continue;
                 }
                 if c1 == 'n' {
-                    let after_nn = at(2);
-                    if matches!(after_nn, Some('a' | 'i' | 'u' | 'e' | 'o' | 'y')) {
-                        out.push('ん');
-                        i += 1;
-                    } else {
-                        out.push('ん');
-                        i += 2;
-                    }
+                    // Explicit MS-IME / Google Japanese Input / ATOK greedy `nn` -> `'ん'`:
+                    // Typing `nn` immediately commits `'ん'` (consuming both `'n'`s) so a following
+                    // vowel or `'y'` cleanly becomes `あ/い/う/え/お/や/ゆ/よ` (`nna` -> `んあ`,
+                    // `rennai` -> `れんあい`, `tannin` -> `たんいん`, `konnya` -> `こんや`), while
+                    // `nnna` -> `んな` (`nn` -> `ん` + `na` -> `な`)!
+                    out.push('ん');
+                    i += 2;
                     continue;
                 }
                 if !is_vowel_or_y(c1) && c1.is_ascii_alphabetic() {
@@ -327,15 +327,17 @@ pub fn hiragana_to_canonical_romaji(hira: &str) -> String {
         if c == 'ん' {
             if let Some(&next_c) = chars.get(i + 1) {
                 let next_rom = single_kana_romaji(next_c);
-                if let Some(first_ch) = next_rom.chars().next()
-                    && (is_vowel(first_ch) || first_ch == 'y' || first_ch == 'n')
-                {
-                    out.push_str("nn");
+                if let Some(first_ch) = next_rom.chars().next() {
+                    if is_vowel(first_ch) || first_ch == 'y' || first_ch == 'n' {
+                        out.push_str("nn");
+                    } else {
+                        out.push('n');
+                    }
                     i += 1;
                     continue;
                 }
             }
-            out.push('n');
+            out.push_str("nn");
             i += 1;
             continue;
         }
@@ -709,6 +711,8 @@ fn match_2(a: char, b: char) -> Option<&'static str> {
         ('x', 'u') | ('l', 'u') => Some("ぅ"),
         ('x', 'e') | ('l', 'e') => Some("ぇ"),
         ('x', 'o') | ('l', 'o') => Some("ぉ"),
+        ('x', 'n') => Some("ん"),
+        ('x', 'w') => None,
         _ => None,
     }
     .map(|s| {
@@ -736,8 +740,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_konnichiha_and_katakana() {
-        let hira = romaji_to_hiragana_best_effort("konnichiha");
+    fn converts_konnnichiha_and_katakana() {
+        let hira = romaji_to_hiragana_best_effort("konnnichiha");
         assert_eq!(hira, "こんにちは");
         assert_eq!(hiragana_to_katakana(&hira), "コンニチハ");
     }
@@ -765,12 +769,12 @@ mod tests {
         assert_eq!(romaji_to_hiragana_best_effort("kntw"), "kntw");
         assert!(is_pure_consonant_skeleton("nhng"));
         assert!(!is_pure_consonant_skeleton("tte"));
-        assert!(!is_pure_consonant_skeleton("tanni"));
+        assert!(!is_pure_consonant_skeleton("tannni"));
     }
 
     #[test]
     fn canonical_romaji_roundtrip() {
-        let yomi = "いったことのないことまでいってくるのとたんにせいどがわるい";
+        let yomi = "いったことのないことまでいってくるのとたんにせいどがわるいれんあいたんいん";
         let rom = hiragana_to_canonical_romaji(yomi);
         assert_eq!(romaji_to_hiragana_for_convert(&rom), yomi);
     }
@@ -793,5 +797,35 @@ mod tests {
         );
         assert!(!is_pure_consonant_skeleton("zl"));
         assert!(!is_pure_consonant_skeleton("zhzjzkzl"));
+    }
+
+    #[test]
+    fn converts_xn_and_greedy_nn_followed_by_vowels_or_n() {
+        // `xn` explicitly commits `'ん'` regardless of what follows (`xna` -> `んあ`, `xnn` -> `んn`/`んん`)
+        assert_eq!(romaji_to_hiragana_best_effort("xn"), "ん");
+        assert_eq!(romaji_to_hiragana_best_effort("xna"), "んあ");
+        assert_eq!(romaji_to_hiragana_best_effort("xni"), "んい");
+        assert_eq!(romaji_to_hiragana_best_effort("xnu"), "んう");
+        assert_eq!(romaji_to_hiragana_best_effort("xne"), "んえ");
+        assert_eq!(romaji_to_hiragana_best_effort("xno"), "んお");
+        assert_eq!(romaji_to_hiragana_best_effort("xnya"), "んや");
+        assert_eq!(romaji_to_hiragana_best_effort("rexnai"), "れんあい");
+        assert!(!is_pure_consonant_skeleton("xn"));
+
+        // `nn` greedily commits `'ん'` (2 chars) so following `a/i/u/e/o/y` becomes `あ/い/う/え/お/や..`
+        // and `nnn` + `a/i/u/e/o` becomes `んな/んに/んぬ/んね/んの`!
+        assert_eq!(romaji_to_hiragana_best_effort("nn"), "ん");
+        assert_eq!(romaji_to_hiragana_best_effort("nna"), "んあ");
+        assert_eq!(romaji_to_hiragana_best_effort("nni"), "んい");
+        assert_eq!(romaji_to_hiragana_best_effort("nnu"), "んう");
+        assert_eq!(romaji_to_hiragana_best_effort("nne"), "んえ");
+        assert_eq!(romaji_to_hiragana_best_effort("nno"), "んお");
+        assert_eq!(romaji_to_hiragana_best_effort("nnya"), "んや");
+        assert_eq!(romaji_to_hiragana_best_effort("rennai"), "れんあい");
+        assert_eq!(romaji_to_hiragana_for_convert("tannin"), "たんいん");
+        assert_eq!(romaji_to_hiragana_best_effort("konnya"), "こんや");
+        assert_eq!(romaji_to_hiragana_best_effort("nnna"), "んな");
+        assert_eq!(romaji_to_hiragana_best_effort("konnnichiha"), "こんにちは");
+        assert_eq!(romaji_to_hiragana_best_effort("annnai"), "あんない");
     }
 }
