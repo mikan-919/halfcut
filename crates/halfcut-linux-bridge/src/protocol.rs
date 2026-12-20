@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Write};
 
 use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, WireImeView, default_endpoint};
 
-use crate::keysym::{KeyAction, translate_keysym};
+use crate::keysym::{KeyAction, translate_keysym_with_composing};
 
 const LINUX_BRIDGE_CLIENT_ID: u32 = 0x4c4e_5831;
 
@@ -204,8 +204,20 @@ impl<B: BridgeBackend> LinuxStdioBridge<B> {
     }
 
     fn handle_key(&mut self, id: Option<&str>, keysym: u32, modifiers: u32) -> String {
-        match translate_keysym(keysym, modifiers, self.active) {
+        match translate_keysym_with_composing(
+            keysym,
+            modifiers,
+            self.active,
+            self.last_view.composing,
+        ) {
             KeyAction::ToggleMode => self.handle_toggle(id),
+            KeyAction::SetMode(target) => {
+                if self.active != target {
+                    self.handle_toggle(id)
+                } else {
+                    format_response(id, "pass", self.active, false, "", None, &[])
+                }
+            }
             KeyAction::PassThrough => {
                 format_response(id, "pass", self.active, false, "", None, &[])
             }
@@ -359,7 +371,7 @@ fn extract_json_raw(json: &str, key: &str) -> Option<String> {
         return Some(format!("\"{}\"", json_escape(&s)));
     }
     let end = val
-        .find(|c: char| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r'))
+        .find([',', '}', ']', ' ', '\t', '\n', '\r'])
         .unwrap_or(val.len());
     let token = &val[..end];
     if token.is_empty() {
@@ -376,7 +388,7 @@ fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
         return parse_u32_auto(&s);
     }
     let end = val
-        .find(|c: char| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r'))
+        .find([',', '}', ']', ' ', '\t', '\n', '\r'])
         .unwrap_or(val.len());
     parse_u32_auto(&val[..end])
 }
@@ -395,7 +407,7 @@ mod tests {
     use super::*;
     use crate::keysym::{
         CONTROL_MASK, MOD1_MASK, XK_BACKSPACE, XK_ESCAPE, XK_HENKAN, XK_RETURN, XK_SPACE, XK_TAB,
-        XK_ZENKAKU_HANKAKU,
+        XK_ZENKAKU_HANKAKU, translate_keysym,
     };
     use halfcut_ipc::WireKey;
 

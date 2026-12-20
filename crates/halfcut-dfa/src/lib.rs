@@ -146,10 +146,8 @@ impl Utf8Dfa {
     pub fn step(&self, state: u8, byte: u8) -> u8 {
         if let Some(next) = self.step_strict(state & 7, byte) {
             next
-        } else if let Some(next) = self.step_strict(0, byte) {
-            next
         } else {
-            0
+            self.step_strict(0, byte).unwrap_or_default()
         }
     }
 
@@ -163,15 +161,15 @@ impl Utf8Dfa {
             if allow_commit {
                 mask[TOK_COMMIT as usize] = true;
             }
-            for b in 0x20..=0x7E_usize {
-                mask[b] = true;
+            for item in mask.iter_mut().take(0x7E_usize + 1).skip(0x20) {
+                *item = true;
             }
-            for b in 0xC2..=0xF4_usize {
-                mask[b] = self.table[0][b] != INVALID;
+            for (b, item) in mask.iter_mut().enumerate().take(0xF4_usize + 1).skip(0xC2) {
+                *item = self.table[0][b] != INVALID;
             }
         } else {
-            for b in 0..=255_usize {
-                mask[b] = self.table[s][b] != INVALID;
+            for (b, item) in mask.iter_mut().enumerate() {
+                *item = self.table[s][b] != INVALID;
             }
         }
         mask

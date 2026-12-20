@@ -501,6 +501,7 @@ pub mod win32_popup {
     }
 
     impl Win32CandidateWindow {
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub fn new(hinst: HINSTANCE) -> Self {
             ensure_class_registered(hinst);
             let paint_state = Box::new(PopupPaintState {

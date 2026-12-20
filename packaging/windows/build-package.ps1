@@ -33,25 +33,40 @@ try {
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.0"
+    $Version = "0.1.1"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     }
 
     $GitSha = "unknown"
     try {
-        $GitOut = & git rev-parse --short=8 HEAD 2>$null
+        $GitOut = & git -c safe.directory=* rev-parse --short=8 HEAD 2>$null
         if ($LASTEXITCODE -eq 0 -and $GitOut) {
             $GitSha = ($GitOut | Select-Object -First 1).Trim()
         }
     } catch {}
+    if ($GitSha -eq "unknown") {
+        $GitHeadPath = Join-Path $RepoRoot ".git\HEAD"
+        if (Test-Path $GitHeadPath) {
+            $HeadRaw = (Get-Content -Raw $GitHeadPath).Trim()
+            if ($HeadRaw -match '^ref:\s+(.+)$') {
+                $RefPath = Join-Path (Join-Path $RepoRoot ".git") ($Matches[1].Replace('/', '\'))
+                if (Test-Path $RefPath) {
+                    $RefSha = (Get-Content -Raw $RefPath).Trim()
+                    if ($RefSha.Length -ge 8) { $GitSha = $RefSha.Substring(0, 8) }
+                }
+            } elseif ($HeadRaw.Length -ge 8) {
+                $GitSha = $HeadRaw.Substring(0, 8)
+            }
+        }
+    }
 
     $OutRoot = if ([IO.Path]::IsPathRooted($OutDir)) {
         [IO.Path]::GetFullPath($OutDir)
     } else {
-        Join-Path $RepoRoot $OutDir
+        [IO.Path]::GetFullPath((Join-Path $RepoRoot $OutDir))
     }
-    $StageDir = Join-Path $OutRoot "halfcut-windows-x86_64"
+    $StageDir = [IO.Path]::GetFullPath((Join-Path $OutRoot "halfcut-windows-x86_64"))
     $StageBin = Join-Path $StageDir "bin"
     $StageModels = Join-Path $StageDir "models"
 
@@ -90,12 +105,13 @@ try {
         Copy-Item -Force (Join-Path $PSScriptRoot $ScriptName) (Join-Path $StageDir $ScriptName)
     }
 
-    $StageDirNorm = (Resolve-Path $StageDir).ProviderPath.TrimEnd('\', '/')
-    $FileHashes = @{}
-    foreach ($F in Get-ChildItem -Path $StageDirNorm -Recurse -File) {
-        $FullNorm = $F.FullName
-        $Rel = if ($FullNorm.Length -gt ($StageDirNorm.Length + 1)) {
-            $FullNorm.Substring($StageDirNorm.Length + 1).Replace('\', '/')
+    $StageDirNorm = [IO.Path]::GetFullPath((Resolve-Path $StageDir).ProviderPath).TrimEnd('\', '/')
+    $FileHashes = [ordered]@{}
+    foreach ($F in Get-ChildItem -Path $StageDirNorm -Recurse -File | Sort-Object FullName) {
+        $FullNorm = [IO.Path]::GetFullPath($F.FullName)
+        $Prefix = $StageDirNorm + "\"
+        $Rel = if ($FullNorm.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $FullNorm.Substring($Prefix.Length).Replace('\', '/')
         } else {
             $F.Name
         }

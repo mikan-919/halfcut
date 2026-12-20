@@ -7,8 +7,11 @@ pub const VK_SHIFT: u16 = 0x10;
 pub const VK_CONTROL: u16 = 0x11;
 pub const VK_MENU: u16 = 0x12;
 pub const VK_CAPITAL: u16 = 0x14;
+pub const VK_KANA: u16 = 0x15;
 pub const VK_KANJI: u16 = 0x19;
 pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_CONVERT: u16 = 0x1C; // 変換 (Henkan)
+pub const VK_NONCONVERT: u16 = 0x1D; // 無変換 (Muhenkan)
 pub const VK_SPACE: u16 = 0x20;
 pub const VK_UP: u16 = 0x26;
 pub const VK_DOWN: u16 = 0x28;
@@ -36,6 +39,7 @@ pub const VK_OEM_4: u16 = 0xDB; // '[{'
 pub const VK_OEM_5: u16 = 0xDC; // '\|'
 pub const VK_OEM_6: u16 = 0xDD; // ']}'
 pub const VK_OEM_7: u16 = 0xDE; // ''"'
+pub const VK_OEM_COPY: u16 = 0xF2; // カタカナ/ひらがな/ローマ字 (JIS Hiragana/Katakana key)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyModifiers {
@@ -103,6 +107,7 @@ pub struct KeyContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     ToggleIme,
+    SetImeEnabled(bool),
     PassThrough,
     Handle(WireKey),
 }
@@ -135,12 +140,61 @@ pub const fn is_ime_toggle(vk: u16, mods: KeyModifiers) -> bool {
 /// During candidate selection (`ctx.selecting == true`), digit keys `VK_1..=VK_9`
 /// map to `WireKey::Select(0..=8)` (0-based candidate index).
 pub fn map_vk_to_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> KeyAction {
+    // 1. Mid-composition Meltype-style `半角/全角` (`VK_KANJI` / `Alt + ~`) flips active preedit
+    //    between Japanese (`かな・漢字`) and Raw Half-width English (`生 ASCII`) without turning off IME!
+    if ctx.ime_enabled
+        && ctx.composing
+        && (vk == VK_KANJI || (vk == VK_OEM_3 && mods.alt && !mods.ctrl))
+    {
+        return KeyAction::Handle(WireKey::TogglePreeditLang);
+    }
+
+    // 2. Global IME ON/OFF toggle (`半角/全角` when Idle, `Alt + ~` when Idle, `Ctrl + Space` anytime)
     if is_ime_toggle(vk, mods) {
         return KeyAction::ToggleIme;
     }
 
+    // 3. JIS / HHKB dedicated `無変換` (`VK_NONCONVERT`) & `変換` (`VK_CONVERT`) & `かな` (`VK_KANA`/`VK_OEM_COPY`):
+    //    - During composition: `無変換` forces Half-width English (`F10`), `変換`/`かな` forces Japanese conversion!
+    //    - When Idle: `無変換` switches to Direct ASCII (`SetImeEnabled(false)`),
+    //                 `変換` / `かな` switches to Japanese mode (`SetImeEnabled(true)`)!
+    if vk == VK_NONCONVERT && !mods.ctrl && !mods.alt {
+        if ctx.ime_enabled && ctx.composing {
+            return KeyAction::Handle(WireKey::F10);
+        }
+        return KeyAction::SetImeEnabled(false);
+    }
+    if matches!(vk, VK_CONVERT | VK_KANA | VK_OEM_COPY) && !mods.ctrl && !mods.alt {
+        if ctx.ime_enabled && ctx.composing {
+            return if vk == VK_KANA || vk == VK_OEM_COPY {
+                KeyAction::Handle(WireKey::F6)
+            } else {
+                KeyAction::Handle(WireKey::ForceJapanese)
+            };
+        }
+        return KeyAction::SetImeEnabled(true);
+    }
+
     if !ctx.ime_enabled {
         return KeyAction::PassThrough;
+    }
+
+    // 4. Standard Japanese IME & Meltype/Hayate home-row forced-conversion `Ctrl` shortcuts
+    //    (active ONLY during composition so normal editor shortcuts like `Ctrl+C/V/J/K/L/T` work when Idle!):
+    //    - `Ctrl + J` / `Ctrl + U` -> `F6` (強制ひらがな変換)
+    //    - `Ctrl + K` / `Ctrl + I` -> `F7` (強制全角カタカナ変換)
+    //    - `Ctrl + O`              -> `F8` (強制半角ｶﾀｶﾅ変換)
+    //    - `Ctrl + L` / `Ctrl + P` -> `F9` (強制全角英数変換)
+    //    - `Ctrl + ;` / `Ctrl + T` -> `F10` (強制半角英字変換)
+    if ctx.composing && mods.ctrl && !mods.alt && !mods.shift {
+        match vk {
+            x if x == b'J' as u16 || x == b'U' as u16 => return KeyAction::Handle(WireKey::F6),
+            x if x == b'K' as u16 || x == b'I' as u16 => return KeyAction::Handle(WireKey::F7),
+            x if x == b'O' as u16 => return KeyAction::Handle(WireKey::F8),
+            x if x == b'L' as u16 || x == b'P' as u16 => return KeyAction::Handle(WireKey::F9),
+            x if x == b'T' as u16 || x == VK_OEM_1 => return KeyAction::Handle(WireKey::F10),
+            _ => {}
+        }
     }
 
     if mods.ctrl || mods.alt {
@@ -259,6 +313,6 @@ pub fn map_vk_to_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> KeyAction 
 pub fn map_vk_to_wire_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> Option<WireKey> {
     match map_vk_to_key(vk, mods, ctx) {
         KeyAction::Handle(key) => Some(key),
-        KeyAction::ToggleIme | KeyAction::PassThrough => None,
+        KeyAction::ToggleIme | KeyAction::SetImeEnabled(_) | KeyAction::PassThrough => None,
     }
 }

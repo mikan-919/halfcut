@@ -49,14 +49,12 @@ fn gate_v1_utf8_dfa() -> GateResult {
             let b = byte as u8;
             let step_strict = UTF8_DFA.step_strict(state, b);
 
-            if step_strict.is_ok_or_some() {
-                if let Some(next_state) = step_strict {
-                    if next_state >= 8 {
-                        failures.push(format!("out-of-range next state {next_state}"));
-                        break;
-                    }
-                    valid_transitions += 1;
+            if let Some(next_state) = step_strict {
+                if next_state >= 8 {
+                    failures.push(format!("out-of-range next state {next_state}"));
+                    break;
                 }
+                valid_transitions += 1;
             }
 
             if mask_no_commit[byte as usize] && step_strict.is_none() {
@@ -96,15 +94,6 @@ fn gate_v1_utf8_dfa() -> GateResult {
         } else {
             failures.join("; ")
         },
-    }
-}
-
-trait OptionExt {
-    fn is_ok_or_some(&self) -> bool;
-}
-impl<T> OptionExt for Option<T> {
-    fn is_ok_or_some(&self) -> bool {
-        self.is_some()
     }
 }
 

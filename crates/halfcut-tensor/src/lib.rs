@@ -44,8 +44,8 @@ impl WeightMatrix {
         let expected = rows * cols * 2;
         assert_eq!(bytes.len(), expected, "from_bf16_bytes length mismatch");
         let mut data = Vec::with_capacity(rows * cols);
-        for chunk in bytes.chunks_exact(2) {
-            data.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        for &chunk in bytes.as_chunks::<2>().0 {
+            data.push(u16::from_le_bytes(chunk));
         }
         Self {
             rows,
@@ -63,8 +63,8 @@ impl WeightMatrix {
             "from_i8_rowwise_bytes length mismatch"
         );
         let mut scales = Vec::with_capacity(rows);
-        for chunk in bytes[..scales_bytes].chunks_exact(4) {
-            scales.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in bytes[..scales_bytes].as_chunks::<4>().0 {
+            scales.push(f32::from_le_bytes(chunk));
         }
         let quants = bytes[scales_bytes..].iter().map(|&b| b as i8).collect();
         Self {
@@ -431,7 +431,7 @@ pub fn log_softmax_16(logits: &[f32; 16]) -> [f32; 16] {
 
 pub fn rope_inplace(vec: &mut [f32], head_dim: usize, pos: usize, base: f32) {
     assert!(
-        head_dim >= 2 && head_dim % 2 == 0,
+        head_dim >= 2 && head_dim.is_multiple_of(2),
         "head_dim must be even and >= 2"
     );
     assert_eq!(
@@ -461,7 +461,7 @@ pub fn sphere2_project(x: &[f32], out: &mut [f32]) {
         0,
         "sphere2_project length must be a multiple of 4"
     );
-    for (src, dst) in x.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in x.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
         let norm_sq = src[0] * src[0] + src[1] * src[1] + src[2] * src[2] + src[3] * src[3];
         let scale = 2.0 / (norm_sq + 1e-12).sqrt();
         dst[0] = src[0] * scale;
@@ -603,7 +603,7 @@ pub fn spin_vo_rope_inplace(
     base: f32,
 ) {
     assert!(
-        head_dim >= 4 && head_dim % 4 == 0,
+        head_dim >= 4 && head_dim.is_multiple_of(4),
         "head_dim must be a multiple of 4 and >= 4"
     );
     assert_eq!(
@@ -1066,7 +1066,7 @@ mod tests {
         let x = gen_vec(32, 55);
         let mut out = vec![0.0_f32; 32];
         sphere2_project(&x, &mut out);
-        for blk in out.chunks_exact(4) {
+        for blk in out.as_chunks::<4>().0 {
             let norm =
                 (blk[0] * blk[0] + blk[1] * blk[1] + blk[2] * blk[2] + blk[3] * blk[3]).sqrt();
             assert!((norm - 2.0).abs() < 1e-5);

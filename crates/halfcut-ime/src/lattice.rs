@@ -1188,6 +1188,892 @@ impl MozcLatticeDict {
 
         results
     }
+
+    /// Monotonically narrows `[parent_lo..parent_hi]` over `self.buckets` to the subrange of
+    /// dictionary readings starting with `prefix` (`O(log(parent_hi - parent_lo))`), also returning
+    /// `Some(exact_bucket_idx)` if `prefix` itself is an exact reading bucket.
+    fn narrow_prefix_range(
+        &self,
+        parent_lo: usize,
+        parent_hi: usize,
+        prefix: &str,
+    ) -> Option<(usize, usize, Option<usize>)> {
+        if parent_lo >= parent_hi || prefix.is_empty() {
+            return None;
+        }
+        let sub = &self.buckets[parent_lo..parent_hi];
+        let rel_lo = sub.partition_point(|b| self.bucket_reading(b) < prefix);
+        let lo = parent_lo + rel_lo;
+        if lo >= parent_hi || !self.bucket_reading(&self.buckets[lo]).starts_with(prefix) {
+            return None;
+        }
+        let tail = &self.buckets[lo..parent_hi];
+        let rel_hi = tail.partition_point(|b| self.bucket_reading(b).starts_with(prefix));
+        let hi = lo + rel_hi;
+        let exact = (self.bucket_reading(&self.buckets[lo]) == prefix).then_some(lo);
+        Some((lo, hi, exact))
+    }
+
+    /// Prefix-pruned vowel-insertion / consonant-subsequence Mozc lattice converter
+    /// (`anmrsgkhni` -> `あんまりすごくはない`, `nhng` -> `日本語`, `rgt` -> `ありがとう`,
+    /// `knnchwa` -> `こんにちは`, `tkyo` -> `東京`).
+    ///
+    /// Operates directly over the existing sorted `buckets` table (`0 B` extra dictionary size)
+    /// via monotonic 2-binary-search prefix range narrowing + Mozc's `2,672 x 2,672` POS
+    /// connection matrix + Backward A* exact N-best path extraction.
+    pub fn convert_shorthand_nbest(
+        &self,
+        raw_input: &str,
+        max_candidates: usize,
+    ) -> Vec<LatticePath> {
+        const MAX_SHORTHAND_SPAN_BYTES: usize = 12;
+        const SHORTHAND_BEAM_WIDTH: usize = 48;
+        const BEAM_COST_WINDOW: i32 = 1_600;
+        const VOWEL_DROP_COST: i32 = 420;
+        const CODA_DROP_COST: i32 = 520;
+        const INIT_VOWEL_DROP_COST: i32 = 950;
+        const WA_PARTICLE_HA_PENALTY: i32 = 250;
+        const SINGLE_MORA_DROPPED_KANJI_PENALTY: i32 = 2_400;
+        const MAX_DROPPED_SPAN_ENTRIES: usize = 5;
+        const MAX_EXACT_SHORTHAND_ENTRIES: usize = 16;
+        const MAX_DROPPED_MULTI_ENTRY_COST: i16 = 6_800;
+
+        if raw_input.is_empty() || max_candidates == 0 || self.buckets.is_empty() {
+            return Vec::new();
+        }
+
+        // Normalize ASCII letters to lowercase while preserving non-ASCII UTF-8 bytes
+        // (e.g. mixed Hiragana + shorthand or punctuation). Keep exact byte offsets into
+        // `norm` (ASCII letters are 1 byte both before and after lowercasing!).
+        let norm: String = raw_input
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let bytes = norm.as_bytes();
+        let n = bytes.len();
+
+        #[derive(Clone)]
+        struct PrefixBeamState {
+            reading: String,
+            lo: usize,
+            hi: usize,
+            drop_cost: i32,
+            last_vowel_group: u8, // 0 = none, 1 = o/ょ-col (allows +う), 2 = e-col (allows +い)
+        }
+
+        #[derive(Clone, Debug)]
+        struct ShNode {
+            start_byte: usize,
+            lid: u16,
+            rid: u16,
+            word_cost: i32,
+            reading_start: usize,
+            reading_end: usize,
+            surface_start: usize,
+            surface_end: usize,
+            entry_idx: Option<usize>,
+            min_prefix_cost: i64,
+        }
+
+        let mut arena_readings = String::with_capacity(n * 8);
+        let mut arena_surfaces = String::with_capacity(n * 4);
+        let mut nodes: Vec<ShNode> = Vec::with_capacity(n * 24 + 2);
+        nodes.push(ShNode {
+            start_byte: 0,
+            lid: 0,
+            rid: 0,
+            word_cost: 0,
+            reading_start: 0,
+            reading_end: 0,
+            surface_start: 0,
+            surface_end: 0,
+            entry_idx: None,
+            min_prefix_cost: 0,
+        });
+
+        let mut ending_at: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        let mut starting_at: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        ending_at[0].push(0);
+
+        let total_buckets = self.buckets.len();
+
+        for i in 0..n {
+            if !norm.is_char_boundary(i) {
+                continue;
+            }
+            if ending_at[i].is_empty() && i > 0 {
+                // Keep lattice connected even if an earlier byte only had multi-byte transitions
+            }
+
+            // Fast path: if `norm[i..]` starts with an already-converted non-ASCII Hiragana char,
+            // match contiguous non-ASCII prefixes directly against `self.buckets`!
+            let first_ch = norm[i..].chars().next().unwrap_or('\0');
+            if !first_ch.is_ascii() {
+                let mut covered_one = false;
+                let mut cur_lo = 0usize;
+                let mut cur_hi = total_buckets;
+                for (rel_off, ch) in norm[i..].char_indices() {
+                    if ch.is_ascii() {
+                        break;
+                    }
+                    let j = i + rel_off + ch.len_utf8();
+                    let span_hira = &norm[i..j];
+                    let Some((lo, hi, exact)) = self.narrow_prefix_range(cur_lo, cur_hi, span_hira)
+                    else {
+                        break;
+                    };
+                    cur_lo = lo;
+                    cur_hi = hi;
+                    if let Some(b_idx) = exact {
+                        let bucket = &self.buckets[b_idx];
+                        let e_start = bucket.entry_start as usize;
+                        let e_end = e_start
+                            + (bucket.entry_count as usize).min(MAX_EXACT_SHORTHAND_ENTRIES);
+                        let r_start = arena_readings.len();
+                        arena_readings.push_str(span_hira);
+                        let r_end = arena_readings.len();
+                        if rel_off == 0 && e_end > e_start {
+                            covered_one = true;
+                        }
+                        for (k, entry) in self.entries[e_start..e_end].iter().enumerate() {
+                            let nid = nodes.len();
+                            nodes.push(ShNode {
+                                start_byte: i,
+                                lid: entry.lid,
+                                rid: entry.rid,
+                                word_cost: entry.cost as i32,
+                                reading_start: r_start,
+                                reading_end: r_end,
+                                surface_start: 0,
+                                surface_end: 0,
+                                entry_idx: Some(e_start + k),
+                                min_prefix_cost: i64::MAX / 4,
+                            });
+                            starting_at[i].push(nid);
+                            ending_at[j].push(nid);
+                        }
+                    }
+                }
+                if !covered_one {
+                    let j = i + first_ch.len_utf8();
+                    let r_start = arena_readings.len();
+                    arena_readings.push(first_ch);
+                    let r_end = arena_readings.len();
+                    let s_start = arena_surfaces.len();
+                    arena_surfaces.push(first_ch);
+                    let s_end = arena_surfaces.len();
+                    let nid = nodes.len();
+                    nodes.push(ShNode {
+                        start_byte: i,
+                        lid: 0,
+                        rid: 0,
+                        word_cost: UNKNOWN_CHAR_COST,
+                        reading_start: r_start,
+                        reading_end: r_end,
+                        surface_start: s_start,
+                        surface_end: s_end,
+                        entry_idx: None,
+                        min_prefix_cost: i64::MAX / 4,
+                    });
+                    starting_at[i].push(nid);
+                    ending_at[j].push(nid);
+                }
+                continue;
+            }
+
+            let max_end = (i + MAX_SHORTHAND_SPAN_BYTES).min(n);
+            let mut beams: Vec<Vec<PrefixBeamState>> = vec![Vec::new(); (max_end - i) + 1];
+            beams[0].push(PrefixBeamState {
+                reading: String::new(),
+                lo: 0,
+                hi: total_buckets,
+                drop_cost: 0,
+                last_vowel_group: 0,
+            });
+
+            // Utterance-initial omitted `'あ'` / `'お'` (`rgt` -> `ありがとう`, `nshs` -> `おねがいします`)
+            if i == 0 && !matches!(bytes[0], b'a' | b'i' | b'u' | b'e' | b'o') {
+                for init_v in ["あ", "お"] {
+                    if let Some((lo, hi, _)) = self.narrow_prefix_range(0, total_buckets, init_v) {
+                        beams[0].push(PrefixBeamState {
+                            reading: init_v.to_string(),
+                            lo,
+                            hi,
+                            drop_cost: INIT_VOWEL_DROP_COST,
+                            last_vowel_group: 0,
+                        });
+                    }
+                }
+            }
+
+            let mut covered_single_byte = false;
+            // Track `(end_rel, bucket_idx) -> min_drop_cost` so identical `(span, reading_bucket)`
+            // discovered via multiple paths is emitted once with its lowest drop penalty!
+            let mut best_bucket_at_rel: Vec<Vec<(usize, i32)>> =
+                vec![Vec::new(); (max_end - i) + 1];
+
+            for rel in 0..(max_end - i) {
+                let pos = i + rel;
+                if !norm.is_char_boundary(pos) || !bytes[pos].is_ascii() {
+                    break;
+                }
+                if beams[rel].is_empty() {
+                    continue;
+                }
+
+                // Prune & dedup `beams[rel]` by `reading` keeping minimum `drop_cost`
+                let mut cur_states = std::mem::take(&mut beams[rel]);
+                cur_states.sort_unstable_by(|a, b| {
+                    a.reading
+                        .as_bytes()
+                        .cmp(b.reading.as_bytes())
+                        .then_with(|| a.drop_cost.cmp(&b.drop_cost))
+                });
+                cur_states.dedup_by(|a, b| a.reading == b.reading);
+                let min_drop = cur_states.iter().map(|s| s.drop_cost).min().unwrap_or(0);
+                cur_states.retain(|s| s.drop_cost - min_drop <= BEAM_COST_WINDOW);
+                if cur_states.len() > SHORTHAND_BEAM_WIDTH {
+                    // Prioritize lowest `drop_cost`, then broader prefix subtrees (`hi - lo`) so
+                    // common high-fanout Japanese prefixes (`あり...`, `こん...`) are never evicted
+                    // by lexicographically earlier dead-end prefixes (`あら...`, `かに...`)!
+                    cur_states.sort_unstable_by(|a, b| {
+                        a.drop_cost
+                            .cmp(&b.drop_cost)
+                            .then_with(|| (b.hi - b.lo).cmp(&(a.hi - a.lo)))
+                    });
+                    cur_states.truncate(SHORTHAND_BEAM_WIDTH);
+                }
+
+                // Expand optional long-vowel codas (`+ "う"` after o/ょ-group, `+ "い"` after e-group)
+                // before advancing to the next raw consonant (`tkyo` -> `とうきょう`, `sd` -> `せいど`)!
+                let base_len = cur_states.len();
+                for s_idx in 0..base_len {
+                    let vg = cur_states[s_idx].last_vowel_group;
+                    let coda = match vg {
+                        1 => "う",
+                        2 => "い",
+                        _ => "",
+                    };
+                    if !coda.is_empty() {
+                        let mut ext_reading =
+                            String::with_capacity(cur_states[s_idx].reading.len() + 3);
+                        ext_reading.push_str(&cur_states[s_idx].reading);
+                        ext_reading.push_str(coda);
+                        let ext_drop = cur_states[s_idx].drop_cost + CODA_DROP_COST;
+                        if let Some((lo, hi, exact)) = self.narrow_prefix_range(
+                            cur_states[s_idx].lo,
+                            cur_states[s_idx].hi,
+                            &ext_reading,
+                        ) {
+                            if rel > 0
+                                && let Some(b_idx) = exact
+                            {
+                                record_min_bucket(&mut best_bucket_at_rel[rel], b_idx, ext_drop);
+                            }
+                            cur_states.push(PrefixBeamState {
+                                reading: ext_reading,
+                                lo,
+                                hi,
+                                drop_cost: ext_drop,
+                                last_vowel_group: 0,
+                            });
+                        }
+                    }
+                }
+
+                // Precompute outgoing `(consumed_bytes, kana_piece, extra_drop_cost, vowel_group)` transitions at `pos`
+                let transitions = shorthand_transitions_at(bytes, pos, max_end);
+
+                for st in &cur_states {
+                    for &(step_bytes, kana, step_drop, vg) in &transitions {
+                        let next_rel = rel + step_bytes;
+                        if next_rel > max_end - i {
+                            continue;
+                        }
+                        let mut next_reading = String::with_capacity(st.reading.len() + kana.len());
+                        next_reading.push_str(&st.reading);
+                        next_reading.push_str(kana);
+                        let next_drop = st.drop_cost + step_drop;
+
+                        let Some((lo, hi, exact)) =
+                            self.narrow_prefix_range(st.lo, st.hi, &next_reading)
+                        else {
+                            continue;
+                        };
+
+                        if let Some(b_idx) = exact {
+                            record_min_bucket(&mut best_bucket_at_rel[next_rel], b_idx, next_drop);
+                            // Also check immediate trailing long-vowel coda at span end (`tky` -> `とうきょう`, `tk` -> `とうき`+...)
+                            let end_coda = match vg {
+                                1 => "う",
+                                2 => "い",
+                                _ => "",
+                            };
+                            if !end_coda.is_empty() {
+                                let mut coda_reading =
+                                    String::with_capacity(next_reading.len() + 3);
+                                coda_reading.push_str(&next_reading);
+                                coda_reading.push_str(end_coda);
+                                if let Some((_, _, Some(coda_b_idx))) =
+                                    self.narrow_prefix_range(lo, hi, &coda_reading)
+                                {
+                                    record_min_bucket(
+                                        &mut best_bucket_at_rel[next_rel],
+                                        coda_b_idx,
+                                        next_drop + CODA_DROP_COST,
+                                    );
+                                }
+                            }
+                        } else if vg != 0 {
+                            let end_coda = if vg == 1 { "う" } else { "い" };
+                            let mut coda_reading = String::with_capacity(next_reading.len() + 3);
+                            coda_reading.push_str(&next_reading);
+                            coda_reading.push_str(end_coda);
+                            if let Some((_, _, Some(coda_b_idx))) =
+                                self.narrow_prefix_range(lo, hi, &coda_reading)
+                            {
+                                record_min_bucket(
+                                    &mut best_bucket_at_rel[next_rel],
+                                    coda_b_idx,
+                                    next_drop + CODA_DROP_COST,
+                                );
+                            }
+                        }
+
+                        if next_rel < max_end - i {
+                            beams[next_rel].push(PrefixBeamState {
+                                reading: next_reading,
+                                lo,
+                                hi,
+                                drop_cost: next_drop,
+                                last_vowel_group: vg,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Materialize lattice nodes for all matched `(next_rel, bucket_idx, min_drop_cost)`
+            for (next_rel, bucket_hits) in best_bucket_at_rel.into_iter().enumerate().skip(1) {
+                if bucket_hits.is_empty() {
+                    continue;
+                }
+                let j = i + next_rel;
+                for (b_idx, drop_cost) in bucket_hits {
+                    let bucket = &self.buckets[b_idx];
+                    let b_reading = self.bucket_reading(bucket);
+                    let reading_chars = b_reading.chars().count();
+                    let limit = if drop_cost == 0 {
+                        MAX_EXACT_SHORTHAND_ENTRIES
+                    } else {
+                        MAX_DROPPED_SPAN_ENTRIES
+                    };
+                    let e_start = bucket.entry_start as usize;
+                    let e_end = e_start + (bucket.entry_count as usize).min(limit);
+                    if e_end <= e_start {
+                        continue;
+                    }
+
+                    let r_start = arena_readings.len();
+                    arena_readings.push_str(b_reading);
+                    let r_end = arena_readings.len();
+
+                    for (k, entry) in self.entries[e_start..e_end].iter().enumerate() {
+                        if drop_cost > 0
+                            && reading_chars >= 2
+                            && entry.cost > MAX_DROPPED_MULTI_ENTRY_COST
+                            && k > 0
+                        {
+                            continue;
+                        }
+                        let mut extra_entry_penalty = 0i32;
+                        if drop_cost > 0
+                            && reading_chars == 1
+                            && entry.surface_len != SURFACE_SAME_AS_READING
+                        {
+                            // Prevent single vowel-dropped consonants (`h`, `g`, `n`, `w`, `d`)
+                            // from turning into 1-char Kanji (`刃`, `歯`, `蛾`) instead of particles (`は`, `が`, `に`, `で`)!
+                            extra_entry_penalty = SINGLE_MORA_DROPPED_KANJI_PENALTY;
+                        }
+
+                        if next_rel == 1 {
+                            covered_single_byte = true;
+                        }
+
+                        let nid = nodes.len();
+                        nodes.push(ShNode {
+                            start_byte: i,
+                            lid: entry.lid,
+                            rid: entry.rid,
+                            word_cost: (entry.cost as i32) + drop_cost + extra_entry_penalty,
+                            reading_start: r_start,
+                            reading_end: r_end,
+                            surface_start: 0,
+                            surface_end: 0,
+                            entry_idx: Some(e_start + k),
+                            min_prefix_cost: i64::MAX / 4,
+                        });
+                        starting_at[i].push(nid);
+                        ending_at[j].push(nid);
+                    }
+                }
+            }
+
+            if !covered_single_byte {
+                let ch_str = &raw_input[i..i + 1];
+                let r_start = arena_readings.len();
+                arena_readings.push_str(ch_str);
+                let r_end = arena_readings.len();
+                let s_start = arena_surfaces.len();
+                arena_surfaces.push_str(ch_str);
+                let s_end = arena_surfaces.len();
+                let nid = nodes.len();
+                nodes.push(ShNode {
+                    start_byte: i,
+                    lid: 0,
+                    rid: 0,
+                    word_cost: UNKNOWN_CHAR_COST,
+                    reading_start: r_start,
+                    reading_end: r_end,
+                    surface_start: s_start,
+                    surface_end: s_end,
+                    entry_idx: None,
+                    min_prefix_cost: i64::MAX / 4,
+                });
+                starting_at[i].push(nid);
+                ending_at[i + 1].push(nid);
+            }
+
+            // Suppress unused constant warning inside scope by referencing local constants cleanly
+            let _ = (VOWEL_DROP_COST, WA_PARTICLE_HA_PENALTY);
+        }
+
+        // Forward Viterbi DP over byte positions `0..n`
+        for pos in 0..n {
+            if ending_at[pos].is_empty() || starting_at[pos].is_empty() {
+                continue;
+            }
+            for &next_id in &starting_at[pos] {
+                let next_lid = nodes[next_id].lid;
+                let w_cost = nodes[next_id].word_cost as i64;
+                let mut best = i64::MAX / 4;
+                for &prev_id in &ending_at[pos] {
+                    let prev_cost = nodes[prev_id].min_prefix_cost;
+                    if prev_cost >= i64::MAX / 8 {
+                        continue;
+                    }
+                    let c_cost = self.conn_cost(nodes[prev_id].rid, next_lid) as i64;
+                    let cand = prev_cost + c_cost + w_cost;
+                    if cand < best {
+                        best = cand;
+                    }
+                }
+                nodes[next_id].min_prefix_cost = best;
+            }
+        }
+
+        // Backward A* N-best search from `pos == n`
+        #[derive(Clone, Eq, PartialEq)]
+        struct ShAStarState {
+            f_cost: i64,
+            g_suffix: i64,
+            node_id: usize,
+            tail_nodes: Vec<usize>,
+        }
+
+        impl Ord for ShAStarState {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.f_cost
+                    .cmp(&other.f_cost)
+                    .then_with(|| self.g_suffix.cmp(&other.g_suffix))
+                    .then_with(|| self.node_id.cmp(&other.node_id))
+            }
+        }
+
+        impl PartialOrd for ShAStarState {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap: BinaryHeap<Reverse<ShAStarState>> = BinaryHeap::new();
+        for &last_id in &ending_at[n] {
+            let prefix = nodes[last_id].min_prefix_cost;
+            if prefix >= i64::MAX / 8 {
+                continue;
+            }
+            let eos_conn = self.conn_cost(nodes[last_id].rid, 0) as i64;
+            heap.push(Reverse(ShAStarState {
+                f_cost: prefix + eos_conn,
+                g_suffix: eos_conn,
+                node_id: last_id,
+                tail_nodes: vec![last_id],
+            }));
+        }
+
+        let mut results: Vec<LatticePath> = Vec::with_capacity(max_candidates);
+        let mut expansions = 0usize;
+
+        while let Some(Reverse(state)) = heap.pop() {
+            expansions += 1;
+            if expansions > MAX_ASTAR_EXPANSIONS {
+                break;
+            }
+
+            let cur = &nodes[state.node_id];
+            if cur.start_byte == 0 {
+                let mut full_surface = String::with_capacity(n * 3);
+                let mut segments = Vec::with_capacity(state.tail_nodes.len());
+                for &nid in state.tail_nodes.iter().rev() {
+                    let nd = &nodes[nid];
+                    let r_slice = &arena_readings[nd.reading_start..nd.reading_end];
+                    let s_slice = if let Some(e_idx) = nd.entry_idx {
+                        self.entry_surface(&self.entries[e_idx], r_slice)
+                    } else {
+                        &arena_surfaces[nd.surface_start..nd.surface_end]
+                    };
+                    full_surface.push_str(s_slice);
+                    segments.push(LatticeSegment {
+                        reading: r_slice.to_string(),
+                        surface: s_slice.to_string(),
+                    });
+                }
+
+                if !results.iter().any(|p| p.surface == full_surface) {
+                    results.push(LatticePath {
+                        surface: full_surface,
+                        total_cost: state.f_cost,
+                        segments,
+                    });
+                    if results.len() >= max_candidates {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let g_including_cur = state.g_suffix + (cur.word_cost as i64);
+            for &prev_id in &ending_at[cur.start_byte] {
+                if prev_id == 0 {
+                    continue;
+                }
+                let prev = &nodes[prev_id];
+                if prev.min_prefix_cost >= i64::MAX / 8 {
+                    continue;
+                }
+                let c_cost = self.conn_cost(prev.rid, cur.lid) as i64;
+                let next_g = g_including_cur + c_cost;
+                let next_f = prev.min_prefix_cost + next_g;
+                let mut next_tail = Vec::with_capacity(state.tail_nodes.len() + 1);
+                next_tail.extend_from_slice(&state.tail_nodes);
+                next_tail.push(prev_id);
+                heap.push(Reverse(ShAStarState {
+                    f_cost: next_f,
+                    g_suffix: next_g,
+                    node_id: prev_id,
+                    tail_nodes: next_tail,
+                }));
+            }
+        }
+
+        results
+    }
+}
+
+#[inline]
+fn record_min_bucket(list: &mut Vec<(usize, i32)>, bucket_idx: usize, drop_cost: i32) {
+    if let Some(existing) = list.iter_mut().find(|(b, _)| *b == bucket_idx) {
+        if drop_cost < existing.1 {
+            existing.1 = drop_cost;
+        }
+    } else {
+        list.push((bucket_idx, drop_cost));
+    }
+}
+
+#[inline]
+fn kana_vowel_group(kana: &str) -> u8 {
+    if let Some(last) = kana.chars().last() {
+        match last {
+            'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も'
+            | 'よ' | 'ろ' | 'ょ' => 1,
+            'え' | 'け' | 'げ' | 'せ' | 'ぜ' | 'て' | 'で' | 'ね' | 'へ' | 'べ' | 'ぺ' | 'め'
+            | 'れ' | 'ぇ' => 2,
+            _ => 0,
+        }
+    } else {
+        0
+    }
+}
+
+/// Enumerates `(consumed_bytes, kana, drop_cost, vowel_group)` transitions from `bytes[pos..max_end]`.
+///
+/// - When explicit Romaji vowels follow a consonant (`an`, `ni`, `wa`, `kyo`, `shi`), emits zero-penalty
+///   exact Romaji transitions (plus `"wa" -> "は"` greeting/particle tolerance at `+250`).
+/// - When a consonant is NOT followed by an explicit vowel (or is followed by another consonant / EOS),
+///   expands its 5-vowel kana row (`VOWEL_DROP_COST = 420`) as well as syllabic `'ん'` / geminate `'っ'`!
+fn shorthand_transitions_at(
+    bytes: &[u8],
+    pos: usize,
+    max_end: usize,
+) -> Vec<(usize, &'static str, i32, u8)> {
+    const VOWEL_DROP: i32 = 420;
+    const WA_TO_HA_COST: i32 = 250;
+
+    let rem = max_end - pos;
+    let b0 = bytes[pos];
+    let b1 = if rem >= 2 { bytes[pos + 1] } else { 0 };
+    let b2 = if rem >= 3 { bytes[pos + 2] } else { 0 };
+    let mut out: Vec<(usize, &'static str, i32, u8)> = Vec::with_capacity(8);
+
+    let is_v = |b: u8| matches!(b, b'a' | b'i' | b'u' | b'e' | b'o');
+
+    // 1. Single-byte explicit vowels & punctuation (`0` drop penalty)
+    let single_exact = match b0 {
+        b'a' => Some("あ"),
+        b'i' => Some("い"),
+        b'u' => Some("う"),
+        b'e' => Some("え"),
+        b'o' => Some("お"),
+        b'-' => Some("ー"),
+        b'.' => Some("。"),
+        b',' => Some("、"),
+        b'?' => Some("？"),
+        b'!' => Some("！"),
+        b'[' => Some("「"),
+        b']' => Some("」"),
+        b'/' => Some("・"),
+        _ => None,
+    };
+    if let Some(k) = single_exact {
+        out.push((1, k, 0, kana_vowel_group(k)));
+        return out;
+    }
+
+    if !b0.is_ascii_lowercase() {
+        return out;
+    }
+
+    // 2. Explicit 3-byte Hepburn/Kunrei Romaji syllables (`sha`, `chi`, `tsu`, `kyo`, `xtu`, ...)
+    if rem >= 3 && is_v(b2) {
+        let exact3 = match (b0, b1, b2) {
+            (b's', b'h', b'a') | (b's', b'y', b'a') => Some("しゃ"),
+            (b's', b'h', b'i') => Some("し"),
+            (b's', b'h', b'u') | (b's', b'y', b'u') => Some("しゅ"),
+            (b's', b'h', b'e') | (b's', b'y', b'e') => Some("しぇ"),
+            (b's', b'h', b'o') | (b's', b'y', b'o') => Some("しょ"),
+            (b'c', b'h', b'a') | (b't', b'y', b'a') | (b'c', b'y', b'a') => Some("ちゃ"),
+            (b'c', b'h', b'i') => Some("ち"),
+            (b'c', b'h', b'u') | (b't', b'y', b'u') | (b'c', b'y', b'u') => Some("ちゅ"),
+            (b'c', b'h', b'e') | (b't', b'y', b'e') | (b'c', b'y', b'e') => Some("ちぇ"),
+            (b'c', b'h', b'o') | (b't', b'y', b'o') | (b'c', b'y', b'o') => Some("ちょ"),
+            (b't', b's', b'u') => Some("つ"),
+            (b'k', b'y', b'a') => Some("きゃ"),
+            (b'k', b'y', b'u') => Some("きゅ"),
+            (b'k', b'y', b'o') => Some("きょ"),
+            (b'g', b'y', b'a') => Some("ぎゃ"),
+            (b'g', b'y', b'u') => Some("ぎゅ"),
+            (b'g', b'y', b'o') => Some("ぎょ"),
+            (b'n', b'y', b'a') => Some("にゃ"),
+            (b'n', b'y', b'u') => Some("にゅ"),
+            (b'n', b'y', b'o') => Some("にょ"),
+            (b'h', b'y', b'a') => Some("ひゃ"),
+            (b'h', b'y', b'u') => Some("ひゅ"),
+            (b'h', b'y', b'o') => Some("ひょ"),
+            (b'b', b'y', b'a') => Some("びゃ"),
+            (b'b', b'y', b'u') => Some("びゅ"),
+            (b'b', b'y', b'o') => Some("びょ"),
+            (b'p', b'y', b'a') => Some("ぴゃ"),
+            (b'p', b'y', b'u') => Some("ぴゅ"),
+            (b'p', b'y', b'o') => Some("ぴょ"),
+            (b'm', b'y', b'a') => Some("みゃ"),
+            (b'm', b'y', b'u') => Some("みゅ"),
+            (b'm', b'y', b'o') => Some("みょ"),
+            (b'r', b'y', b'a') => Some("りゃ"),
+            (b'r', b'y', b'u') => Some("りゅ"),
+            (b'r', b'y', b'o') => Some("りょ"),
+            (b'j', b'y', b'a') | (b'z', b'y', b'a') => Some("じゃ"),
+            (b'j', b'y', b'u') | (b'z', b'y', b'u') => Some("じゅ"),
+            (b'j', b'y', b'o') | (b'z', b'y', b'o') => Some("じょ"),
+            (b'x', b't', b'u') | (b'l', b't', b'u') => Some("っ"),
+            _ => None,
+        };
+        if let Some(k) = exact3 {
+            out.push((3, k, 0, kana_vowel_group(k)));
+            return out;
+        }
+    }
+
+    // 3. Explicit 2-byte CV Romaji syllables (`ka`..`wo`)
+    if rem >= 2 && is_v(b1) {
+        let exact2 = match (b0, b1) {
+            (b'k', b'a') | (b'c', b'a') => Some("か"),
+            (b'k', b'i') => Some("き"),
+            (b'k', b'u') | (b'c', b'u') | (b'q', b'u') => Some("く"),
+            (b'k', b'e') => Some("け"),
+            (b'k', b'o') | (b'c', b'o') => Some("こ"),
+            (b'g', b'a') => Some("が"),
+            (b'g', b'i') => Some("ぎ"),
+            (b'g', b'u') => Some("ぐ"),
+            (b'g', b'e') => Some("げ"),
+            (b'g', b'o') => Some("ご"),
+            (b's', b'a') => Some("さ"),
+            (b's', b'i') | (b'c', b'i') => Some("し"),
+            (b's', b'u') => Some("す"),
+            (b's', b'e') | (b'c', b'e') => Some("せ"),
+            (b's', b'o') => Some("そ"),
+            (b'z', b'a') => Some("ざ"),
+            (b'z', b'i') | (b'j', b'i') => Some("じ"),
+            (b'z', b'u') => Some("ず"),
+            (b'z', b'e') => Some("ぜ"),
+            (b'z', b'o') => Some("ぞ"),
+            (b'j', b'a') => Some("じゃ"),
+            (b'j', b'u') => Some("じゅ"),
+            (b'j', b'e') => Some("じぇ"),
+            (b'j', b'o') => Some("じょ"),
+            (b't', b'a') => Some("た"),
+            (b't', b'i') => Some("ち"),
+            (b't', b'u') => Some("つ"),
+            (b't', b'e') => Some("て"),
+            (b't', b'o') => Some("と"),
+            (b'd', b'a') => Some("だ"),
+            (b'd', b'i') => Some("ぢ"),
+            (b'd', b'u') => Some("づ"),
+            (b'd', b'e') => Some("で"),
+            (b'd', b'o') => Some("ど"),
+            (b'n', b'a') => Some("な"),
+            (b'n', b'i') => Some("に"),
+            (b'n', b'u') => Some("ぬ"),
+            (b'n', b'e') => Some("ね"),
+            (b'n', b'o') => Some("の"),
+            (b'h', b'a') => Some("は"),
+            (b'h', b'i') => Some("ひ"),
+            (b'h', b'u') | (b'f', b'u') => Some("ふ"),
+            (b'h', b'e') => Some("へ"),
+            (b'h', b'o') => Some("ほ"),
+            (b'f', b'a') => Some("ふぁ"),
+            (b'f', b'i') => Some("ふぃ"),
+            (b'f', b'e') => Some("ふぇ"),
+            (b'f', b'o') => Some("ふぉ"),
+            (b'b', b'a') => Some("ば"),
+            (b'b', b'i') => Some("び"),
+            (b'b', b'u') => Some("ぶ"),
+            (b'b', b'e') => Some("べ"),
+            (b'b', b'o') => Some("ぼ"),
+            (b'p', b'a') => Some("ぱ"),
+            (b'p', b'i') => Some("ぴ"),
+            (b'p', b'u') => Some("ぷ"),
+            (b'p', b'e') => Some("ぺ"),
+            (b'p', b'o') => Some("ぽ"),
+            (b'm', b'a') => Some("ま"),
+            (b'm', b'i') => Some("み"),
+            (b'm', b'u') => Some("む"),
+            (b'm', b'e') => Some("め"),
+            (b'm', b'o') => Some("も"),
+            (b'y', b'a') => Some("や"),
+            (b'y', b'u') => Some("ゆ"),
+            (b'y', b'o') => Some("よ"),
+            (b'r', b'a') => Some("ら"),
+            (b'r', b'i') => Some("り"),
+            (b'r', b'u') => Some("る"),
+            (b'r', b'e') => Some("れ"),
+            (b'r', b'o') => Some("ろ"),
+            (b'w', b'a') => Some("わ"),
+            (b'w', b'i') => Some("うぃ"),
+            (b'w', b'e') => Some("うぇ"),
+            (b'w', b'o') => Some("を"),
+            (b'v', b'u') => Some("ゔ"),
+            _ => None,
+        };
+        if let Some(k) = exact2 {
+            out.push((2, k, 0, kana_vowel_group(k)));
+            if b0 == b'w' && b1 == b'a' {
+                // Allow colloquial `"wa"` for `"は"` (`knnchwa` -> `こんにちは`, `watashiwa` -> `わたしは`)
+                out.push((2, "は", WA_TO_HA_COST, 0));
+            }
+            // Do NOT return early here! In partial vowel-omission shorthand (`anmrsgkhni` where
+            // `"ni"` means `"な"+"い"`, or `"ki"` meaning `"か"+"い"`, `"si"` meaning `"さ"+"い"`),
+            // `b0` can ALSO have dropped its own vowel before an explicit independent vowel `b1`!
+            // With `0` penalty on `exact2` vs `+420` `VOWEL_DROP` on the 1-byte consonant row,
+            // exact `"に"` always wins unless `"に"` fails to match (`"ない"` in `anmrsgkhni`)!
+        }
+    }
+
+    // 4. `'n'` before non-vowel/non-`y` (or at end of span):
+    //    Can be syllabic `'ん'` (`0` penalty, as in `anmr` -> `あんまり` or `knnchwa` -> `こんにちわ`/`こんにちは`)
+    //    AND can ALSO be a vowel-dropped `な..の` (`VOWEL_DROP`, as in `nhng` -> `にほんご` or `anmrsgkhn` -> `...ない`)!
+    if b0 == b'n' {
+        if b1 == b'\'' {
+            out.push((2, "ん", 0, 0));
+            return out;
+        }
+        if b1 == b'n' && !matches!(b2, b'a' | b'i' | b'u' | b'e' | b'o' | b'y') {
+            // `"nn"` can be explicit single `'ん'` (`2` bytes, `0` cost) OR `'ん'` (`1` byte) + `な..の` (`knnchwa` -> `こ`+`ん`+`に`+`ち`+`は`)!
+            out.push((2, "ん", 0, 0));
+        }
+        out.push((1, "ん", 0, 0));
+    }
+
+    // 5. Geminate double consonant (`kk`, `ss`, `tt`, `pp`, `gg`, `dd`, `bb`, `tch`) -> `'っ'` (`0` penalty)
+    if b0 != b'n' && rem >= 2 && (b1 == b0 || (b0 == b't' && b1 == b'c' && b2 == b'h')) {
+        out.push((1, "っ", 0, 0));
+    }
+
+    // 6. Vowel-dropped 2-consonant digraphs (`sh`, `ch`, `ts`, `ky`, `gy`, `ny`, `hy`, `by`, `py`, `my`, `ry`, `jy`, `zy`)
+    //    when NOT already followed by an explicit vowel (`knnchwa` -> `ch` -> `ち`!)
+    if rem >= 2 && !is_v(b2) {
+        let digraph_row: &[&'static str] = match (b0, b1) {
+            (b's', b'h') | (b's', b'y') => &["し", "しゃ", "しゅ", "しょ", "しぇ"],
+            (b'c', b'h') | (b't', b'y') => &["ち", "ちゃ", "ちゅ", "ちょ", "ちぇ"],
+            (b't', b's') => &["つ"],
+            (b'k', b'y') => &["きゃ", "きゅ", "きょ"],
+            (b'g', b'y') => &["ぎゃ", "ぎゅ", "ぎょ"],
+            (b'n', b'y') => &["にゃ", "にゅ", "にょ"],
+            (b'h', b'y') => &["ひゃ", "ひゅ", "ひょ"],
+            (b'b', b'y') => &["びゃ", "びゅ", "びょ"],
+            (b'p', b'y') => &["ぴゃ", "ぴゅ", "ぴょ"],
+            (b'm', b'y') => &["みゃ", "みゅ", "みょ"],
+            (b'r', b'y') => &["りゃ", "りゅ", "りょ"],
+            (b'j', b'y') | (b'z', b'y') => &["じゃ", "じゅ", "じょ"],
+            _ => &[],
+        };
+        for &k in digraph_row {
+            out.push((2, k, VOWEL_DROP, kana_vowel_group(k)));
+        }
+    }
+
+    // 7. Vowel-dropped single consonant -> 5-vowel kana row (`VOWEL_DROP = 420`)
+    let row: &[&'static str] = match b0 {
+        b'k' | b'c' => &["か", "き", "く", "け", "こ"],
+        b'g' => &["が", "ぎ", "ぐ", "げ", "ご"],
+        b's' => &["さ", "し", "す", "せ", "そ"],
+        b'z' => &["ざ", "じ", "ず", "ぜ", "ぞ"],
+        b'j' => &["じ", "じゃ", "じゅ", "じょ"],
+        b't' => &["た", "ち", "つ", "て", "と", "っ"],
+        b'd' => &["だ", "で", "ど", "ぢ", "づ"],
+        b'n' => &["な", "に", "ぬ", "ね", "の"],
+        b'h' => &["は", "ひ", "ふ", "へ", "ほ"],
+        b'f' => &["ふ", "ふぁ", "ふぃ", "ふぇ", "ふぉ"],
+        b'b' => &["ば", "び", "ぶ", "べ", "ぼ"],
+        b'p' => &["ぱ", "ぴ", "ぷ", "ぺ", "ぽ"],
+        b'm' => &["ま", "み", "む", "め", "も"],
+        b'y' => &["や", "ゆ", "よ"],
+        b'r' | b'l' => &["ら", "り", "る", "れ", "ろ"],
+        b'w' => &["わ", "を"],
+        b'v' => &["ゔ"],
+        _ => &[],
+    };
+    for &k in row {
+        out.push((1, k, VOWEL_DROP, kana_vowel_group(k)));
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -1235,5 +2121,57 @@ mod tests {
         // Colloquial `tte` -> `って`
         let tte_paths = dict.convert_nbest("って", 2);
         assert_eq!(tte_paths[0].surface, "って");
+    }
+
+    #[test]
+    fn shorthand_consonant_subsequence_lattice_expands_partial_and_full_vowel_omission() {
+        // Grammar: 0 = BOS/EOS, 1 = Adverb (`あんまり`), 2 = Adj-Ku (`すごく`), 3 = Particle (`は`/`が`/`に`),
+        //          4 = Aux-Neg (`ない`), 5 = Noun (`日本語`/`東京`/`精度`), 6 = Interjection (`ありがとう`/`こんにちは`)
+        let num_pos = 7;
+        let mut conn = vec![2400i16; num_pos * num_pos];
+        let set_conn = |m: &mut [i16], r: usize, l: usize, c: i16| m[r * num_pos + l] = c;
+        set_conn(&mut conn, 0, 1, 80); // BOS -> あんまり
+        set_conn(&mut conn, 1, 2, 80); // あんまり -> すごく
+        set_conn(&mut conn, 2, 3, 60); // すごく -> は
+        set_conn(&mut conn, 3, 4, 60); // は -> ない
+        set_conn(&mut conn, 4, 0, 60); // ない -> EOS
+        set_conn(&mut conn, 0, 5, 80); // BOS -> Noun
+        set_conn(&mut conn, 5, 0, 80); // Noun -> EOS
+        set_conn(&mut conn, 0, 6, 60); // BOS -> Greeting
+        set_conn(&mut conn, 6, 0, 60); // Greeting -> EOS
+
+        let dict = MozcLatticeDict::from_in_memory(
+            num_pos,
+            conn,
+            vec![
+                ("あんまり", 1, 1, 250, "あんまり"),
+                ("すごく", 2, 2, 200, "すごく"),
+                ("すごく", 2, 2, 360, "凄く"),
+                ("は", 3, 3, 0, "は"),
+                ("は", 5, 5, 500, "刃"),
+                ("ない", 4, 4, 0, "ない"),
+                ("にほんご", 5, 5, 300, "日本語"),
+                ("とうきょう", 5, 5, 100, "東京"),
+                ("ありがとう", 6, 6, 150, "ありがとう"),
+                ("こんにちは", 6, 6, 180, "こんにちは"),
+                ("こんにちわ", 6, 6, 950, "こんにちわ"),
+            ],
+        );
+
+        let anmr = dict.convert_shorthand_nbest("anmrsgkhni", 4);
+        assert!(!anmr.is_empty());
+        assert_eq!(anmr[0].surface, "あんまりすごくはない");
+
+        let nhng = dict.convert_shorthand_nbest("nhng", 3);
+        assert_eq!(nhng[0].surface, "日本語");
+
+        let rgt = dict.convert_shorthand_nbest("rgt", 3);
+        assert_eq!(rgt[0].surface, "ありがとう");
+
+        let tkyo = dict.convert_shorthand_nbest("tkyo", 3);
+        assert_eq!(tkyo[0].surface, "東京");
+
+        let knnchwa = dict.convert_shorthand_nbest("knnchwa", 3);
+        assert_eq!(knnchwa[0].surface, "こんにちは");
     }
 }

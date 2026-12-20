@@ -440,7 +440,7 @@ impl CoreBlock {
 
         let mut y_mem = vec![0.0f32; d_mem];
 
-        for h in 0..hm {
+        for (h, &wraw) in write_raw.iter().enumerate().take(hm) {
             let v_off = h * MEM_HEAD_DIM;
             let q_h = &q_mem[v_off..v_off + MEM_HEAD_DIM];
             let k_h_raw = &k_mem[v_off..v_off + MEM_HEAD_DIM];
@@ -460,7 +460,6 @@ impl CoreBlock {
                 k_hat[j] = u[j] * inv_u;
             }
 
-            let wraw = write_raw[h];
             let eta0 = sigmoid(wraw + bw0) * (0.25 + 0.75 * probs[0]);
             let eta1 = sigmoid(wraw + bw1) * (0.25 + 0.75 * probs[1]);
             let eta2 = sigmoid(wraw + bw2) * (0.25 + 0.75 * probs[2]);

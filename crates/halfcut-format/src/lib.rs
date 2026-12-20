@@ -175,19 +175,19 @@ impl Galois03aArchSpec {
     }
 
     pub fn validate(&self) -> Result<(), FormatError> {
-        if self.d_trunk < 4 || self.d_trunk % 4 != 0 {
+        if self.d_trunk < 4 || !self.d_trunk.is_multiple_of(4) {
             return Err(FormatError::InvalidShape(format!(
                 "d_trunk ({}) must be >= 4 and divisible by 4",
                 self.d_trunk
             )));
         }
-        if self.h_trunk == 0 || self.d_trunk % self.h_trunk != 0 {
+        if self.h_trunk == 0 || !self.d_trunk.is_multiple_of(self.h_trunk) {
             return Err(FormatError::InvalidShape(format!(
                 "d_trunk ({}) must be divisible by h_trunk ({})",
                 self.d_trunk, self.h_trunk
             )));
         }
-        if self.d_byte == 0 || self.h_byte == 0 || self.d_byte % self.h_byte != 0 {
+        if self.d_byte == 0 || self.h_byte == 0 || !self.d_byte.is_multiple_of(self.h_byte) {
             return Err(FormatError::InvalidShape(format!(
                 "d_byte ({}) must be > 0 and divisible by h_byte ({})",
                 self.d_byte, self.h_byte
@@ -334,8 +334,8 @@ impl TensorRecord {
                     )));
                 }
                 let mut out = Vec::with_capacity(numel);
-                for chunk in self.data.chunks_exact(4) {
-                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                for &chunk in self.data.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(chunk));
                 }
                 Ok(out)
             }
@@ -352,8 +352,8 @@ impl TensorRecord {
                     )));
                 }
                 let mut out = Vec::with_capacity(numel);
-                for chunk in self.data.chunks_exact(2) {
-                    out.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+                for &chunk in self.data.as_chunks::<2>().0 {
+                    out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
                 }
                 Ok(out)
             }
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn hcpt_roundtrip_f32_bf16_i8_rowscale() {
-        let f32_vals: Vec<f32> = vec![0.0, -1.5, 2.25, 3.1415927, -42.5, 100.0];
+        let f32_vals: Vec<f32> = vec![0.0, -1.5, 2.25, std::f32::consts::PI, -42.5, 100.0];
         let bf16_vals: Vec<f32> = vec![1.0, -2.5, 0.33333334, 12.75, -0.001953125, 65504.0];
         let i8_vals: Vec<f32> = vec![
             0.0, 0.0, 0.0, 0.0, -12.7, 0.0, 6.35, 12.7, -1.23, 0.45, 0.89, -0.11,

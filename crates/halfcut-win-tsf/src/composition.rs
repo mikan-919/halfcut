@@ -244,6 +244,17 @@ impl<B: TransportBackend> TsfTipController<B> {
                 }
                 (true, actions)
             }
+            KeyAction::SetImeEnabled(enabling) => {
+                if self.ime_enabled == enabling {
+                    return (false, Vec::new());
+                }
+                self.ime_enabled = enabling;
+                let mut actions = Vec::new();
+                if !enabling {
+                    self.reset_remote_and_local(&mut actions);
+                }
+                (true, actions)
+            }
             KeyAction::PassThrough => (false, Vec::new()),
             KeyAction::Handle(key) => {
                 let req = IpcRequest::HandleKey {

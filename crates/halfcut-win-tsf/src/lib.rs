@@ -1,3 +1,5 @@
+#![allow(clippy::upper_case_acronyms)]
+
 pub mod candidate_ui;
 pub mod com_tsf;
 pub mod composition;
@@ -15,10 +17,10 @@ pub use composition::{IpcTransport, TextRange, TransportBackend, TsfEditAction, 
 pub use daemon_launcher::{candidate_daemon_paths, resolve_existing_daemon_binary};
 pub use key_mapper::{
     KeyAction, KeyContext, KeyModifiers, VK_0, VK_1, VK_9, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_KANJI, VK_MENU, VK_OEM_1, VK_OEM_2,
-    VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
-    VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_Z, is_ime_toggle, map_vk_to_key,
-    map_vk_to_wire_key,
+    VK_CONVERT, VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_KANA, VK_KANJI, VK_MENU,
+    VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_COMMA, VK_OEM_COPY, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP, VK_Z, is_ime_toggle, map_vk_to_key, map_vk_to_wire_key,
 };
 pub use registry::{
     ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD,
@@ -155,6 +157,46 @@ mod tests {
         assert_eq!(
             map_vk_to_key(VK_OEM_PERIOD, KeyModifiers::shift(), idle),
             KeyAction::Handle(WireKey::Char('>'))
+        );
+
+        // Composing forced-conversion bindings (Meltype-style半角/全角 flip, 無変換, 変換, Ctrl+J/K/L/;)
+        let comp = KeyContext {
+            ime_enabled: true,
+            composing: true,
+            selecting: false,
+        };
+        assert_eq!(
+            map_vk_to_key(VK_KANJI, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::TogglePreeditLang)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_NONCONVERT, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::F10)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_CONVERT, KeyModifiers::none(), comp),
+            KeyAction::Handle(WireKey::ForceJapanese)
+        );
+        assert_eq!(
+            map_vk_to_key(b'J' as u16, KeyModifiers::ctrl(), comp),
+            KeyAction::Handle(WireKey::F6)
+        );
+        assert_eq!(
+            map_vk_to_key(b'K' as u16, KeyModifiers::ctrl(), comp),
+            KeyAction::Handle(WireKey::F7)
+        );
+        assert_eq!(
+            map_vk_to_key(b'L' as u16, KeyModifiers::ctrl(), comp),
+            KeyAction::Handle(WireKey::F9)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_OEM_1, KeyModifiers::ctrl(), comp),
+            KeyAction::Handle(WireKey::F10)
+        );
+        // When Idle, Ctrl+J passes through to the host editor!
+        assert_eq!(
+            map_vk_to_key(b'J' as u16, KeyModifiers::ctrl(), idle),
+            KeyAction::PassThrough
         );
     }
 
@@ -432,8 +474,11 @@ mod tests {
         );
     }
 
+    static COM_REFCOUNT_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_com_class_factory_create_instance_and_all_tearoff_interfaces() {
+        let _guard = COM_REFCOUNT_TEST_MUTEX.lock().unwrap();
         let base_refs = active_dll_ref_count();
         let mut cf_ptr: *mut c_void = ptr::null_mut();
         let hr = unsafe {
@@ -806,6 +851,7 @@ mod tests {
 
     #[test]
     fn test_end_to_end_tsf_com_typing_preedit_popup_and_commit_into_host_document() {
+        let _guard = COM_REFCOUNT_TEST_MUTEX.lock().unwrap();
         static FAKE_TM_VTBL: ITfThreadMgrVtbl = ITfThreadMgrVtbl {
             base: IUnknownVtbl {
                 query_interface: fake_tm_qi,

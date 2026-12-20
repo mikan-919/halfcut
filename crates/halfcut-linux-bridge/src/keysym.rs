@@ -34,6 +34,7 @@ pub const XK_F10: u32 = 0xffc7;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyAction {
     ToggleMode,
+    SetMode(bool),
     Forward(WireKey),
     PassThrough,
 }
@@ -52,7 +53,53 @@ pub fn is_toggle_keysym(keysym: u32, modifiers: u32) -> bool {
     )
 }
 
-pub fn translate_keysym(keysym: u32, modifiers: u32, ime_active: bool) -> KeyAction {
+pub fn translate_keysym_with_composing(
+    keysym: u32,
+    modifiers: u32,
+    ime_active: bool,
+    composing: bool,
+) -> KeyAction {
+    let has_ctrl = (modifiers & CONTROL_MASK) != 0;
+    let has_alt = (modifiers & MOD1_MASK) != 0;
+    let has_shift = (modifiers & SHIFT_MASK) != 0;
+
+    if ime_active
+        && composing
+        && !has_ctrl
+        && (matches!(
+            keysym,
+            XK_ZENKAKU_HANKAKU | XK_ZENKAKU | XK_HANKAKU | XK_KANJI | XK_EISU_TOGGLE
+        ) || (has_alt && (keysym == b'`' as u32 || keysym == b'~' as u32)))
+    {
+        return KeyAction::Forward(WireKey::TogglePreeditLang);
+    }
+
+    if !has_ctrl && !has_alt {
+        if keysym == XK_MUHENKAN {
+            return if ime_active && composing {
+                KeyAction::Forward(WireKey::F10)
+            } else {
+                KeyAction::SetMode(false)
+            };
+        }
+        if keysym == XK_HENKAN {
+            return if ime_active && composing {
+                KeyAction::Forward(WireKey::ForceJapanese)
+            } else if ime_active {
+                KeyAction::ToggleMode
+            } else {
+                KeyAction::SetMode(true)
+            };
+        }
+        if keysym == XK_HIRAGANA_KATAKANA {
+            return if ime_active && composing {
+                KeyAction::Forward(WireKey::F6)
+            } else {
+                KeyAction::SetMode(true)
+            };
+        }
+    }
+
     if is_toggle_keysym(keysym, modifiers) {
         return KeyAction::ToggleMode;
     }
@@ -61,11 +108,28 @@ pub fn translate_keysym(keysym: u32, modifiers: u32, ime_active: bool) -> KeyAct
         return KeyAction::PassThrough;
     }
 
-    if (modifiers & (CONTROL_MASK | MOD1_MASK)) != 0 {
-        return KeyAction::PassThrough;
+    if composing && has_ctrl && !has_alt && !has_shift {
+        match keysym {
+            x if x == b'j' as u32 || x == b'J' as u32 || x == b'u' as u32 || x == b'U' as u32 => {
+                return KeyAction::Forward(WireKey::F6);
+            }
+            x if x == b'k' as u32 || x == b'K' as u32 || x == b'i' as u32 || x == b'I' as u32 => {
+                return KeyAction::Forward(WireKey::F7);
+            }
+            x if x == b'o' as u32 || x == b'O' as u32 => return KeyAction::Forward(WireKey::F8),
+            x if x == b'l' as u32 || x == b'L' as u32 || x == b'p' as u32 || x == b'P' as u32 => {
+                return KeyAction::Forward(WireKey::F9);
+            }
+            x if x == b't' as u32 || x == b'T' as u32 || x == b';' as u32 => {
+                return KeyAction::Forward(WireKey::F10);
+            }
+            _ => {}
+        }
     }
 
-    let has_shift = (modifiers & SHIFT_MASK) != 0;
+    if has_ctrl || has_alt {
+        return KeyAction::PassThrough;
+    }
 
     match keysym {
         XK_BACKSPACE => KeyAction::Forward(WireKey::Backspace),
@@ -95,4 +159,8 @@ pub fn translate_keysym(keysym: u32, modifiers: u32, ime_active: bool) -> KeyAct
         0x0021..=0x007e => KeyAction::Forward(WireKey::Char(keysym as u8 as char)),
         _ => KeyAction::PassThrough,
     }
+}
+
+pub fn translate_keysym(keysym: u32, modifiers: u32, ime_active: bool) -> KeyAction {
+    translate_keysym_with_composing(keysym, modifiers, ime_active, false)
 }

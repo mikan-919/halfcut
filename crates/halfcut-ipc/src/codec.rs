@@ -40,6 +40,8 @@ const KEY_F7: u8 = 0x0A;
 const KEY_F8: u8 = 0x0B;
 const KEY_F9: u8 = 0x0C;
 const KEY_F10: u8 = 0x0D;
+const KEY_TOGGLE_PREEDIT_LANG: u8 = 0x0E;
+const KEY_FORCE_JAPANESE: u8 = 0x0F;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -99,6 +101,8 @@ fn put_key(out: &mut Vec<u8>, key: WireKey) {
         WireKey::F8 => put_u8(out, KEY_F8),
         WireKey::F9 => put_u8(out, KEY_F9),
         WireKey::F10 => put_u8(out, KEY_F10),
+        WireKey::TogglePreeditLang => put_u8(out, KEY_TOGGLE_PREEDIT_LANG),
+        WireKey::ForceJapanese => put_u8(out, KEY_FORCE_JAPANESE),
         WireKey::Select(idx) => {
             put_u8(out, KEY_SELECT);
             put_u8(out, idx);
@@ -218,6 +222,8 @@ impl<'a> Cursor<'a> {
             KEY_F8 => Ok(WireKey::F8),
             KEY_F9 => Ok(WireKey::F9),
             KEY_F10 => Ok(WireKey::F10),
+            KEY_TOGGLE_PREEDIT_LANG => Ok(WireKey::TogglePreeditLang),
+            KEY_FORCE_JAPANESE => Ok(WireKey::ForceJapanese),
             KEY_SELECT => Ok(WireKey::Select(self.get_u8()?)),
             other => Err(format!("unknown WireKey tag: {other:#x}")),
         }

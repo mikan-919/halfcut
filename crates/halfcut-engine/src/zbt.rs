@@ -261,7 +261,7 @@ impl ZbtState {
                 matches.push((s.to_string(), slot.hits));
             }
         }
-        matches.sort_by(|a, b| b.1.cmp(&a.1));
+        matches.sort_by_key(|a| std::cmp::Reverse(a.1));
         matches
     }
 
@@ -330,8 +330,8 @@ impl ZbtState {
         for i in 0..dt {
             b_row[i] = b_row[i] * 0.995 + step_ctx * (z_trunk[i] / z_norm);
         }
-        for i in 0..db {
-            self.ctx_a[i * r + slot] = self.ctx_a[i * r + slot] * 0.995 + step_ctx * mean_h[i];
+        for (i, &mh) in mean_h.iter().enumerate().take(db) {
+            self.ctx_a[i * r + slot] = self.ctx_a[i * r + slot] * 0.995 + step_ctx * mh;
         }
 
         let nib_b_row = &mut self.nibble_b[slot * db..(slot + 1) * db];

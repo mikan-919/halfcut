@@ -44,6 +44,9 @@ pub struct SegmentedInput {
     pub ends_with_english: bool,
     /// `true` when every non-empty span is English / opaque ASCII (`"I want to go"`, `"git commit"`).
     pub is_all_english: bool,
+    /// `true` when any Japanese span contains vowel-omitted / consonant-subsequence shorthand
+    /// (`"anmrsgkhni"`, `"anmr"`, `"nhng"`, `"rgt"`, `"knnchwa"`, `"tkyo"`).
+    pub has_shorthand: bool,
     /// Number of substantive Japanese kana morae across Japanese spans (threshold `>= 2` for live Kanji).
     pub japanese_mora_count: usize,
 }
@@ -1526,6 +1529,87 @@ pub fn split_japanese_pending_tail(raw_jp: &str) -> (&str, &str, String) {
     (&raw_jp[..split_raw], &raw_jp[split_raw..], stable_hira)
 }
 
+/// Returns `true` when `tail` can be the unfinished leading consonant(s) of a SINGLE standard
+/// Hepburn/Kunrei Romaji syllable currently being typed (`"k"`, `"sh"`, `"ch"`, `"ts"`, `"ky"`,
+/// `"xt"`, `"lts"`, etc.).
+///
+/// Multi-syllable consonant runs like `"mr"`, `"mrsgkh"`, `"nhng"`, `"rgt"` return `false` so
+/// Live Conversion immediately routes them through the consonant-subsequence shorthand lattice!
+pub fn is_valid_romaji_onset(tail: &str) -> bool {
+    matches!(
+        tail,
+        "" | "b"
+            | "c"
+            | "d"
+            | "f"
+            | "g"
+            | "h"
+            | "j"
+            | "k"
+            | "l"
+            | "m"
+            | "n"
+            | "p"
+            | "q"
+            | "r"
+            | "s"
+            | "t"
+            | "v"
+            | "w"
+            | "x"
+            | "y"
+            | "z"
+            | "by"
+            | "ch"
+            | "cy"
+            | "dh"
+            | "dw"
+            | "dy"
+            | "fy"
+            | "gw"
+            | "gy"
+            | "hy"
+            | "jy"
+            | "kw"
+            | "ky"
+            | "lt"
+            | "lw"
+            | "ly"
+            | "my"
+            | "ny"
+            | "py"
+            | "ry"
+            | "sh"
+            | "sy"
+            | "th"
+            | "ts"
+            | "tw"
+            | "ty"
+            | "vy"
+            | "wh"
+            | "xt"
+            | "xw"
+            | "xy"
+            | "zy"
+            | "lts"
+            | "xts"
+    )
+}
+
+/// Returns `true` when a Japanese Romaji span contains vowel-omitted consonant shorthand
+/// (either a pure consonant skeleton like `"nhng"`, unparsed internal consonants like
+/// `"anmrsgkhni"` / `"tkyo"` / `"knnchwa"`, or a multi-consonant tail like `"anmr"` that is not
+/// a single unfinished Romaji syllable onset).
+pub fn span_is_japanese_shorthand(raw_jp: &str, stable_hira: &str, pending_tail: &str) -> bool {
+    if romaji_fallback::is_pure_consonant_skeleton(raw_jp) {
+        return true;
+    }
+    if stable_hira.chars().any(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    !pending_tail.is_empty() && !is_valid_romaji_onset(&pending_tail.to_ascii_lowercase())
+}
+
 #[inline]
 fn is_romaji_vowel_or_y(b: u8) -> bool {
     matches!(
@@ -1773,15 +1857,30 @@ where
             pending_romaji_tail: String::new(),
             ends_with_english: false,
             is_all_english: false,
+            has_shorthand: false,
             japanese_mora_count: 0,
         };
     }
 
     if !auto_jpen {
         let yomi_convert = romaji_fallback::romaji_to_hiragana_for_convert(raw_preedit);
-        let (_, pending_tail, stable_hira) = split_japanese_pending_tail(raw_preedit);
+        let (_, raw_tail, raw_stable_hira) = split_japanese_pending_tail(raw_preedit);
+        let is_sh = span_is_japanese_shorthand(raw_preedit, &raw_stable_hira, raw_tail);
+        let (pending_tail, stable_hira) = if is_sh {
+            ("", yomi_convert.clone())
+        } else {
+            (raw_tail, raw_stable_hira)
+        };
         let yomi_live = format!("{stable_hira}{pending_tail}");
-        let morae = count_japanese_morae(&stable_hira);
+        let morae = if is_sh {
+            raw_preedit
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .count()
+                .max(count_japanese_morae(&stable_hira))
+        } else {
+            count_japanese_morae(&stable_hira)
+        };
         return SegmentedInput {
             spans: vec![JpEnSpan::Japanese {
                 raw: raw_preedit.to_string(),
@@ -1796,6 +1895,7 @@ where
             pending_romaji_tail: pending_tail.to_string(),
             ends_with_english: false,
             is_all_english: false,
+            has_shorthand: is_sh,
             japanese_mora_count: morae,
         };
     }
@@ -1807,7 +1907,10 @@ where
     // a known English word or opaque token, preserve it intact as a single Japanese span so
     // Halfcut's isolated neural consonant-shorthand rescue handles it cleanly.
     if romaji_fallback::is_pure_consonant_skeleton(raw_preedit)
-        && lookup_english_tier_combined(raw_preedit, dict).is_none()
+        && !(raw_preedit
+            .bytes()
+            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
+            && lookup_english_tier_combined(raw_preedit, dict).is_some())
         && learned_lookup(raw_preedit) != Some(LearnedLangPref::English)
     {
         return SegmentedInput {
@@ -1824,7 +1927,8 @@ where
             pending_romaji_tail: String::new(),
             ends_with_english: false,
             is_all_english: false,
-            japanese_mora_count: 0,
+            has_shorthand: true,
+            japanese_mora_count: raw_preedit.len(),
         };
     }
 
@@ -1962,6 +2066,19 @@ where
 
                 if !in_en_sentence && learned != Some(LearnedLangPref::English) {
                     // Outside a spaced English sentence:
+                    // 0. Vowelless lowercase SCOWL abbreviations (`mrs`, `dr`, `st`, `mt`, `ft`,
+                    //    `cmd`, `src`, `tmp`) must NEVER hijack spaceless lowercase Japanese
+                    //    consonant shorthand (`anmrsgkhni`, `sdgtrnink`) unless typed at `0..n`
+                    //    as an exact core tech word (`ssh`, `ssl`, `ssd`, `tcp`, `sql`, `png`)!
+                    let has_en_vowel = lower
+                        .bytes()
+                        .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
+                    if !starts_upper
+                        && !has_en_vowel
+                        && !(i == 0 && j == n && lookup_core_english(&lower))
+                    {
+                        continue;
+                    }
                     // 1. Block 1–2 char words (`to`, `in`, `no`, `me`, `on`, `be`) unless `"I"` at `0..1`
                     if lower.len() < 3 && slice != "I" {
                         continue;
@@ -2159,6 +2276,7 @@ where
             pending_romaji_tail: String::new(),
             ends_with_english: true,
             is_all_english: true,
+            has_shorthand: false,
             japanese_mora_count: 0,
         };
     }
@@ -2189,6 +2307,7 @@ where
     let mut japanese_mora_count = 0usize;
     let mut has_jp = false;
     let mut has_en = false;
+    let mut has_shorthand = false;
 
     let piece_count = raw_pieces.len();
     for (idx, &(s_idx, e_idx, is_en)) in raw_pieces.iter().enumerate() {
@@ -2206,9 +2325,26 @@ where
             has_jp = true;
             let yomi_conv = romaji_fallback::romaji_to_hiragana_for_convert(sub);
             if is_last {
-                let (_, tail, stable_hira) = split_japanese_pending_tail(sub);
+                let (_, raw_tail, raw_stable_hira) = split_japanese_pending_tail(sub);
+                let is_sh = span_is_japanese_shorthand(sub, &raw_stable_hira, raw_tail);
+                if is_sh {
+                    has_shorthand = true;
+                }
+                let (tail, stable_hira) = if is_sh {
+                    ("", yomi_conv.clone())
+                } else {
+                    (raw_tail, raw_stable_hira)
+                };
                 let live_piece = format!("{stable_hira}{tail}");
-                japanese_mora_count += count_japanese_morae(&stable_hira);
+                let span_morae = if is_sh {
+                    sub.chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .count()
+                        .max(count_japanese_morae(&stable_hira))
+                } else {
+                    count_japanese_morae(&stable_hira)
+                };
+                japanese_mora_count += span_morae;
                 mixed_yomi_live.push_str(&live_piece);
                 mixed_yomi_convert.push_str(&yomi_conv);
                 stable_convert_prefix.push_str(&stable_hira);
@@ -2221,6 +2357,9 @@ where
                     pending_tail: tail.to_string(),
                 });
             } else {
+                if yomi_conv.chars().any(|c| c.is_ascii_alphabetic()) {
+                    has_shorthand = true;
+                }
                 japanese_mora_count += count_japanese_morae(&yomi_conv);
                 mixed_yomi_live.push_str(&yomi_conv);
                 mixed_yomi_convert.push_str(&yomi_conv);
@@ -2247,6 +2386,7 @@ where
         pending_romaji_tail,
         ends_with_english,
         is_all_english,
+        has_shorthand,
         japanese_mora_count,
     }
 }
@@ -2445,10 +2585,25 @@ mod tests {
             "いくので"
         );
 
-        // Consonant shorthand skeletons stay intact for neural shorthand rescue!
+        // Consonant shorthand skeletons & partial vowel-omission spans stay intact as shorthand!
         let nhng = segment_mixed_input("nhng", None, true, |_| None);
         assert_eq!(nhng.mixed_yomi_convert, "nhng");
         assert!(!nhng.is_all_english);
+        assert!(nhng.has_shorthand);
+
+        let anmr = segment_mixed_input("anmrsgkhni", None, true, |_| None);
+        assert!(!anmr.is_all_english);
+        assert!(!anmr.ends_with_english);
+        assert!(anmr.has_shorthand);
+
+        let anmr_prefix = segment_mixed_input("anmr", None, true, |_| None);
+        assert!(anmr_prefix.has_shorthand);
+        assert!(anmr_prefix.pending_romaji_tail.is_empty());
+
+        // Normal trailing 1-2 byte Romaji onsets (`k`, `sh`, `ts`) are NOT flagged as shorthand!
+        let kyouhak = segment_mixed_input("kyouhak", None, true, |_| None);
+        assert!(!kyouhak.has_shorthand);
+        assert_eq!(kyouhak.pending_romaji_tail, "k");
     }
 
     #[test]
