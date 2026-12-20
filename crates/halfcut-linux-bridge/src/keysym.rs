@@ -25,6 +25,11 @@ pub const XK_ZENKAKU: u32 = 0xff28;
 pub const XK_HANKAKU: u32 = 0xff29;
 pub const XK_ZENKAKU_HANKAKU: u32 = 0xff2a;
 pub const XK_EISU_TOGGLE: u32 = 0xff30;
+pub const XK_F6: u32 = 0xffc3;
+pub const XK_F7: u32 = 0xffc4;
+pub const XK_F8: u32 = 0xffc5;
+pub const XK_F9: u32 = 0xffc6;
+pub const XK_F10: u32 = 0xffc7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyAction {
@@ -60,12 +65,33 @@ pub fn translate_keysym(keysym: u32, modifiers: u32, ime_active: bool) -> KeyAct
         return KeyAction::PassThrough;
     }
 
+    let has_shift = (modifiers & SHIFT_MASK) != 0;
+
     match keysym {
         XK_BACKSPACE => KeyAction::Forward(WireKey::Backspace),
-        XK_TAB | XK_DOWN => KeyAction::Forward(WireKey::Tab),
+        XK_UP => KeyAction::Forward(WireKey::ShiftSpace),
+        XK_TAB => {
+            if has_shift {
+                KeyAction::Forward(WireKey::ShiftSpace)
+            } else {
+                KeyAction::Forward(WireKey::Tab)
+            }
+        }
+        XK_DOWN => KeyAction::Forward(WireKey::Tab),
         XK_RETURN => KeyAction::Forward(WireKey::Enter),
         XK_ESCAPE => KeyAction::Forward(WireKey::Escape),
-        XK_SPACE => KeyAction::Forward(WireKey::Space),
+        XK_SPACE => {
+            if has_shift {
+                KeyAction::Forward(WireKey::ShiftSpace)
+            } else {
+                KeyAction::Forward(WireKey::Space)
+            }
+        }
+        XK_F6 => KeyAction::Forward(WireKey::F6),
+        XK_F7 => KeyAction::Forward(WireKey::F7),
+        XK_F8 => KeyAction::Forward(WireKey::F8),
+        XK_F9 => KeyAction::Forward(WireKey::F9),
+        XK_F10 => KeyAction::Forward(WireKey::F10),
         0x0021..=0x007e => KeyAction::Forward(WireKey::Char(keysym as u8 as char)),
         _ => KeyAction::PassThrough,
     }

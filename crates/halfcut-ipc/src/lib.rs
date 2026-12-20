@@ -17,9 +17,15 @@ pub enum WireKey {
     Char(char),
     Backspace,
     Space,
+    ShiftSpace,
     Tab,
     Enter,
     Escape,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
     Select(u8),
 }
 
@@ -50,6 +56,11 @@ pub enum IpcRequest {
     GetDaemonInfo,
     ReloadModel {
         model_path: Option<String>,
+    },
+    GetImeMode,
+    SetImeMode {
+        live_conversion: bool,
+        auto_jpen: bool,
     },
 }
 
@@ -87,6 +98,10 @@ pub enum IpcResponse {
         committed_clauses: u64,
         zbt_updates: u64,
     },
+    ImeMode {
+        live_conversion: bool,
+        auto_jpen: bool,
+    },
     Ack,
     Error(String),
 }
@@ -123,6 +138,19 @@ mod tests {
             IpcRequest::ReloadModel { model_path: None },
             IpcRequest::ReloadModel {
                 model_path: Some("models/galois_03a_mini8m_i8.hcpt".to_string()),
+            },
+            IpcRequest::GetImeMode,
+            IpcRequest::SetImeMode {
+                live_conversion: true,
+                auto_jpen: false,
+            },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::ShiftSpace,
+            },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::F10,
             },
         ];
 
@@ -169,6 +197,10 @@ mod tests {
                 state_bytes: 2_459_686,
                 committed_clauses: 9,
                 zbt_updates: 9,
+            },
+            IpcResponse::ImeMode {
+                live_conversion: true,
+                auto_jpen: true,
             },
             IpcResponse::Ack,
             IpcResponse::Error("something failed".to_string()),

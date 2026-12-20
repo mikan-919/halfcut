@@ -189,7 +189,25 @@ impl DaemonCore {
             committed_clauses: st.committed_clauses,
             zbt_updates: st.zbt_updates,
             state_bytes: st.state_bytes as u64,
+            live_conversion: self.session.is_live_conversion(),
+            auto_jpen: self.session.is_auto_jpen(),
         }
+    }
+
+    pub const fn is_live_conversion(&self) -> bool {
+        self.session.is_live_conversion()
+    }
+
+    pub fn set_live_conversion(&mut self, enabled: bool) {
+        self.session.set_live_conversion(enabled);
+    }
+
+    pub const fn is_auto_jpen(&self) -> bool {
+        self.session.is_auto_jpen()
+    }
+
+    pub fn set_auto_jpen(&mut self, enabled: bool) {
+        self.session.set_auto_jpen(enabled);
     }
 
     pub fn reload_default_or_current(&mut self) -> Result<String, String> {
@@ -250,8 +268,13 @@ impl DaemonCore {
             let _ = new_engine.import_zbt_delta(&saved_delta);
         }
 
+        let prev_live = self.session.is_live_conversion();
+        let prev_jpen = self.session.is_auto_jpen();
         let dict = try_load_default_dict().or_else(|| self.session.dictionary().cloned());
-        self.session = ImeSession::with_dictionary(new_engine, dict);
+        let mut next_session = ImeSession::with_dictionary(new_engine, dict);
+        next_session.set_live_conversion(prev_live);
+        next_session.set_auto_jpen(prev_jpen);
+        self.session = next_session;
         self.active_client_id = None;
         self.model_path = target_path.to_string_lossy().into_owned();
         Ok(self.daemon_info_response())
@@ -349,6 +372,27 @@ impl DaemonCore {
                 Ok(info) => (info, false),
                 Err(err) => (IpcResponse::Error(err), false),
             },
+            IpcRequest::GetImeMode => (
+                IpcResponse::ImeMode {
+                    live_conversion: self.session.is_live_conversion(),
+                    auto_jpen: self.session.is_auto_jpen(),
+                },
+                false,
+            ),
+            IpcRequest::SetImeMode {
+                live_conversion,
+                auto_jpen,
+            } => {
+                self.session.set_live_conversion(live_conversion);
+                self.session.set_auto_jpen(auto_jpen);
+                (
+                    IpcResponse::ImeMode {
+                        live_conversion: self.session.is_live_conversion(),
+                        auto_jpen: self.session.is_auto_jpen(),
+                    },
+                    false,
+                )
+            }
         }
     }
 }
@@ -358,9 +402,15 @@ fn to_ime_key(key: WireKey) -> KeyInput {
         WireKey::Char(ch) => KeyInput::Char(ch),
         WireKey::Backspace => KeyInput::Backspace,
         WireKey::Space => KeyInput::Space,
+        WireKey::ShiftSpace => KeyInput::ShiftSpace,
         WireKey::Tab => KeyInput::Tab,
         WireKey::Enter => KeyInput::Enter,
         WireKey::Escape => KeyInput::Escape,
+        WireKey::F6 => KeyInput::F6,
+        WireKey::F7 => KeyInput::F7,
+        WireKey::F8 => KeyInput::F8,
+        WireKey::F9 => KeyInput::F9,
+        WireKey::F10 => KeyInput::F10,
         WireKey::Select(idx) => KeyInput::CandidateIndex(idx as usize),
     }
 }

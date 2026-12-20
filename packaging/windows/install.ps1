@@ -54,11 +54,19 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
     # halfcutd.exe is a GUI-subsystem system-tray executable (windows_subsystem = "windows"),
     # so launching it directly opens zero console/terminal windows and docks in the Windows system tray.
     Start-Process -FilePath $DaemonExe -ArgumentList @("--default-user-delta") -WorkingDirectory $Root | Out-Null
-    Start-Sleep -Milliseconds 400
 
-    try {
-        & $CliExe daemon-status
-    } catch {
+    $StatusOk = $false
+    for ($Attempt = 0; $Attempt -lt 12; $Attempt++) {
+        Start-Sleep -Milliseconds 150
+        try {
+            & $CliExe daemon-status 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $StatusOk = $true
+                break
+            }
+        } catch {}
+    }
+    if (-not $StatusOk) {
         Write-Warning "halfcutd started in the system tray; status check will become available once model finishes loading."
     }
     Write-Host "[Halfcut] halfcutd is now running in the Windows System Tray (press Win + Space to select 'Halfcut Japanese IME')."

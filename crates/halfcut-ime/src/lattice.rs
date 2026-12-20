@@ -8,14 +8,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const HCDICT_MAGIC: [u8; 8] = *b"HCDICT01";
+pub const HCDICT_V2_MAGIC: [u8; 8] = *b"HCDICT02";
 const SURFACE_SAME_AS_READING: u16 = 0xFFFF;
 const MAX_WORD_CHARS: usize = 24;
 const MAX_SPAN_ENTRIES: usize = 24;
 const MAX_FULL_SPAN_ENTRIES: usize = 36;
 const UNKNOWN_CHAR_COST: i32 = 11_000;
-const ASCII_RUN_COST: i32 = 3_500;
+const ASCII_RUN_COST: i32 = 2_200;
+const MOZC_POS_NOUN_SAHEN: u16 = 1841;
+const MOZC_POS_NOUN_GENERAL: u16 = 1851;
 const DOUBLE_SOKUON_BRIDGE_COST: i32 = 450;
 const MAX_ASTAR_EXPANSIONS: usize = 2_000;
+
+#[derive(Clone, Copy, Debug)]
+struct EnWordEntry {
+    word_off: u32,
+    word_len: u16,
+    tier: u8,
+    flags: u8,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ReadingBucket {
@@ -55,6 +66,8 @@ pub struct MozcLatticeDict {
     entries: Vec<LexEntry>,
     readings_utf8: Vec<u8>,
     surfaces_utf8: Vec<u8>,
+    en_entries: Vec<EnWordEntry>,
+    en_words_utf8: Vec<u8>,
     known_kanji_bitmap: Vec<u64>, // 65536-bit BMP character presence bitmap (8 KiB)
 }
 
@@ -123,6 +136,65 @@ impl MozcLatticeDict {
         self.entries.len()
     }
 
+    pub fn num_english_words(&self) -> usize {
+        self.en_entries.len()
+    }
+
+    #[inline]
+    fn en_entry_word(&self, e: &EnWordEntry) -> &str {
+        let start = e.word_off as usize;
+        let end = start + (e.word_len as usize);
+        std::str::from_utf8(&self.en_words_utf8[start..end]).unwrap_or("")
+    }
+
+    /// Looks up a lowercased ASCII English word in the compiled SCOWL lexicon (`tier 1..=3`,
+    /// where `1` is top everyday English, `2` is common, `3` is standard).
+    pub fn lookup_english_tier(&self, lower_word: &str) -> Option<u8> {
+        if self.en_entries.is_empty() || lower_word.is_empty() {
+            return None;
+        }
+        let pos = self
+            .en_entries
+            .partition_point(|e| self.en_entry_word(e) < lower_word);
+        let entry = self.en_entries.get(pos)?;
+        if self.en_entry_word(entry) == lower_word {
+            Some(entry.tier)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if any compiled SCOWL English word starts with `lower_prefix`.
+    pub fn has_english_prefix(&self, lower_prefix: &str) -> bool {
+        if self.en_entries.is_empty() || lower_prefix.is_empty() {
+            return false;
+        }
+        let pos = self
+            .en_entries
+            .partition_point(|e| self.en_entry_word(e) < lower_prefix);
+        self.en_entries
+            .get(pos)
+            .is_some_and(|e| self.en_entry_word(e).starts_with(lower_prefix))
+    }
+
+    /// Returns the minimum single-word cost in the Mozc dictionary for an exact Hiragana reading,
+    /// if that exact reading exists as a single dictionary bucket (`O(log N)`).
+    pub fn min_exact_word_cost(&self, reading: &str) -> Option<i16> {
+        if reading.is_empty() {
+            return None;
+        }
+        let pos = self
+            .buckets
+            .partition_point(|b| self.bucket_reading(b) < reading);
+        let bucket = self.buckets.get(pos)?;
+        if self.bucket_reading(bucket) != reading || bucket.entry_count == 0 {
+            return None;
+        }
+        self.entries
+            .get(bucket.entry_start as usize)
+            .map(|e| e.cost)
+    }
+
     /// Returns `true` if `ch` is standard kana/ASCII/punctuation or appears in any dictionary surface.
     /// Blocks rare non-dictionary ghost CJK unified ideographs during shorthand neural rescue.
     pub fn is_valid_daily_char(&self, ch: char) -> bool {
@@ -185,6 +257,13 @@ impl MozcLatticeDict {
     /// Compiles a Mozc OSS `dictionary_oss` directory (`connection_single_column.txt`,
     /// `dictionary00.txt`..`dictionary09.txt`, optional `aux_dictionary.tsv`) into `MozcLatticeDict`.
     pub fn compile_from_mozc_dir(mozc_dir: &Path) -> Result<Self, String> {
+        Self::compile_from_dirs(mozc_dir, None)
+    }
+
+    /// Compiles a Mozc OSS `dictionary_oss` directory plus an optional SCOWL `final/` directory
+    /// (`english-words.{10,20,35}`, `american-words.{10,20,35}`, `*-proper-names.{10,20,35}`)
+    /// into a unified `HCDICT02` `MozcLatticeDict`.
+    pub fn compile_from_dirs(mozc_dir: &Path, scowl_dir: Option<&Path>) -> Result<Self, String> {
         let conn_path = mozc_dir.join("connection_single_column.txt");
         let conn_raw = fs::read_to_string(&conn_path)
             .map_err(|e| format!("failed to read {}: {e}", conn_path.display()))?;
@@ -332,6 +411,11 @@ impl MozcLatticeDict {
             idx = end;
         }
 
+        let (en_entries, en_words_utf8) = match scowl_dir {
+            Some(dir) => Self::compile_scowl_dir(dir)?,
+            None => (Vec::new(), Vec::new()),
+        };
+
         let known_kanji_bitmap = Self::build_bitmap(&readings_utf8, &surfaces_utf8);
         Ok(Self {
             num_pos,
@@ -340,8 +424,85 @@ impl MozcLatticeDict {
             entries,
             readings_utf8,
             surfaces_utf8,
+            en_entries,
+            en_words_utf8,
             known_kanji_bitmap,
         })
+    }
+
+    fn compile_scowl_dir(scowl_dir: &Path) -> Result<(Vec<EnWordEntry>, Vec<u8>), String> {
+        let entries_dir = fs::read_dir(scowl_dir).map_err(|e| {
+            format!(
+                "failed to read SCOWL directory {}: {e}",
+                scowl_dir.display()
+            )
+        })?;
+        let mut raw_en: Vec<(String, u8)> = Vec::with_capacity(64_000);
+
+        for item in entries_dir {
+            let Ok(entry) = item else { continue };
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            let tier = if name_str.ends_with(".10") {
+                1u8
+            } else if name_str.ends_with(".20") {
+                2u8
+            } else if name_str.ends_with(".35") {
+                3u8
+            } else {
+                continue;
+            };
+            let allowed_category = name_str.starts_with("english-words.")
+                || name_str.starts_with("american-words.")
+                || name_str.starts_with("english-proper-names.")
+                || name_str.starts_with("american-proper-names.")
+                || name_str.starts_with("australian_variant_2-proper-names.")
+                || name_str.starts_with("english-abbreviations.")
+                || name_str.starts_with("american-abbreviations.");
+            if !allowed_category {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            for raw_line in bytes.split(|&b| b == b'\n') {
+                let mut line = raw_line;
+                if line.last() == Some(&b'\r') {
+                    line = &line[..line.len() - 1];
+                }
+                if line.len() < 2 || line.len() > 32 {
+                    continue;
+                }
+                if !line.iter().all(|b| b.is_ascii_alphabetic()) {
+                    continue;
+                }
+                let lower: String = line
+                    .iter()
+                    .map(|b| (*b as char).to_ascii_lowercase())
+                    .collect();
+                raw_en.push((lower, tier));
+            }
+        }
+
+        raw_en.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
+        raw_en.dedup_by(|a, b| a.0 == b.0);
+
+        let mut en_words_utf8 = Vec::with_capacity(raw_en.len() * 8);
+        let mut en_entries = Vec::with_capacity(raw_en.len());
+        for (word, tier) in raw_en {
+            let off = u32::try_from(en_words_utf8.len())
+                .map_err(|_| "SCOWL words blob overflow".to_string())?;
+            en_words_utf8.extend_from_slice(word.as_bytes());
+            en_entries.push(EnWordEntry {
+                word_off: off,
+                word_len: word.len() as u16,
+                tier,
+                flags: 0,
+            });
+        }
+        Ok((en_entries, en_words_utf8))
     }
 
     /// Constructs a small in-memory dictionary directly from `(reading, lid, rid, cost, surface)`
@@ -405,22 +566,31 @@ impl MozcLatticeDict {
             entries,
             readings_utf8,
             surfaces_utf8,
+            en_entries: Vec::new(),
+            en_words_utf8: Vec::new(),
             known_kanji_bitmap,
         }
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let is_v2 = !self.en_entries.is_empty();
+        let header_size = if is_v2 { 44 } else { 36 };
         let conn_bytes_len = self.conn_costs.len() * 2;
         let buckets_bytes_len = self.buckets.len() * 16;
         let entries_bytes_len = self.entries.len() * 12;
-        let total_size = 36
-            + conn_bytes_len
+        let en_entries_bytes_len = self.en_entries.len() * 8;
+        let payload_cap = conn_bytes_len
             + buckets_bytes_len
             + entries_bytes_len
             + self.readings_utf8.len()
-            + self.surfaces_utf8.len();
+            + self.surfaces_utf8.len()
+            + if is_v2 {
+                en_entries_bytes_len + self.en_words_utf8.len()
+            } else {
+                0
+            };
 
-        let mut payload = Vec::with_capacity(total_size - 36);
+        let mut payload = Vec::with_capacity(payload_cap);
         for &c in &self.conn_costs {
             payload.extend_from_slice(&c.to_le_bytes());
         }
@@ -440,6 +610,15 @@ impl MozcLatticeDict {
         }
         payload.extend_from_slice(&self.readings_utf8);
         payload.extend_from_slice(&self.surfaces_utf8);
+        if is_v2 {
+            for en in &self.en_entries {
+                payload.extend_from_slice(&en.word_off.to_le_bytes());
+                payload.extend_from_slice(&en.word_len.to_le_bytes());
+                payload.push(en.tier);
+                payload.push(en.flags);
+            }
+            payload.extend_from_slice(&self.en_words_utf8);
+        }
 
         let checksum = fnv1a64_update(0xCBF2_9CE4_8422_2325, &payload);
 
@@ -451,13 +630,21 @@ impl MozcLatticeDict {
         }
         let mut f = fs::File::create(path)
             .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
-        let mut header = Vec::with_capacity(36);
-        header.extend_from_slice(&HCDICT_MAGIC);
+        let mut header = Vec::with_capacity(header_size);
+        header.extend_from_slice(if is_v2 {
+            &HCDICT_V2_MAGIC
+        } else {
+            &HCDICT_MAGIC
+        });
         header.extend_from_slice(&(self.num_pos as u32).to_le_bytes());
         header.extend_from_slice(&(self.buckets.len() as u32).to_le_bytes());
         header.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         header.extend_from_slice(&(self.readings_utf8.len() as u32).to_le_bytes());
         header.extend_from_slice(&(self.surfaces_utf8.len() as u32).to_le_bytes());
+        if is_v2 {
+            header.extend_from_slice(&(self.en_entries.len() as u32).to_le_bytes());
+            header.extend_from_slice(&(self.en_words_utf8.len() as u32).to_le_bytes());
+        }
         header.extend_from_slice(&checksum.to_le_bytes());
 
         f.write_all(&header)
@@ -471,9 +658,17 @@ impl MozcLatticeDict {
         if bytes.len() < 36 {
             return Err(format!("truncated .hcdict file: {}", path.display()));
         }
-        if bytes[0..8] != HCDICT_MAGIC {
+        let is_v2 = if bytes[0..8] == HCDICT_MAGIC {
+            false
+        } else if bytes[0..8] == HCDICT_V2_MAGIC {
+            if bytes.len() < 44 {
+                return Err(format!("truncated HCDICT02 header: {}", path.display()));
+            }
+            true
+        } else {
             return Err(format!("invalid .hcdict magic in {}", path.display()));
-        }
+        };
+        let header_size = if is_v2 { 44usize } else { 36usize };
         let read_u32 = |off: usize| -> u32 {
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         };
@@ -482,8 +677,20 @@ impl MozcLatticeDict {
         let num_entries = read_u32(16) as usize;
         let readings_len = read_u32(20) as usize;
         let surfaces_len = read_u32(24) as usize;
+        let (num_en_words, en_words_len, checksum_off) = if is_v2 {
+            (read_u32(28) as usize, read_u32(32) as usize, 36usize)
+        } else {
+            (0usize, 0usize, 28usize)
+        };
         let expected_checksum = u64::from_le_bytes([
-            bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35],
+            bytes[checksum_off],
+            bytes[checksum_off + 1],
+            bytes[checksum_off + 2],
+            bytes[checksum_off + 3],
+            bytes[checksum_off + 4],
+            bytes[checksum_off + 5],
+            bytes[checksum_off + 6],
+            bytes[checksum_off + 7],
         ]);
 
         let conn_count = num_pos
@@ -498,13 +705,18 @@ impl MozcLatticeDict {
         let entries_bytes = num_entries
             .checked_mul(12)
             .ok_or_else(|| "entries_bytes overflow".to_string())?;
+        let en_entries_bytes = num_en_words
+            .checked_mul(8)
+            .ok_or_else(|| "en_entries_bytes overflow".to_string())?;
 
-        let expected_total = 36usize
+        let expected_total = header_size
             .checked_add(conn_bytes)
             .and_then(|v| v.checked_add(buckets_bytes))
             .and_then(|v| v.checked_add(entries_bytes))
             .and_then(|v| v.checked_add(readings_len))
             .and_then(|v| v.checked_add(surfaces_len))
+            .and_then(|v| v.checked_add(en_entries_bytes))
+            .and_then(|v| v.checked_add(en_words_len))
             .ok_or_else(|| "section size overflow".to_string())?;
         if bytes.len() != expected_total {
             return Err(format!(
@@ -513,7 +725,7 @@ impl MozcLatticeDict {
             ));
         }
 
-        let payload = &bytes[36..];
+        let payload = &bytes[header_size..];
         let actual_checksum = fnv1a64_update(0xCBF2_9CE4_8422_2325, payload);
         if actual_checksum != expected_checksum {
             return Err(format!(
@@ -522,7 +734,7 @@ impl MozcLatticeDict {
             ));
         }
 
-        let mut cursor = 36usize;
+        let mut cursor = header_size;
         let mut conn_costs = Vec::with_capacity(conn_count);
         for &chunk in bytes[cursor..cursor + conn_bytes].as_chunks::<2>().0 {
             conn_costs.push(i16::from_le_bytes(chunk));
@@ -581,6 +793,33 @@ impl MozcLatticeDict {
         std::str::from_utf8(surfaces_slice)
             .map_err(|_| "invalid UTF-8 in surfaces_utf8".to_string())?;
         let surfaces_utf8 = surfaces_slice.to_vec();
+        cursor += surfaces_len;
+
+        let mut en_entries = Vec::with_capacity(num_en_words);
+        let en_words_utf8 = if is_v2 && num_en_words > 0 {
+            for &chunk in bytes[cursor..cursor + en_entries_bytes].as_chunks::<8>().0 {
+                let word_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let word_len = u16::from_le_bytes([chunk[4], chunk[5]]);
+                let tier = chunk[6];
+                let flags = chunk[7];
+                if (word_off as usize).saturating_add(word_len as usize) > en_words_len {
+                    return Err("out-of-bounds English word offset in HCDICT02".to_string());
+                }
+                en_entries.push(EnWordEntry {
+                    word_off,
+                    word_len,
+                    tier,
+                    flags,
+                });
+            }
+            cursor += en_entries_bytes;
+            let en_slice = &bytes[cursor..cursor + en_words_len];
+            std::str::from_utf8(en_slice)
+                .map_err(|_| "invalid UTF-8 in en_words_utf8".to_string())?;
+            en_slice.to_vec()
+        } else {
+            Vec::new()
+        };
 
         let known_kanji_bitmap = Self::build_bitmap(&readings_utf8, &surfaces_utf8);
         Ok(Self {
@@ -590,6 +829,8 @@ impl MozcLatticeDict {
             entries,
             readings_utf8,
             surfaces_utf8,
+            en_entries,
+            en_words_utf8,
             known_kanji_bitmap,
         })
     }
@@ -694,33 +935,44 @@ impl MozcLatticeDict {
                 }
             }
 
-            // Contiguous ASCII / digit run (e.g. "Rust", "GitHub", "2026")
-            if chars[i].is_ascii_alphanumeric() && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
-            {
+            // Contiguous ASCII / English / URL / CLI flag run (e.g. "google", "GitHub",
+            // "I want to go", "https://...", "--default-user-delta").
+            // Assigned Mozc noun POS IDs (`名詞,一般` 1851 & `名詞,サ変接続` 1841) so particles
+            // (`は`/`が`/`を`/`に`/`で`/`の`) and `する`/`して` link with natural Japanese grammar!
+            if chars[i].is_ascii() && (i == 0 || !chars[i - 1].is_ascii()) {
                 let mut j = i + 1;
-                while j < n_chars
-                    && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-'))
-                {
+                while j < n_chars && chars[j].is_ascii() {
                     j += 1;
                 }
                 let b_end = char_byte_offsets[j];
                 let s_start = arena_surfaces.len();
                 arena_surfaces.push_str(&yomi[b_start..b_end]);
                 let s_end = arena_surfaces.len();
-                let node_id = nodes.len();
-                nodes.push(Node {
-                    start_char: i,
-                    end_char: j,
-                    lid: 0,
-                    rid: 0,
-                    word_cost: ASCII_RUN_COST,
-                    surface_start: s_start,
-                    surface_end: s_end,
-                    from_dict_entry: None,
-                    min_prefix_cost: i64::MAX / 4,
-                });
-                starting_at[i].push(node_id);
-                ending_at[j].push(node_id);
+
+                let pos_pairs: &[(u16, u16)] = if self.num_pos > (MOZC_POS_NOUN_GENERAL as usize) {
+                    &[
+                        (MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL),
+                        (MOZC_POS_NOUN_SAHEN, MOZC_POS_NOUN_SAHEN),
+                    ]
+                } else {
+                    &[(0, 0)]
+                };
+                for &(lid, rid) in pos_pairs {
+                    let node_id = nodes.len();
+                    nodes.push(Node {
+                        start_char: i,
+                        end_char: j,
+                        lid,
+                        rid,
+                        word_cost: ASCII_RUN_COST,
+                        surface_start: s_start,
+                        surface_end: s_end,
+                        from_dict_entry: None,
+                        min_prefix_cost: i64::MAX / 4,
+                    });
+                    starting_at[i].push(node_id);
+                    ending_at[j].push(node_id);
+                }
                 if j == i + 1 {
                     covered_single_char = true;
                 }

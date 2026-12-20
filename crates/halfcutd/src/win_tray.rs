@@ -79,6 +79,7 @@ const NIIF_NOSOUND: DWORD = 0x0000_0010;
 const MF_STRING: UINT = 0x0000_0000;
 const MF_GRAYED: UINT = 0x0000_0001;
 const MF_DISABLED: UINT = 0x0000_0002;
+const MF_CHECKED: UINT = 0x0000_0008;
 const MF_SEPARATOR: UINT = 0x0000_0800;
 
 const TPM_RIGHTBUTTON: UINT = 0x0002;
@@ -93,6 +94,8 @@ const SHUTDOWN_POLL_INTERVAL_MS: UINT = 150;
 const IDM_RELOAD_MODEL: i32 = 1001;
 const IDM_SAVE_DELTA: i32 = 1002;
 const IDM_RESET_SESSION: i32 = 1003;
+const IDM_TOGGLE_LIVE_CONV: i32 = 1004;
+const IDM_TOGGLE_AUTO_JPEN: i32 = 1005;
 const IDM_EXIT: i32 = 1009;
 
 #[repr(C)]
@@ -530,10 +533,20 @@ impl TrayWindowState {
         let title_line = to_wide_z(&format!("Halfcut Japanese IME v{}", summary.version));
         let model_line = to_wide_z(&summary.menu_model_line());
         let endpoint_line = to_wide_z(&format!("待機: {}", summary.endpoint));
+        let live_conv_line = to_wide_z("ライブ漢字変換 (自動漢字変換) (&L)");
+        let auto_jpen_line = to_wide_z("自動日英認識 (モードレス英語) (&E)");
         let reload_line = to_wide_z("モデル・辞書を再読み込み (&R)");
         let save_line = to_wide_z("ZBT 学習データを保存 (&S)");
         let reset_line = to_wide_z("変換セッション文脈をリセット (&C)");
         let exit_line = to_wide_z("Halfcut デーモンを終了 (&X)");
+
+        let live_flags = MF_STRING
+            | if summary.live_conversion {
+                MF_CHECKED
+            } else {
+                0
+            };
+        let jpen_flags = MF_STRING | if summary.auto_jpen { MF_CHECKED } else { 0 };
 
         unsafe {
             let _ = AppendMenuW(
@@ -553,6 +566,19 @@ impl TrayWindowState {
                 MF_STRING | MF_GRAYED | MF_DISABLED,
                 0,
                 endpoint_line.as_ptr(),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            let _ = AppendMenuW(
+                hmenu,
+                live_flags,
+                IDM_TOGGLE_LIVE_CONV as usize,
+                live_conv_line.as_ptr(),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                jpen_flags,
+                IDM_TOGGLE_AUTO_JPEN as usize,
+                auto_jpen_line.as_ptr(),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
             let _ = AppendMenuW(
@@ -599,6 +625,20 @@ impl TrayWindowState {
         }
 
         match selected_cmd {
+            IDM_TOGGLE_LIVE_CONV => {
+                if let Ok(mut guard) = self.daemon.core.lock() {
+                    let next = !guard.is_live_conversion();
+                    guard.set_live_conversion(next);
+                }
+                self.refresh_tooltip();
+            }
+            IDM_TOGGLE_AUTO_JPEN => {
+                if let Ok(mut guard) = self.daemon.core.lock() {
+                    let next = !guard.is_auto_jpen();
+                    guard.set_auto_jpen(next);
+                }
+                self.refresh_tooltip();
+            }
             IDM_RELOAD_MODEL => {
                 let res = match self.daemon.core.lock() {
                     Ok(mut guard) => guard.reload_default_or_current(),

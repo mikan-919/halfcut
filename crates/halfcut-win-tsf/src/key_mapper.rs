@@ -10,12 +10,20 @@ pub const VK_CAPITAL: u16 = 0x14;
 pub const VK_KANJI: u16 = 0x19;
 pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
+pub const VK_UP: u16 = 0x26;
+pub const VK_DOWN: u16 = 0x28;
 
 pub const VK_0: u16 = 0x30;
 pub const VK_1: u16 = 0x31;
 pub const VK_9: u16 = 0x39;
 pub const VK_A: u16 = 0x41;
 pub const VK_Z: u16 = 0x5A;
+
+pub const VK_F6: u16 = 0x75;
+pub const VK_F7: u16 = 0x76;
+pub const VK_F8: u16 = 0x77;
+pub const VK_F9: u16 = 0x78;
+pub const VK_F10: u16 = 0x79;
 
 pub const VK_OEM_1: u16 = 0xBA; // ';:'
 pub const VK_OEM_PLUS: u16 = 0xBB; // '=+'
@@ -153,18 +161,45 @@ pub fn map_vk_to_key(vk: u16, mods: KeyModifiers, ctx: KeyContext) -> KeyAction 
         }
         VK_SPACE => {
             if ctx.composing {
-                KeyAction::Handle(WireKey::Space)
+                if mods.shift {
+                    KeyAction::Handle(WireKey::ShiftSpace)
+                } else {
+                    KeyAction::Handle(WireKey::Space)
+                }
             } else {
                 KeyAction::PassThrough
             }
         }
         VK_TAB => {
             if ctx.composing {
+                if mods.shift {
+                    KeyAction::Handle(WireKey::ShiftSpace)
+                } else {
+                    KeyAction::Handle(WireKey::Tab)
+                }
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_UP => {
+            if ctx.selecting {
+                KeyAction::Handle(WireKey::ShiftSpace)
+            } else {
+                KeyAction::PassThrough
+            }
+        }
+        VK_DOWN => {
+            if ctx.selecting {
                 KeyAction::Handle(WireKey::Tab)
             } else {
                 KeyAction::PassThrough
             }
         }
+        VK_F6 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F6),
+        VK_F7 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F7),
+        VK_F8 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F8),
+        VK_F9 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F9),
+        VK_F10 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F10),
         VK_RETURN => {
             if ctx.composing {
                 KeyAction::Handle(WireKey::Enter)

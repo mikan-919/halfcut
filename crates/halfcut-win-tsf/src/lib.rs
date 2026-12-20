@@ -15,9 +15,10 @@ pub use composition::{IpcTransport, TextRange, TransportBackend, TsfEditAction, 
 pub use daemon_launcher::{candidate_daemon_paths, resolve_existing_daemon_binary};
 pub use key_mapper::{
     KeyAction, KeyContext, KeyModifiers, VK_0, VK_1, VK_9, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_ESCAPE, VK_KANJI, VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
-    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_Z, is_ime_toggle, map_vk_to_key, map_vk_to_wire_key,
+    VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_KANJI, VK_MENU, VK_OEM_1, VK_OEM_2,
+    VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_Z, is_ime_toggle, map_vk_to_key,
+    map_vk_to_wire_key,
 };
 pub use registry::{
     ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE, GUID_TFCAT_TIP_KEYBOARD,

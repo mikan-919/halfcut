@@ -8,7 +8,10 @@
 
 Conventional Japanese IMEs (and two-stage neural rerankers) rely on a static dictionary + lattice beam search followed by a fixed-window BPE model. Halfcut replaces the entire pipeline with a **single-stage, constant-memory UTF-8 byte-stream neural engine** shared across all applications via a lightweight resident session daemon (`halfcutd`):
 
-1. **Continuous Vowel-Omission & Noise-Tolerant Input**: Type pure consonant skeletons (`nhng` → `日本語`, `rgt` → `ありがとう`), opportunistic vowel shortcuts (`knnchwa` → `こんにちは`, `argto` → `ありがとう`), standard romaji, adjacent-key typos, or inline English/code identifiers in one unified stream without mode toggles.
+1. **Mode-less JP/EN + Flicker-Free Live Kanji Conversion + Shorthand Rescue**:
+   - **Automatic JP/EN Recognition (`自動日英認識`)**: Type inline English words, multi-word English sentences (`I want to go`, `git commit --amend`), URLs, CLI flags, `camelCase`, and mixed Japanese clauses (`kyouhagoogledekensaku` → `今日はgoogleで検索`, `ashitanomeetingwotsuika` → `明日のmeetingを追加`) without toggling `半角/全角`. Pressing `F10` teaches out-of-dictionary identifiers to ZBT episodic memory for future automatic English detection.
+   - **Flicker-Free Live Kanji Conversion (`ライブ変換`)**: Automatically converts Japanese clauses (`>= 2` morae) while typing using an exact-reading Mozc OSS + SCOWL (`HCDICT02`) Viterbi/A* lattice reranked by `Galois-03a` with consonant-tail hold, prefix hysteresis, and `O(1)` per-chunk score caching (`Enter` commits directly; `Esc` steps back to Hiragana; `F6`–`F10` transliterate; toggleable live from the Windows System Tray).
+   - **Isolated Consonant-Shorthand Rescue**: Pure consonant skeletons (`nhng` → `日本語`, `rgt` → `ありがとう`) remain isolated from standard Romaji (`tte` → `って`).
 2. **Galois `Galois-03a` $O(1)$ Causal Architecture**:
    - **8-State RFC-3629 `Utf8Dfa` + Self-Synchronizing Subword Cutter**: Tokenizer-free UTF-8 byte-level decoding (`1..=9 B/word`, `0%` phase drift, `0` `U+FFFD` by construction).
    - **`2-Tier Plan-A` (`ByteWing` × `WordTrunk`)**: Causal 4-order byte Engram + tight local SWA + delayed 128-slot `U-MES-KV` exact copy bridge paired with a weight-tied 4-expert shared-bank `MES-MoE` trunk.

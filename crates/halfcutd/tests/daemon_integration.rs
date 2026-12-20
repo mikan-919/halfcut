@@ -45,11 +45,48 @@ fn run_multi_client_scenario(endpoint: &str) {
             view,
         } => {
             assert!(!pass_through);
-            assert_eq!(committed.as_deref(), Some("しんじゅく"));
+            // With default Live Kanji Conversion active, commits `"新宿"` when `halfcut_mozc.hcdict`
+            // is present, or `"しんじゅく"` when running standalone without a dictionary.
+            assert!(
+                matches!(committed.as_deref(), Some("新宿") | Some("しんじゅく")),
+                "unexpected committed output for shinjuku: {committed:?}"
+            );
             assert!(!view.composing);
         }
         other => panic!("unexpected response: {other:?}"),
     }
+
+    // Verify step-back Escape (`ライブ漢字 -> ひらがな`) and automatic JP/EN sentence Space continuation
+    for ch in "git commit".chars() {
+        let key = if ch == ' ' {
+            WireKey::Space
+        } else {
+            WireKey::Char(ch)
+        };
+        let _ = client1
+            .call(&IpcRequest::HandleKey { client_id: 1, key })
+            .expect("git commit key");
+    }
+    match client1
+        .call(&IpcRequest::HandleKey {
+            client_id: 1,
+            key: WireKey::Enter,
+        })
+        .expect("enter git commit")
+    {
+        IpcResponse::KeyOutcome { committed, .. } => {
+            assert_eq!(committed.as_deref(), Some("git commit"));
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    assert_eq!(
+        client2.call(&IpcRequest::GetImeMode).unwrap(),
+        IpcResponse::ImeMode {
+            live_conversion: true,
+            auto_jpen: true,
+        }
+    );
 
     match client2.call(&IpcRequest::GetStats).unwrap() {
         IpcResponse::Stats {
@@ -59,8 +96,8 @@ fn run_multi_client_scenario(endpoint: &str) {
             ..
         } => {
             assert!(state_bytes > 0);
-            assert_eq!(committed_clauses, 1);
-            assert_eq!(zbt_updates, 1);
+            assert_eq!(committed_clauses, 2);
+            assert_eq!(zbt_updates, 2);
         }
         other => panic!("unexpected stats response: {other:?}"),
     }

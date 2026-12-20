@@ -15,6 +15,8 @@ const REQ_SAVE_DELTA: u8 = 0x08;
 const REQ_SHUTDOWN: u8 = 0x09;
 const REQ_GET_DAEMON_INFO: u8 = 0x0A;
 const REQ_RELOAD_MODEL: u8 = 0x0B;
+const REQ_GET_IME_MODE: u8 = 0x0C;
+const REQ_SET_IME_MODE: u8 = 0x0D;
 
 const RESP_PONG: u8 = 0x81;
 const RESP_KEY_OUTCOME: u8 = 0x82;
@@ -23,6 +25,7 @@ const RESP_STATS: u8 = 0x84;
 const RESP_ACK: u8 = 0x85;
 const RESP_ERROR: u8 = 0x86;
 const RESP_DAEMON_INFO: u8 = 0x87;
+const RESP_IME_MODE: u8 = 0x88;
 
 const KEY_CHAR: u8 = 0x01;
 const KEY_BACKSPACE: u8 = 0x02;
@@ -31,6 +34,12 @@ const KEY_TAB: u8 = 0x04;
 const KEY_ENTER: u8 = 0x05;
 const KEY_ESCAPE: u8 = 0x06;
 const KEY_SELECT: u8 = 0x07;
+const KEY_SHIFT_SPACE: u8 = 0x08;
+const KEY_F6: u8 = 0x09;
+const KEY_F7: u8 = 0x0A;
+const KEY_F8: u8 = 0x0B;
+const KEY_F9: u8 = 0x0C;
+const KEY_F10: u8 = 0x0D;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -81,9 +90,15 @@ fn put_key(out: &mut Vec<u8>, key: WireKey) {
         }
         WireKey::Backspace => put_u8(out, KEY_BACKSPACE),
         WireKey::Space => put_u8(out, KEY_SPACE),
+        WireKey::ShiftSpace => put_u8(out, KEY_SHIFT_SPACE),
         WireKey::Tab => put_u8(out, KEY_TAB),
         WireKey::Enter => put_u8(out, KEY_ENTER),
         WireKey::Escape => put_u8(out, KEY_ESCAPE),
+        WireKey::F6 => put_u8(out, KEY_F6),
+        WireKey::F7 => put_u8(out, KEY_F7),
+        WireKey::F8 => put_u8(out, KEY_F8),
+        WireKey::F9 => put_u8(out, KEY_F9),
+        WireKey::F10 => put_u8(out, KEY_F10),
         WireKey::Select(idx) => {
             put_u8(out, KEY_SELECT);
             put_u8(out, idx);
@@ -194,9 +209,15 @@ impl<'a> Cursor<'a> {
             }
             KEY_BACKSPACE => Ok(WireKey::Backspace),
             KEY_SPACE => Ok(WireKey::Space),
+            KEY_SHIFT_SPACE => Ok(WireKey::ShiftSpace),
             KEY_TAB => Ok(WireKey::Tab),
             KEY_ENTER => Ok(WireKey::Enter),
             KEY_ESCAPE => Ok(WireKey::Escape),
+            KEY_F6 => Ok(WireKey::F6),
+            KEY_F7 => Ok(WireKey::F7),
+            KEY_F8 => Ok(WireKey::F8),
+            KEY_F9 => Ok(WireKey::F9),
+            KEY_F10 => Ok(WireKey::F10),
             KEY_SELECT => Ok(WireKey::Select(self.get_u8()?)),
             other => Err(format!("unknown WireKey tag: {other:#x}")),
         }
@@ -268,6 +289,15 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
             put_u8(&mut out, REQ_RELOAD_MODEL);
             put_opt_str(&mut out, model_path);
         }
+        IpcRequest::GetImeMode => put_u8(&mut out, REQ_GET_IME_MODE),
+        IpcRequest::SetImeMode {
+            live_conversion,
+            auto_jpen,
+        } => {
+            put_u8(&mut out, REQ_SET_IME_MODE);
+            put_bool(&mut out, *live_conversion);
+            put_bool(&mut out, *auto_jpen);
+        }
     }
     out
 }
@@ -301,6 +331,11 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest, String> {
         REQ_GET_DAEMON_INFO => IpcRequest::GetDaemonInfo,
         REQ_RELOAD_MODEL => IpcRequest::ReloadModel {
             model_path: cur.get_opt_str()?,
+        },
+        REQ_GET_IME_MODE => IpcRequest::GetImeMode,
+        REQ_SET_IME_MODE => IpcRequest::SetImeMode {
+            live_conversion: cur.get_bool()?,
+            auto_jpen: cur.get_bool()?,
         },
         other => return Err(format!("unknown IpcRequest tag: {other:#x}")),
     };
@@ -356,6 +391,14 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             put_u64(&mut out, *committed_clauses);
             put_u64(&mut out, *zbt_updates);
         }
+        IpcResponse::ImeMode {
+            live_conversion,
+            auto_jpen,
+        } => {
+            put_u8(&mut out, RESP_IME_MODE);
+            put_bool(&mut out, *live_conversion);
+            put_bool(&mut out, *auto_jpen);
+        }
         IpcResponse::Ack => put_u8(&mut out, RESP_ACK),
         IpcResponse::Error(msg) => {
             put_u8(&mut out, RESP_ERROR);
@@ -390,6 +433,10 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse, String> {
             state_bytes: cur.get_u64()?,
             committed_clauses: cur.get_u64()?,
             zbt_updates: cur.get_u64()?,
+        },
+        RESP_IME_MODE => IpcResponse::ImeMode {
+            live_conversion: cur.get_bool()?,
+            auto_jpen: cur.get_bool()?,
         },
         RESP_ACK => IpcResponse::Ack,
         RESP_ERROR => IpcResponse::Error(cur.get_str()?),

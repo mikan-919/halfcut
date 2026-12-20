@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 //! Halfcut IME session state machine:
-//! - Deterministic zero-latency Romaji-to-Hiragana composing preview (`tte` -> `って`)
-//! - Exact-reading Mozc OSS dictionary Viterbi + Backward A* lattice conversion (0% hallucination)
-//! - `Galois-03a` O(1)-memory neural context reranking & ZBT online user vocabulary plasticity
+//! - Mode-less automatic Japanese/English recognition (`自動日英認識`: `今日はgoogleで検索`, `I want to go`)
+//! - Flicker-free Live Kanji Conversion (`ライブ変換`: `>= 2` morae, consonant-tail hold, prefix hysteresis,
+//!   and `O(1)` per-chunk `Galois-03a` neural score caching)
+//! - Exact-reading Mozc OSS + SCOWL (`HCDICT02`) Viterbi + Backward A* lattice (0% hallucination)
+//! - `F6`..`F10` transliteration, `Shift+Space` reverse/force conversion, step-back `Escape`, & ZBT learning
 //! - Isolated consonant-shorthand rescue (`nhng` -> `日本語`, `rgt` -> `ありがとう`)
 
+pub mod jpen_segmenter;
 pub mod lattice;
 pub mod romaji_fallback;
 
@@ -13,6 +16,7 @@ use std::sync::Arc;
 
 use halfcut_engine::{ConvertOptions, HalfcutEngine};
 
+use crate::jpen_segmenter::{LearnedLangPref, SegmentedInput, segment_mixed_input};
 use crate::lattice::{LatticePath, MozcLatticeDict};
 
 pub const MAX_PREEDIT_BYTES: usize = 192;
@@ -21,18 +25,26 @@ const FALLBACK_CONFIDENCE_FLOOR_PER_BYTE: f32 = -2.80;
 const MOZC_COST_PER_NAT: f32 = 650.0;
 const NEURAL_RERANK_WEIGHT: f32 = 0.72;
 const KANJI_BYTE_ENTROPY_COMPENSATION_NATS: f32 = 1.05;
+const PREFIX_HYSTERESIS_BONUS_NATS: f32 = 0.35;
 const MAX_NEURAL_RERANK_PATHS: usize = 6;
 const MAX_CHUNK_READING_CHARS: usize = 10;
 const CHUNK_AMBIGUITY_COST_WINDOW: i64 = 1_800;
+const MAX_CHUNK_SCORE_CACHE_ENTRIES: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyInput {
     Char(char),
     Backspace,
     Space,
+    ShiftSpace,
     Tab,
     Enter,
     Escape,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
     CandidateIndex(usize),
 }
 
@@ -64,11 +76,20 @@ pub struct ImeSession {
     engine: HalfcutEngine,
     dict: Option<Arc<MozcLatticeDict>>,
     opts: ConvertOptions,
+    live_conversion: bool,
+    auto_jpen: bool,
     phase: ImePhase,
     raw_preedit: String,
     display_preedit: String,
     candidates: Vec<String>,
     selected_idx: usize,
+    hiragana_locked: bool,
+    ends_with_english: bool,
+    is_all_english: bool,
+    last_stable_prefix: String,
+    last_stable_surface: String,
+    last_live_segments: Vec<(String, String)>,
+    chunk_score_cache: Vec<(String, Vec<(String, f32)>)>,
 }
 
 impl ImeSession {
@@ -93,11 +114,20 @@ impl ImeSession {
             engine,
             dict,
             opts,
+            live_conversion: true,
+            auto_jpen: true,
             phase: ImePhase::Idle,
             raw_preedit: String::new(),
             display_preedit: String::new(),
             candidates: Vec::new(),
             selected_idx: 0,
+            hiragana_locked: false,
+            ends_with_english: false,
+            is_all_english: false,
+            last_stable_prefix: String::new(),
+            last_stable_surface: String::new(),
+            last_live_segments: Vec::new(),
+            chunk_score_cache: Vec::new(),
         }
     }
 
@@ -107,6 +137,33 @@ impl ImeSession {
 
     pub fn set_dictionary(&mut self, dict: Option<Arc<MozcLatticeDict>>) {
         self.dict = dict;
+        self.invalidate_caches();
+    }
+
+    pub const fn is_live_conversion(&self) -> bool {
+        self.live_conversion
+    }
+
+    pub fn set_live_conversion(&mut self, enabled: bool) {
+        self.live_conversion = enabled;
+        self.last_stable_prefix.clear();
+        self.last_stable_surface.clear();
+        if self.phase == ImePhase::Composing {
+            self.update_composing_preview();
+        }
+    }
+
+    pub const fn is_auto_jpen(&self) -> bool {
+        self.auto_jpen
+    }
+
+    pub fn set_auto_jpen(&mut self, enabled: bool) {
+        self.auto_jpen = enabled;
+        self.last_stable_prefix.clear();
+        self.last_stable_surface.clear();
+        if self.phase == ImePhase::Composing {
+            self.update_composing_preview();
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyInput) -> ImeOutcome {
@@ -119,7 +176,7 @@ impl ImeSession {
 
     pub fn convert_once(&mut self, raw_keys: &str, top_k: usize) -> Vec<String> {
         let k = top_k.max(1);
-        let mut out = self.compute_ranked_candidates(raw_keys, k);
+        let mut out = self.compute_ranked_candidates(raw_keys, k, false);
         out.truncate(k);
         out
     }
@@ -145,6 +202,7 @@ impl ImeSession {
 
     pub fn reset_all(&mut self) {
         self.clear_preedit_state();
+        self.invalidate_caches();
         self.engine.reset_session();
     }
 
@@ -153,7 +211,15 @@ impl ImeSession {
     }
 
     pub fn engine_mut(&mut self) -> &mut HalfcutEngine {
+        self.invalidate_caches();
         &mut self.engine
+    }
+
+    fn invalidate_caches(&mut self) {
+        self.chunk_score_cache.clear();
+        self.last_stable_prefix.clear();
+        self.last_stable_surface.clear();
+        self.last_live_segments.clear();
     }
 
     fn handle_idle(&mut self, key: KeyInput) -> ImeOutcome {
@@ -172,9 +238,10 @@ impl ImeSession {
         match key {
             KeyInput::Char(c) if is_printable_ascii(c) => {
                 if self.raw_preedit.len() + c.len_utf8() > MAX_PREEDIT_BYTES {
-                    // Auto-commit current composing clause via conversion before starting overflow
-                    self.populate_selecting_candidates();
-                    let committed = self.commit_current_selection();
+                    let committed = self.resolve_composing_commit_text();
+                    let raw = self.raw_preedit.clone();
+                    self.commit_to_engine(&raw, &committed);
+                    self.clear_preedit_state();
                     self.phase = ImePhase::Composing;
                     self.raw_preedit.push(c);
                     self.update_composing_preview();
@@ -188,15 +255,32 @@ impl ImeSession {
                     ImeOutcome::Updated(self.view())
                 }
             }
+            KeyInput::Char(' ') => self.handle_composing(KeyInput::Space),
             KeyInput::Char(_) => ImeOutcome::PassThrough,
-            KeyInput::Space | KeyInput::Tab => {
-                // First Space/Tab press transitions from Composing (Hiragana preview) to
-                // Selecting at `selected_idx = 0` (#1 best conversion!).
-                self.phase = ImePhase::Selecting;
-                self.populate_selecting_candidates();
-                self.selected_idx = 0;
-                self.sync_display_preedit();
-                ImeOutcome::Updated(self.view())
+            KeyInput::Space => {
+                // Mode-less English continuation: when the trailing span is an English word or
+                // phrase (`I`, `git`, `I want`), `Space` appends `' '` directly so English
+                // sentences can be typed naturally without toggling IME mode!
+                if self.auto_jpen && self.ends_with_english {
+                    if self.raw_preedit.len() + 1 > MAX_PREEDIT_BYTES {
+                        let committed = self.resolve_composing_commit_text();
+                        let raw = self.raw_preedit.clone();
+                        self.commit_to_engine(&raw, &committed);
+                        self.clear_preedit_state();
+                        return ImeOutcome::Committed {
+                            text: committed,
+                            view: self.view(),
+                        };
+                    }
+                    self.raw_preedit.push(' ');
+                    self.update_composing_preview();
+                    return ImeOutcome::Updated(self.view());
+                }
+                self.enter_selecting_at_first()
+            }
+            KeyInput::ShiftSpace | KeyInput::Tab => self.enter_selecting_at_first(),
+            KeyInput::F6 | KeyInput::F7 | KeyInput::F8 | KeyInput::F9 | KeyInput::F10 => {
+                self.apply_transliteration_key(key)
             }
             KeyInput::CandidateIndex(idx) => {
                 self.populate_selecting_candidates();
@@ -212,10 +296,7 @@ impl ImeSession {
                 ImeOutcome::Updated(self.view())
             }
             KeyInput::Enter => {
-                // Standard Japanese IME semantics: pressing Enter directly during Composing
-                // commits the displayed Hiragana preedit (`tte` + Enter -> `って`,
-                // `imasen` + Enter -> `いません` / `いませn` -> resolve trailing 'n' cleanly!).
-                let chosen = romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit);
+                let chosen = self.resolve_composing_commit_text();
                 let raw = self.raw_preedit.clone();
                 self.commit_to_engine(&raw, &chosen);
                 self.clear_preedit_state();
@@ -225,8 +306,18 @@ impl ImeSession {
                 }
             }
             KeyInput::Escape => {
-                self.clear_preedit_state();
-                ImeOutcome::Cancelled(self.view())
+                // Step-back Escape: if Live Conversion currently displays Kanji differing from
+                // the underlying Hiragana reading, 1st Escape steps back to Hiragana lock;
+                // 2nd Escape cancels composition to Idle.
+                let seg = self.segment_current_preedit();
+                if !self.hiragana_locked && self.display_preedit != seg.mixed_yomi_live {
+                    self.hiragana_locked = true;
+                    self.update_composing_preview();
+                    ImeOutcome::Updated(self.view())
+                } else {
+                    self.clear_preedit_state();
+                    ImeOutcome::Cancelled(self.view())
+                }
             }
         }
     }
@@ -251,6 +342,17 @@ impl ImeSession {
                 self.sync_display_preedit();
                 ImeOutcome::Updated(self.view())
             }
+            KeyInput::ShiftSpace => {
+                if !self.candidates.is_empty() {
+                    self.selected_idx =
+                        (self.selected_idx + self.candidates.len() - 1) % self.candidates.len();
+                }
+                self.sync_display_preedit();
+                ImeOutcome::Updated(self.view())
+            }
+            KeyInput::F6 | KeyInput::F7 | KeyInput::F8 | KeyInput::F9 | KeyInput::F10 => {
+                self.apply_transliteration_key(key)
+            }
             KeyInput::CandidateIndex(idx) => self.commit_candidate_at(idx),
             KeyInput::Backspace => {
                 self.phase = ImePhase::Composing;
@@ -265,12 +367,99 @@ impl ImeSession {
                 }
             }
             KeyInput::Escape => {
-                // First Escape from Selecting returns to Hiragana Composing without losing typed keys!
+                // First Escape from Selecting returns to Hiragana-locked Composing without losing typed keys!
                 self.phase = ImePhase::Composing;
+                self.hiragana_locked = true;
                 self.update_composing_preview();
                 ImeOutcome::Updated(self.view())
             }
         }
+    }
+
+    fn enter_selecting_at_first(&mut self) -> ImeOutcome {
+        self.phase = ImePhase::Selecting;
+        self.populate_selecting_candidates();
+        self.selected_idx = 0;
+        self.sync_display_preedit();
+        ImeOutcome::Updated(self.view())
+    }
+
+    fn apply_transliteration_key(&mut self, key: KeyInput) -> ImeOutcome {
+        if self.raw_preedit.is_empty() {
+            return ImeOutcome::PassThrough;
+        }
+        let full_hira = romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit);
+        let target = match key {
+            KeyInput::F6 => {
+                self.hiragana_locked = true;
+                full_hira
+            }
+            KeyInput::F7 => jpen_segmenter::to_fullwidth_katakana(&full_hira),
+            KeyInput::F8 => jpen_segmenter::to_halfwidth_katakana(&full_hira),
+            KeyInput::F9 => jpen_segmenter::to_fullwidth_ascii(&self.raw_preedit),
+            KeyInput::F10 => self.raw_preedit.clone(),
+            _ => return ImeOutcome::Updated(self.view()),
+        };
+
+        self.phase = ImePhase::Selecting;
+        self.populate_selecting_candidates();
+        if let Some(existing_pos) = self.candidates.iter().position(|c| *c == target) {
+            self.selected_idx = existing_pos;
+        } else {
+            self.candidates.insert(0, target);
+            self.selected_idx = 0;
+        }
+        self.sync_display_preedit();
+        ImeOutcome::Updated(self.view())
+    }
+
+    fn lookup_zbt_lang_pref(&self, lower_word: &str) -> Option<LearnedLangPref> {
+        let hits = self.engine.lookup_episodic(lower_word.as_bytes());
+        let (top_surface, _) = hits.first()?;
+        if top_surface.eq_ignore_ascii_case(lower_word) {
+            Some(LearnedLangPref::English)
+        } else if !top_surface.is_ascii() {
+            Some(LearnedLangPref::Japanese)
+        } else {
+            None
+        }
+    }
+
+    fn segment_current_preedit(&self) -> SegmentedInput {
+        self.segment_raw(&self.raw_preedit)
+    }
+
+    fn segment_raw(&self, raw: &str) -> SegmentedInput {
+        let dict_ref = self.dict.as_deref();
+        segment_mixed_input(raw, dict_ref, self.auto_jpen, |w| {
+            self.lookup_zbt_lang_pref(w)
+        })
+    }
+
+    fn resolve_composing_commit_text(&mut self) -> String {
+        let seg = self.segment_current_preedit();
+        if seg.is_all_english {
+            return self.raw_preedit.clone();
+        }
+        if !self.live_conversion || self.hiragana_locked || self.dict.is_none() {
+            return seg.mixed_yomi_convert;
+        }
+        let convert_morae = jpen_segmenter::count_japanese_morae(&seg.mixed_yomi_convert);
+        if convert_morae < 2 {
+            return seg.mixed_yomi_convert;
+        }
+        // WYSIWYG guarantee: if there was no unfinished trailing consonant, commit the exact
+        // live-converted surface already displayed on screen!
+        if seg.pending_romaji_tail.is_empty() && !self.display_preedit.is_empty() {
+            return self.display_preedit.clone();
+        }
+        // If typing ended on a trailing lone `'n'` (`imasen` -> `いません`, `nihon` -> `日本`),
+        // evaluate one final reading-guarded pass with `'n'` resolved to `'ん'`.
+        let raw = self.raw_preedit.clone();
+        self.compute_ranked_candidates(&raw, 1, true)
+            .into_iter()
+            .next()
+            .unwrap_or(seg.mixed_yomi_convert)
     }
 
     fn update_composing_preview(&mut self) {
@@ -278,13 +467,114 @@ impl ImeSession {
             self.display_preedit.clear();
             self.candidates.clear();
             self.selected_idx = 0;
+            self.ends_with_english = false;
+            self.is_all_english = false;
             return;
         }
-        let hira = romaji_fallback::romaji_to_hiragana_best_effort(&self.raw_preedit);
-        self.display_preedit.clone_from(&hira);
+
+        let seg = self.segment_current_preedit();
+        self.ends_with_english = seg.ends_with_english;
+        self.is_all_english = seg.is_all_english;
+
+        // Pure English / URL / CLI flag span: zero-latency exact ASCII preview.
+        if seg.is_all_english {
+            self.display_preedit.clone_from(&self.raw_preedit);
+            self.candidates.clear();
+            push_unique(&mut self.candidates, self.raw_preedit.clone());
+            self.selected_idx = 0;
+            return;
+        }
+
+        // Classic mode, Esc Hiragana-lock, no reading-guarded dictionary, or `< 2` Japanese morae
+        // (`あ`, `きょ`, `えー`, `ん？`): display clean Hiragana + preserved English without Kanji flash!
+        if !self.live_conversion
+            || self.hiragana_locked
+            || self.dict.is_none()
+            || seg.japanese_mora_count < 2
+        {
+            self.display_preedit.clone_from(&seg.mixed_yomi_live);
+            self.candidates.clear();
+            push_unique(&mut self.candidates, seg.mixed_yomi_live);
+            self.selected_idx = 0;
+            return;
+        }
+
+        // Fast `O(1)` consonant-keystroke reuse: while the user is mid-syllable (`pending_romaji_tail`
+        // like `"k"`, `"sh"`, `"t"`, `"n"`), reuse `last_stable_surface` and append the pending tail!
+        if !seg.stable_convert_prefix.is_empty()
+            && seg.stable_convert_prefix == self.last_stable_prefix
+            && !self.last_stable_surface.is_empty()
+        {
+            self.display_preedit =
+                format!("{}{}", self.last_stable_surface, seg.pending_romaji_tail);
+            self.candidates.clear();
+            push_unique(&mut self.candidates, self.display_preedit.clone());
+            self.selected_idx = 0;
+            return;
+        }
+
+        // Evaluate reading-guarded Live Kanji Conversion on `seg.stable_convert_prefix`
+        let live_surface = self.compute_live_surface_for_prefix(&seg);
+        self.last_stable_prefix = seg.stable_convert_prefix;
+        self.last_stable_surface.clone_from(&live_surface);
+        self.display_preedit = format!("{live_surface}{}", seg.pending_romaji_tail);
         self.candidates.clear();
-        push_unique(&mut self.candidates, hira);
+        push_unique(&mut self.candidates, self.display_preedit.clone());
         self.selected_idx = 0;
+    }
+
+    fn compute_live_surface_for_prefix(&mut self, seg: &SegmentedInput) -> String {
+        let stable_yomi = &seg.stable_convert_prefix;
+        if stable_yomi.is_empty() {
+            return String::new();
+        }
+
+        // 1. User ZBT episodic exact match takes top priority (protects user vocabulary from neural override!)
+        if seg.pending_romaji_tail.is_empty()
+            && let Some((ep_text, _)) = self
+                .engine
+                .lookup_episodic(self.raw_preedit.as_bytes())
+                .into_iter()
+                .next()
+        {
+            return ep_text;
+        }
+        if let Some((ep_text, _)) = self
+            .engine
+            .lookup_episodic(stable_yomi.as_bytes())
+            .into_iter()
+            .next()
+        {
+            return ep_text;
+        }
+
+        // 2. Exact-reading Mozc Lattice + cached Galois-03a reranking with prefix hysteresis
+        let Some(dict) = self.dict.clone() else {
+            return stable_yomi.clone();
+        };
+        let yomi_chars = stable_yomi.chars().count();
+        let nbest_count = if yomi_chars <= 11 {
+            MAX_NEURAL_RERANK_PATHS
+        } else {
+            3
+        };
+        let lattice_paths = dict.convert_nbest(stable_yomi, nbest_count);
+        if lattice_paths.is_empty() {
+            return stable_yomi.clone();
+        }
+        let rom_for_prefix = if seg.pending_romaji_tail.is_empty() {
+            self.raw_preedit.clone()
+        } else {
+            let cut = self
+                .raw_preedit
+                .len()
+                .saturating_sub(seg.pending_romaji_tail.len());
+            self.raw_preedit[..cut].to_string()
+        };
+        self.rerank_lattice_with_galois(&dict, &rom_for_prefix, stable_yomi, &lattice_paths, true)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| stable_yomi.clone())
     }
 
     fn populate_selecting_candidates(&mut self) {
@@ -296,7 +586,7 @@ impl ImeSession {
         }
         let raw = self.raw_preedit.clone();
         let top_k = self.opts.top_k.max(6);
-        self.candidates = self.compute_ranked_candidates(&raw, top_k);
+        self.candidates = self.compute_ranked_candidates(&raw, top_k, false);
         if !self.candidates.is_empty() {
             self.selected_idx = self.selected_idx.min(self.candidates.len() - 1);
         } else {
@@ -305,6 +595,7 @@ impl ImeSession {
     }
 
     fn commit_to_engine(&mut self, raw_keys: &str, chosen: &str) {
+        self.invalidate_caches();
         // Keep ZBT updates inside Galois-03a's in-distribution clause window (`<= 64` bytes).
         if raw_keys.len() <= 64 && chosen.len() <= 128 {
             self.engine.commit_clause(raw_keys.as_bytes(), chosen);
@@ -330,7 +621,7 @@ impl ImeSession {
             .candidates
             .get(self.selected_idx)
             .cloned()
-            .unwrap_or_else(|| romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit));
+            .unwrap_or_else(|| self.resolve_composing_commit_text());
         let raw = self.raw_preedit.clone();
         self.commit_to_engine(&raw, &chosen);
         self.clear_preedit_state();
@@ -343,6 +634,12 @@ impl ImeSession {
         self.display_preedit.clear();
         self.candidates.clear();
         self.selected_idx = 0;
+        self.hiragana_locked = false;
+        self.ends_with_english = false;
+        self.is_all_english = false;
+        self.last_stable_prefix.clear();
+        self.last_stable_surface.clear();
+        self.last_live_segments.clear();
     }
 
     fn sync_display_preedit(&mut self) {
@@ -353,13 +650,18 @@ impl ImeSession {
             .unwrap_or_else(|| self.raw_preedit.clone());
     }
 
-    fn compute_ranked_candidates(&mut self, raw_preedit: &str, top_k: usize) -> Vec<String> {
-        let yomi = romaji_fallback::romaji_to_hiragana_for_convert(raw_preedit);
-        let kata = romaji_fallback::hiragana_to_katakana(&yomi);
-        let shorthand_mode = romaji_fallback::is_pure_consonant_skeleton(raw_preedit)
-            || romaji_fallback::has_unparsed_lowercase_consonants(raw_preedit, &yomi);
+    fn compute_ranked_candidates(
+        &mut self,
+        raw_preedit: &str,
+        top_k: usize,
+        apply_hysteresis: bool,
+    ) -> Vec<String> {
+        let seg = self.segment_raw(raw_preedit);
+        let yomi = seg.mixed_yomi_convert;
+        let full_pure_hira = romaji_fallback::romaji_to_hiragana_for_convert(raw_preedit);
+        let kata = romaji_fallback::hiragana_to_katakana(&full_pure_hira);
 
-        let mut deduped: Vec<String> = Vec::with_capacity(top_k + 4);
+        let mut deduped: Vec<String> = Vec::with_capacity(top_k + 5);
 
         // 1. User ZBT Episodic Fast Memory exact matches always take top priority!
         for (ep_text, _hits) in self.engine.lookup_episodic(raw_preedit.as_bytes()) {
@@ -371,9 +673,43 @@ impl ImeSession {
             }
         }
 
-        // 2. Shorthand / vowel-omission neural rescue (`nhng` -> `日本語`, `rgt` -> `ありがとう`)
-        //    ONLY when input contains unparsed consonant skeletons — NEVER interferes with
-        //    standard Romaji like `tte` -> `って` or `tanniseidogawarui` -> `単に精度が悪い`!
+        // 2. Pure English / URL / CLI flag / spaced English sentence:
+        //    Rank exact typed ASCII #1, Titlecase/UPPER variants if single word, plus Hiragana/Katakana
+        //    transliterations when forced via `Shift+Space` / `Tab`!
+        if seg.is_all_english {
+            push_unique(&mut deduped, raw_preedit.to_string());
+            if !raw_preedit.contains(' ') && raw_preedit.chars().all(|c| c.is_ascii_alphabetic()) {
+                if let Some(canonical) = canonical_brand_casing(raw_preedit) {
+                    push_unique(&mut deduped, canonical.to_string());
+                } else {
+                    let mut chars = raw_preedit.chars();
+                    if let Some(first) = chars.next() {
+                        let title = format!(
+                            "{}{}",
+                            first.to_ascii_uppercase(),
+                            chars.as_str().to_ascii_lowercase()
+                        );
+                        push_unique(&mut deduped, title);
+                    }
+                }
+            }
+            if !full_pure_hira.chars().any(|c| c.is_ascii_alphabetic()) {
+                push_unique(&mut deduped, full_pure_hira);
+                push_unique(&mut deduped, kata);
+            }
+            return deduped;
+        }
+
+        // 3. Shorthand / vowel-omission neural rescue (`nhng` -> `日本語`, `rgt` -> `ありがとう`)
+        //    ONLY when no English spans were detected AND Japanese yomi still has unparsed lowercase consonants!
+        let has_english_span = seg
+            .spans
+            .iter()
+            .any(|s| matches!(s, jpen_segmenter::JpEnSpan::English { .. }));
+        let shorthand_mode = !has_english_span
+            && (romaji_fallback::is_pure_consonant_skeleton(raw_preedit)
+                || romaji_fallback::has_unparsed_lowercase_consonants(raw_preedit, &yomi));
+
         if shorthand_mode {
             let rescue_opts = ConvertOptions {
                 top_k: top_k.max(4),
@@ -410,7 +746,7 @@ impl ImeSession {
             return deduped;
         }
 
-        // 3. Exact-Reading Mozc OSS Viterbi Lattice + Galois-03a O(1) Neural Context Reranker!
+        // 4. Exact-Reading Mozc OSS Viterbi Lattice + Galois-03a O(1) Neural Context Reranker!
         if let Some(dict) = self.dict.clone() {
             let yomi_chars = yomi.chars().count();
             let nbest_count = if yomi_chars <= 11 && raw_preedit.len() <= 26 {
@@ -420,8 +756,13 @@ impl ImeSession {
             };
             let lattice_paths = dict.convert_nbest(&yomi, nbest_count);
             if !lattice_paths.is_empty() {
-                let reranked =
-                    self.rerank_lattice_with_galois(&dict, raw_preedit, &yomi, &lattice_paths);
+                let reranked = self.rerank_lattice_with_galois(
+                    &dict,
+                    raw_preedit,
+                    &yomi,
+                    &lattice_paths,
+                    apply_hysteresis,
+                );
                 for text in reranked {
                     push_unique(&mut deduped, text);
                 }
@@ -445,27 +786,52 @@ impl ImeSession {
             }
         }
 
-        // 4. Deterministic Hiragana, Katakana, and Raw ASCII fallbacks
+        // 5. Deterministic Hiragana (mixed & pure), Katakana, and Raw ASCII fallbacks
         push_unique(&mut deduped, yomi);
+        if full_pure_hira != raw_preedit {
+            push_unique(&mut deduped, full_pure_hira);
+        }
         push_unique(&mut deduped, kata);
         push_unique(&mut deduped, raw_preedit.to_string());
         deduped
     }
 
-    /// Reranks exact-reading Mozc lattice N-best paths using `Galois-03a` neural log-likelihood.
-    ///
-    /// - Short clauses (`<= 11` reading chars): scores all top N-best candidates in a single
-    ///   shared-prefix `score_candidates_shared_prefix` pass (`< 5 ms`).
-    /// - Multi-clause sentences (`> 11` reading chars): decomposes the 1-best grammatical Viterbi
-    ///   segmentation into `<= 10`-char reading chunks and reranks each ambiguous chunk
-    ///   independently with `score_candidates_shared_prefix`, assembling the per-clause contextual
-    ///   optimum in `O(M)` linear time instead of `O(2^M)` global combinations (`< 25 ms`).
+    fn score_candidates_cached(&mut self, rom_key: &str, targets: &[String]) -> Vec<f32> {
+        if let Some((_, cached_pairs)) = self.chunk_score_cache.iter().find(|(k, _)| k == rom_key)
+            && cached_pairs.len() == targets.len()
+            && cached_pairs
+                .iter()
+                .zip(targets.iter())
+                .all(|((cs, _), t)| cs == t)
+        {
+            return cached_pairs.iter().map(|(_, s)| *s).collect();
+        }
+
+        let scores = self
+            .engine
+            .score_candidates_shared_prefix(rom_key.as_bytes(), targets);
+        if self.chunk_score_cache.len() >= MAX_CHUNK_SCORE_CACHE_ENTRIES {
+            self.chunk_score_cache.remove(0);
+        }
+        let pairs: Vec<(String, f32)> = targets
+            .iter()
+            .cloned()
+            .zip(scores.iter().copied())
+            .collect();
+        self.chunk_score_cache.push((rom_key.to_string(), pairs));
+        scores
+    }
+
+    /// Reranks exact-reading Mozc lattice N-best paths using `Galois-03a` neural log-likelihood,
+    /// per-chunk LRU score caching (`< 3 ms` incremental live updates on long sentences), and
+    /// prefix hysteresis (`+0.35` nats stability bonus on non-final chunks during Live Conversion).
     fn rerank_lattice_with_galois(
-        &self,
+        &mut self,
         dict: &MozcLatticeDict,
         raw_preedit: &str,
         yomi: &str,
         paths: &[LatticePath],
+        apply_hysteresis: bool,
     ) -> Vec<String> {
         if paths.is_empty() {
             return Vec::new();
@@ -474,6 +840,9 @@ impl ImeSession {
         let yomi_chars = yomi.chars().count();
         if yomi_chars <= 11 && raw_preedit.len() <= 26 {
             if paths.len() == 1 {
+                if apply_hysteresis {
+                    self.last_live_segments = vec![(yomi.to_string(), paths[0].surface.clone())];
+                }
                 return vec![paths[0].surface.clone()];
             }
             let eval_count = paths.len().min(MAX_NEURAL_RERANK_PATHS);
@@ -481,9 +850,7 @@ impl ImeSession {
                 .iter()
                 .map(|p| p.surface.clone())
                 .collect();
-            let raw_scores = self
-                .engine
-                .score_candidates_shared_prefix(raw_preedit.as_bytes(), &targets);
+            let raw_scores = self.score_candidates_cached(raw_preedit, &targets);
             let adj_scores: Vec<f32> = raw_scores
                 .into_iter()
                 .zip(targets.iter())
@@ -505,19 +872,32 @@ impl ImeSession {
             }
             scored_indices
                 .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            return scored_indices
+            let ordered: Vec<String> = scored_indices
                 .into_iter()
                 .map(|(idx, _)| paths[idx].surface.clone())
                 .collect();
+            if apply_hysteresis && let Some(top) = ordered.first() {
+                self.last_live_segments = vec![(yomi.to_string(), top.clone())];
+            }
+            return ordered;
         }
 
-        // Factorized per-chunk reranking for long multi-clause inputs (`O(M)` chunks)
+        // Factorized per-chunk reranking for long multi-clause inputs (`O(M)` chunks, cached!)
         let base_chunks = group_segments_into_chunks(&paths[0].segments, MAX_CHUNK_READING_CHARS);
-        let mut winning_chunks: Vec<String> = Vec::with_capacity(base_chunks.len());
-        // (chunk_idx, runner_up_surface, score_gap)
+        let num_chunks = base_chunks.len();
+        let prev_segments = self.last_live_segments.clone();
+        let mut new_live_segments: Vec<(String, String)> = Vec::with_capacity(num_chunks);
+        let mut winning_chunks: Vec<String> = Vec::with_capacity(num_chunks);
         let mut runner_ups: Vec<(usize, String, f32)> = Vec::new();
 
         for (c_idx, (c_yomi, c_default_surf)) in base_chunks.iter().enumerate() {
+            // Pure ASCII chunk (e.g. inline English `"google"`, `"meeting"`) needs zero neural scoring!
+            if c_yomi.is_ascii() {
+                new_live_segments.push((c_yomi.clone(), c_default_surf.clone()));
+                winning_chunks.push(c_default_surf.clone());
+                continue;
+            }
+
             let local_paths = dict.convert_nbest(c_yomi, 4);
             let best_cost = local_paths.first().map_or(0, |p| p.total_cost);
             let contenders: Vec<&LatticePath> = local_paths
@@ -527,19 +907,17 @@ impl ImeSession {
                 .collect();
 
             if contenders.len() <= 1 {
-                winning_chunks.push(
-                    contenders
-                        .first()
-                        .map_or_else(|| c_default_surf.clone(), |p| p.surface.clone()),
-                );
+                let chosen = contenders
+                    .first()
+                    .map_or_else(|| c_default_surf.clone(), |p| p.surface.clone());
+                new_live_segments.push((c_yomi.clone(), chosen.clone()));
+                winning_chunks.push(chosen);
                 continue;
             }
 
             let c_rom = romaji_fallback::hiragana_to_canonical_romaji(c_yomi);
             let targets: Vec<String> = contenders.iter().map(|p| p.surface.clone()).collect();
-            let raw_scores = self
-                .engine
-                .score_candidates_shared_prefix(c_rom.as_bytes(), &targets);
+            let raw_scores = self.score_candidates_cached(&c_rom, &targets);
             let adj_scores: Vec<f32> = raw_scores
                 .into_iter()
                 .zip(targets.iter())
@@ -548,6 +926,16 @@ impl ImeSession {
                 })
                 .collect();
             let max_adj = adj_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+            let is_non_final_chunk = c_idx + 1 < num_chunks;
+            let prev_displayed = if apply_hysteresis && is_non_final_chunk {
+                prev_segments
+                    .get(c_idx)
+                    .filter(|(py, _)| py == c_yomi)
+                    .map(|(_, ps)| ps.as_str())
+            } else {
+                None
+            };
 
             let mut ranked_local: Vec<(usize, f32)> = contenders
                 .iter()
@@ -559,14 +947,21 @@ impl ImeSession {
                     } else {
                         0.0
                     };
-                    (i, mozc_nats + n_bonus)
+                    let hyst_bonus = if prev_displayed == Some(p.surface.as_str()) {
+                        PREFIX_HYSTERESIS_BONUS_NATS
+                    } else {
+                        0.0
+                    };
+                    (i, mozc_nats + n_bonus + hyst_bonus)
                 })
                 .collect();
             ranked_local.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
             let win_i = ranked_local[0].0;
             let win_score = ranked_local[0].1;
-            winning_chunks.push(contenders[win_i].surface.clone());
+            let win_surf = contenders[win_i].surface.clone();
+            new_live_segments.push((c_yomi.clone(), win_surf.clone()));
+            winning_chunks.push(win_surf);
 
             if let Some(&(second_i, second_score)) = ranked_local.get(1) {
                 runner_ups.push((
@@ -577,10 +972,13 @@ impl ImeSession {
             }
         }
 
+        if apply_hysteresis {
+            self.last_live_segments = new_live_segments;
+        }
+
         let mut out: Vec<String> = Vec::with_capacity(paths.len() + runner_ups.len() + 1);
         push_unique(&mut out, winning_chunks.concat());
 
-        // Single-clause runner-up variations ordered from closest contest to widest
         runner_ups.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
         for (c_idx, alt_surf, _) in runner_ups {
             let mut variant = winning_chunks.clone();
@@ -595,6 +993,34 @@ impl ImeSession {
     }
 }
 
+fn canonical_brand_casing(raw_lower: &str) -> Option<&'static str> {
+    match raw_lower.to_ascii_lowercase().as_str() {
+        "github" => Some("GitHub"),
+        "gitlab" => Some("GitLab"),
+        "google" => Some("Google"),
+        "youtube" => Some("YouTube"),
+        "chatgpt" => Some("ChatGPT"),
+        "openai" => Some("OpenAI"),
+        "claude" => Some("Claude"),
+        "gemini" => Some("Gemini"),
+        "windows" => Some("Windows"),
+        "macos" => Some("macOS"),
+        "linux" => Some("Linux"),
+        "nixos" => Some("NixOS"),
+        "iphone" => Some("iPhone"),
+        "ipad" => Some("iPad"),
+        "vscode" => Some("VSCode"),
+        "rust" => Some("Rust"),
+        "python" => Some("Python"),
+        "typescript" => Some("TypeScript"),
+        "javascript" => Some("JavaScript"),
+        "halfcut" => Some("Halfcut"),
+        "meltype" => Some("Meltype"),
+        "azookey" => Some("azooKey"),
+        _ => None,
+    }
+}
+
 fn group_segments_into_chunks(
     segments: &[crate::lattice::LatticeSegment],
     max_chars: usize,
@@ -605,6 +1031,17 @@ fn group_segments_into_chunks(
     let mut cur_chars = 0usize;
 
     for seg in segments {
+        // Keep ASCII/English segments isolated in their own chunk so surrounding Japanese clauses
+        // score cleanly in pure Hiragana -> Kanji space!
+        if seg.reading.is_ascii() {
+            if !cur_yomi.is_empty() {
+                chunks.push((std::mem::take(&mut cur_yomi), std::mem::take(&mut cur_surf)));
+                cur_chars = 0;
+            }
+            chunks.push((seg.reading.clone(), seg.surface.clone()));
+            continue;
+        }
+
         let seg_chars = seg.reading.chars().count();
         if cur_chars > 0 && cur_chars + seg_chars > max_chars {
             chunks.push((std::mem::take(&mut cur_yomi), std::mem::take(&mut cur_surf)));
@@ -650,6 +1087,39 @@ mod tests {
         engine
     }
 
+    fn make_mini_test_dict() -> Arc<MozcLatticeDict> {
+        // 5-POS grammar: 0 = BOS/EOS/ASCII, 1 = Noun, 2 = Particle, 3 = Verb/Pred, 4 = Interjection
+        let num_pos = 5;
+        let mut conn = vec![1200i16; num_pos * num_pos];
+        let set_c = |m: &mut [i16], r: usize, l: usize, c: i16| m[r * num_pos + l] = c;
+        set_c(&mut conn, 0, 1, 80);
+        set_c(&mut conn, 1, 2, 60);
+        set_c(&mut conn, 2, 0, 60);
+        set_c(&mut conn, 0, 2, 80);
+        set_c(&mut conn, 2, 1, 80);
+        set_c(&mut conn, 2, 3, 80);
+        set_c(&mut conn, 1, 0, 60);
+        set_c(&mut conn, 3, 0, 60);
+        set_c(&mut conn, 0, 4, 50);
+        set_c(&mut conn, 4, 0, 50);
+
+        Arc::new(MozcLatticeDict::from_in_memory(
+            num_pos,
+            conn,
+            vec![
+                ("きょう", 1, 1, 200, "今日"),
+                ("は", 2, 2, 100, "は"),
+                ("で", 2, 2, 100, "で"),
+                ("けんさく", 1, 1, 220, "検索"),
+                ("あした", 1, 1, 200, "明日"),
+                ("の", 2, 2, 100, "の"),
+                ("を", 2, 2, 100, "を"),
+                ("ついか", 1, 1, 220, "追加"),
+                ("って", 4, 4, 50, "って"),
+            ],
+        ))
+    }
+
     #[test]
     fn idle_passthrough_for_non_printable_and_controls() {
         let mut session = ImeSession::new(HalfcutEngine::new_random_micro(42));
@@ -659,7 +1129,8 @@ mod tests {
 
     #[test]
     fn composing_displays_clean_hiragana_and_enter_commits_tte_directly() {
-        let mut session = ImeSession::new(make_engine_with_konnichiha());
+        let mut session =
+            ImeSession::with_dictionary(make_engine_with_konnichiha(), Some(make_mini_test_dict()));
         for ch in "tte".chars() {
             session.handle_key(KeyInput::Char(ch));
         }
@@ -672,17 +1143,93 @@ mod tests {
     }
 
     #[test]
+    fn live_kanji_conversion_and_auto_jpen_work_without_pressing_space() {
+        let mut session = ImeSession::with_dictionary(
+            HalfcutEngine::new_random_micro(7),
+            Some(make_mini_test_dict()),
+        );
+
+        // 1. Mixed JP + EN live conversion (`kyouhagoogledekensaku` -> `今日はgoogleで検索` on Enter!)
+        for ch in "kyouhagoogledekensaku".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(session.view().phase, ImePhase::Composing);
+        assert_eq!(session.view().display_preedit, "今日はgoogleで検索");
+        let ImeOutcome::Committed { text, .. } = session.handle_key(KeyInput::Enter) else {
+            panic!("expected Committed");
+        };
+        assert_eq!(text, "今日はgoogleで検索");
+
+        // 2. Spaced English sentence (`I want to go` using Space directly without toggling IME!)
+        for ch in "I want to go".chars() {
+            let key = if ch == ' ' {
+                KeyInput::Space
+            } else {
+                KeyInput::Char(ch)
+            };
+            session.handle_key(key);
+        }
+        assert_eq!(session.view().phase, ImePhase::Composing);
+        assert_eq!(session.view().display_preedit, "I want to go");
+        let ImeOutcome::Committed { text: en_text, .. } = session.handle_key(KeyInput::Enter)
+        else {
+            panic!("expected Committed");
+        };
+        assert_eq!(en_text, "I want to go");
+
+        // 3. Step-back Escape: 1st Escape reverts live Kanji `今日は` -> Hiragana `きょうは`,
+        //    and Enter commits `きょうは`!
+        for ch in "kyouha".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(session.view().display_preedit, "今日は");
+        let ImeOutcome::Updated(step_back) = session.handle_key(KeyInput::Escape) else {
+            panic!("expected step-back Updated");
+        };
+        assert_eq!(step_back.display_preedit, "きょうは");
+        let ImeOutcome::Committed {
+            text: hira_commit, ..
+        } = session.handle_key(KeyInput::Enter)
+        else {
+            panic!("expected Hiragana commit");
+        };
+        assert_eq!(hira_commit, "きょうは");
+    }
+
+    #[test]
+    fn f10_transliterates_to_raw_ascii_and_teaches_zbt_english_for_next_time() {
+        let mut session = ImeSession::with_dictionary(
+            HalfcutEngine::new_random_micro(9),
+            Some(make_mini_test_dict()),
+        );
+
+        // Out-of-dictionary lowercase brand/company name `"mycorp"` taught once via F10 + Enter
+        for ch in "mycorp".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        session.handle_key(KeyInput::F10);
+        assert_eq!(session.view().display_preedit, "mycorp");
+        let ImeOutcome::Committed { text, .. } = session.handle_key(KeyInput::Enter) else {
+            panic!("expected Committed");
+        };
+        assert_eq!(text, "mycorp");
+
+        // Next time `"kyouhamycorpwotsuika"` is typed, `"mycorp"` is automatically recognized as English!
+        for ch in "kyouhamycorpwotsuika".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(session.view().display_preedit, "今日はmycorpを追加");
+    }
+
+    #[test]
     fn composing_space_tab_cycling_and_enter_commit() {
         let mut session = ImeSession::new(make_engine_with_konnichiha());
         for ch in "konnichiha".chars() {
             session.handle_key(KeyInput::Char(ch));
         }
-        // Composing shows clean deterministic Hiragana without mid-typing kanji jitter
         assert_eq!(session.view().display_preedit, "こんにちは");
-        // First Space selects candidate #1 ("今日は" from ZBT episodic memory)
         session.handle_key(KeyInput::Space);
         assert_eq!(session.view().display_preedit, "今日は");
-        // Second Space -> "こんにちは", Tab -> "コンニチハ"
         session.handle_key(KeyInput::Space);
         assert_eq!(session.view().display_preedit, "こんにちは");
         session.handle_key(KeyInput::Tab);
@@ -744,14 +1291,12 @@ mod tests {
         session.handle_key(KeyInput::Space);
         assert_eq!(session.view().phase, ImePhase::Selecting);
 
-        // First Escape reverts Selecting -> Composing ("か")
         let ImeOutcome::Updated(v1) = session.handle_key(KeyInput::Escape) else {
             panic!("expected Updated back to Composing");
         };
         assert_eq!(v1.phase, ImePhase::Composing);
         assert_eq!(v1.display_preedit, "か");
 
-        // Second Escape cancels Composing -> Idle
         let ImeOutcome::Cancelled(v2) = session.handle_key(KeyInput::Escape) else {
             panic!("expected Cancelled");
         };

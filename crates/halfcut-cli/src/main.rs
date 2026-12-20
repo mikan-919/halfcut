@@ -41,6 +41,7 @@ enum Command {
     },
     BuildDict {
         mozc_dir: String,
+        scowl_dir: Option<String>,
         out_path: String,
     },
     DaemonStatus {
@@ -64,7 +65,7 @@ USAGE:
   halfcut verify        [--model <path.hcpt>]
   halfcut bench         [--model <path.hcpt>] [--iters 20]
   halfcut dump-micro    <out.hcpt>
-  halfcut build-dict    --mozc-dir <dictionary_oss_dir> [--out models/halfcut_mozc.hcdict]
+  halfcut build-dict    --mozc-dir <dictionary_oss_dir> [--scowl-dir <scowl_final_dir>] [--out models/halfcut_mozc.hcdict]
   halfcut daemon-status [--daemon <endpoint>]
   halfcut reload-model  [--daemon <endpoint>] [--model <path.hcpt>]
   halfcut daemon-stop   [--daemon <endpoint>]
@@ -101,6 +102,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
 fn parse_build_dict(args: &[String]) -> Result<Command, String> {
     let mut mozc_dir: Option<String> = None;
+    let mut scowl_dir: Option<String> = None;
     let mut out_path = "models/halfcut_mozc.hcdict".to_string();
     let mut i = 0;
     while i < args.len() {
@@ -110,6 +112,16 @@ fn parse_build_dict(args: &[String]) -> Result<Command, String> {
                 mozc_dir = Some(
                     args.get(i)
                         .ok_or_else(|| "--mozc-dir requires a directory path".to_string())?
+                        .clone(),
+                );
+            }
+            "--scowl-dir" => {
+                i += 1;
+                scowl_dir = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            "--scowl-dir requires a SCOWL final/ directory path".to_string()
+                        })?
                         .clone(),
                 );
             }
@@ -125,7 +137,11 @@ fn parse_build_dict(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
     let mozc_dir = mozc_dir.ok_or_else(|| "build-dict requires --mozc-dir <dir>".to_string())?;
-    Ok(Command::BuildDict { mozc_dir, out_path })
+    Ok(Command::BuildDict {
+        mozc_dir,
+        scowl_dir,
+        out_path,
+    })
 }
 
 fn parse_daemon_only(subcmd: &str, args: &[String]) -> Result<Option<String>, String> {
@@ -472,17 +488,18 @@ fn run_dump_micro(out_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_build_dict(mozc_dir: &str, out_path: &str) -> Result<(), String> {
+fn run_build_dict(mozc_dir: &str, scowl_dir: Option<&str>, out_path: &str) -> Result<(), String> {
     let t0 = Instant::now();
-    let dict = MozcLatticeDict::compile_from_mozc_dir(Path::new(mozc_dir))?;
+    let dict = MozcLatticeDict::compile_from_dirs(Path::new(mozc_dir), scowl_dir.map(Path::new))?;
     dict.save_to_file(Path::new(out_path))?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "compiled Mozc lattice dictionary to {} ({} entries, {} unique readings, {} POS IDs in {:.1} ms)",
+        "compiled Mozc+SCOWL lattice dictionary to {} ({} JP entries, {} unique readings, {} POS IDs, {} EN words in {:.1} ms)",
         out_path,
         dict.num_entries(),
         dict.num_buckets(),
         dict.num_pos(),
+        dict.num_english_words(),
         elapsed_ms
     );
     Ok(())
@@ -574,9 +591,11 @@ fn main() -> ExitCode {
         Command::Verify { model } => run_verify(model.as_deref()),
         Command::Bench { model, iters } => run_bench(model.as_deref(), iters).map(|()| true),
         Command::DumpMicro { out_path } => run_dump_micro(&out_path).map(|()| true),
-        Command::BuildDict { mozc_dir, out_path } => {
-            run_build_dict(&mozc_dir, &out_path).map(|()| true)
-        }
+        Command::BuildDict {
+            mozc_dir,
+            scowl_dir,
+            out_path,
+        } => run_build_dict(&mozc_dir, scowl_dir.as_deref(), &out_path).map(|()| true),
         Command::DaemonStatus { daemon } => run_daemon_status(daemon.as_deref()).map(|()| true),
         Command::ReloadModel { daemon, model } => {
             run_reload_model(daemon.as_deref(), model.as_deref()).map(|()| true)
