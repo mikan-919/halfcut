@@ -648,6 +648,8 @@ mod tests {
         vtbl: *const ITfThreadMgrVtbl,
         ks_vtbl: *const ITfKeystrokeMgrVtbl,
         src_vtbl: *const ITfSourceVtbl,
+        dm_vtbl: *const ITfDocumentMgrVtbl,
+        top_ctx: *mut ITfContext,
         doc: Arc<Mutex<MockHostDoc>>,
     }
 
@@ -699,15 +701,63 @@ mod tests {
     unsafe extern "system" fn fake_tm_act(_this: *mut c_void, _ptid: *mut TfClientId) -> HRESULT {
         S_OK
     }
-    unsafe extern "system" fn fake_tm_focus(
-        _this: *mut c_void,
-        ppdim: *mut *mut c_void,
-    ) -> HRESULT {
+    unsafe extern "system" fn fake_tm_focus(this: *mut c_void, ppdim: *mut *mut c_void) -> HRESULT {
+        let tm = this as *mut FakeThreadMgr;
         unsafe {
-            *ppdim = ptr::null_mut();
+            if (*tm).top_ctx.is_null() {
+                *ppdim = ptr::null_mut();
+                S_FALSE
+            } else {
+                *ppdim = (&raw mut (*tm).dm_vtbl) as *mut c_void;
+                S_OK
+            }
+        }
+    }
+
+    unsafe extern "system" fn fake_dm_qi(
+        this: *mut c_void,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let iid = unsafe { *riid };
+        unsafe {
+            if iid == IID_IUNKNOWN || iid == IID_ITF_DOCUMENT_MGR {
+                *ppv = this;
+                S_OK
+            } else {
+                *ppv = ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+
+    unsafe extern "system" fn fake_dm_get_top(
+        this: *mut c_void,
+        ppic: *mut *mut ITfContext,
+    ) -> HRESULT {
+        let tm = unsafe {
+            (this as *mut u8).sub(std::mem::offset_of!(FakeThreadMgr, dm_vtbl))
+                as *mut FakeThreadMgr
+        };
+        unsafe {
+            *ppic = (*tm).top_ctx;
         }
         S_OK
     }
+
+    static FAKE_DM_VTBL: ITfDocumentMgrVtbl = ITfDocumentMgrVtbl {
+        base: IUnknownVtbl {
+            query_interface: fake_dm_qi,
+            add_ref: noop_add_ref,
+            release: noop_release,
+        },
+        create_context: ptr::null(),
+        push: ptr::null(),
+        pop: ptr::null(),
+        get_top: fake_dm_get_top,
+        get_base: ptr::null(),
+        enum_contexts: ptr::null(),
+    };
 
     unsafe extern "system" fn fake_ks_advise(
         this: *mut c_void,
@@ -1159,12 +1209,6 @@ mod tests {
         mock.push_response(Ok(IpcResponse::Ack));
 
         let doc = Arc::new(Mutex::new(MockHostDoc::default()));
-        let mut tm = FakeThreadMgr {
-            vtbl: &FAKE_TM_VTBL,
-            ks_vtbl: &FAKE_KS_VTBL,
-            src_vtbl: &FAKE_SRC_VTBL,
-            doc: Arc::clone(&doc),
-        };
         let mut ctx = FakeContext {
             vtbl: &FAKE_CTX_VTBL,
             ias_vtbl: &FAKE_IAS_VTBL,
@@ -1172,6 +1216,14 @@ mod tests {
             comp_vtbl: &FAKE_COMP_VTBL,
             range_vtbl: &FAKE_RANGE_VTBL,
             view_vtbl: &FAKE_VIEW_VTBL,
+            doc: Arc::clone(&doc),
+        };
+        let mut tm = FakeThreadMgr {
+            vtbl: &FAKE_TM_VTBL,
+            ks_vtbl: &FAKE_KS_VTBL,
+            src_vtbl: &FAKE_SRC_VTBL,
+            dm_vtbl: &FAKE_DM_VTBL,
+            top_ctx: (&raw mut ctx) as *mut ITfContext,
             doc: Arc::clone(&doc),
         };
 
@@ -1250,12 +1302,13 @@ mod tests {
         assert_eq!(layout.formatted_rows, vec!["1. 日本語", "2. にほんご"]);
         assert_eq!(doc.lock().unwrap().preserved_keys_registered, 6);
 
-        // OnPreservedKey(GUID_PRESERVED_KEY_F10) -> delivers WM_SYSKEYDOWN VK_F10 and converts preedit to "nhng"!
+        // OnPreservedKey(GUID_PRESERVED_KEY_F10) with null `pic` -> resolves focused DocumentMgr::GetTop
+        // and delivers WM_SYSKEYDOWN VK_F10 converting preedit to "nhng"!
         assert_eq!(
             unsafe {
                 (ks_vtbl.on_preserved_key)(
                     key_sink,
-                    (&raw mut ctx) as *mut ITfContext,
+                    ptr::null_mut(),
                     &GUID_PRESERVED_KEY_F10,
                     &mut eaten,
                 )

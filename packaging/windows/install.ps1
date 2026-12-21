@@ -40,6 +40,90 @@ function Resolve-ModelDir([string]$Base) {
     return $null
 }
 
+function Resolve-ActiveHalfcutClsid([string]$Root, [string]$ActiveDll) {
+    $ProfileGuid = "{7A4C5E10-9B31-4F2D-A862-1148616C6602}"
+    foreach ($Hive in @("HKLM:\Software\Microsoft\CTF\TIP", "HKCU:\Software\Microsoft\CTF\TIP")) {
+        if (-not (Test-Path $Hive)) { continue }
+        foreach ($Key in Get-ChildItem -Path $Hive -ErrorAction SilentlyContinue) {
+            $ClsidCand = $Key.PSChildName.ToUpperInvariant()
+            if ($ClsidCand -like "{7A4C5E10-9B31-4F2D-A862-*}") {
+                $ProfKey = Join-Path $Key.PSPath "LanguageProfile\0x00000411\$ProfileGuid"
+                if (Test-Path $ProfKey) {
+                    $Props = Get-ItemProperty -Path $ProfKey -ErrorAction SilentlyContinue
+                    if (-not $ActiveDll -or ($Props -and $Props.IconFile -ieq $ActiveDll)) {
+                        return $ClsidCand
+                    }
+                }
+            }
+        }
+    }
+    $SlotTxt = Join-Path $Root "current_slot.txt"
+    if (Test-Path $SlotTxt) {
+        $SlotVal = (Get-Content -Raw $SlotTxt).Trim()
+        if ($SlotVal -match '^(\d+)\.(\d+)\.(\d+)') {
+            $Maj = ([int]$Matches[1]).ToString("X2")
+            $Min = ([int]$Matches[2]).ToString("X2")
+            $Pat = ([int]$Matches[3]).ToString("X2")
+            return "{7A4C5E10-9B31-4F2D-A862-48616C$Maj$Min$Pat}"
+        }
+    }
+    return $null
+}
+
+function Sync-HalfcutWinUserLanguageList([string]$Root, [string]$ActiveDll) {
+    $ClsidStr = Resolve-ActiveHalfcutClsid -Root $Root -ActiveDll $ActiveDll
+    if (-not $ClsidStr) { return }
+    $ProfileGuid = "{7A4C5E10-9B31-4F2D-A862-1148616C6602}"
+    $NewTip = "0411:$ClsidStr$ProfileGuid"
+    $HalfcutTipRegex = '^0411:\{7A4C5E10-9B31-4F2D-A862-[0-9A-Fa-f]{12}\}\{7A4C5E10-9B31-4F2D-A862-1148616C6602\}$'
+
+    Add-Type -Namespace HalfcutWin32 -Name InputDll -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("input.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool InstallLayoutOrTip(string psz, uint dwFlags);
+"@ -ErrorAction SilentlyContinue
+
+    $SupersededTips = @()
+    try {
+        $LangList = Get-WinUserLanguageList
+        $JaLang = $LangList | Where-Object { $_.LanguageTag -like "ja*" } | Select-Object -First 1
+        if (-not $JaLang) {
+            $Extra = New-WinUserLanguageList "ja"
+            $JaLang = $Extra[0]
+            $LangList.Add($JaLang)
+        }
+        $UpdatedTips = New-Object System.Collections.Generic.List[string]
+        $Inserted = $false
+        foreach ($Tip in @($JaLang.InputMethodTips)) {
+            if ($Tip -match $HalfcutTipRegex) {
+                if ($Tip -ine $NewTip) {
+                    $SupersededTips += $Tip
+                }
+                if (-not $Inserted) {
+                    $UpdatedTips.Add($NewTip)
+                    $Inserted = $true
+                }
+            } else {
+                $UpdatedTips.Add($Tip)
+            }
+        }
+        if (-not $Inserted) {
+            $UpdatedTips.Insert(0, $NewTip)
+        }
+        $JaLang.InputMethodTips.Clear()
+        foreach ($T in $UpdatedTips) {
+            [void]$JaLang.InputMethodTips.Add($T)
+        }
+        Set-WinUserLanguageList -LanguageList $LangList -Force -WarningAction SilentlyContinue
+    } catch {}
+
+    try {
+        [void][HalfcutWin32.InputDll]::InstallLayoutOrTip($NewTip, 0)
+        foreach ($OldTip in ($SupersededTips | Select-Object -Unique)) {
+            [void][HalfcutWin32.InputDll]::InstallLayoutOrTip($OldTip, 1)
+        }
+    } catch {}
+}
+
 function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
     $DaemonExe = Join-Path $Root "bin\halfcutd.exe"
     $CliExe = Join-Path $Root "bin\halfcut.exe"
@@ -70,12 +154,14 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
         Write-Warning "halfcutd started in the system tray; status check will become available once model finishes loading."
     }
 
-    # Refresh MSCTF language profile inside the interactive user desktop session so active apps
-    # deactivate old TIP instances, and detect any open apps still caching an older TSF DLL slot.
+    # Ensure Halfcut's current version-scoped CLSID is present in Windows 10/11's Win + Space
+    # user language list (`WinUserLanguageList` + `input.dll!InstallLayoutOrTip`) and refresh
+    # the active MSCTF session profile inside the interactive user desktop session.
     $SlotTxt = Join-Path $Root "current_slot.txt"
     if (Test-Path $SlotTxt) {
         $ActiveSlot = (Get-Content -Raw $SlotTxt).Trim()
         $ActiveDll = Join-Path $Root "tsf\$ActiveSlot\halfcut_win_tsf.dll"
+        Sync-HalfcutWinUserLanguageList -Root $Root -ActiveDll $ActiveDll
         if (Test-Path $ActiveDll) {
             try {
                 Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/n", "/i:refresh", "`"$ActiveDll`"") -Wait | Out-Null
@@ -185,7 +271,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.7"
+$Version = "0.1.8"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {

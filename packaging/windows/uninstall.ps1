@@ -14,8 +14,52 @@ function Test-IsAdmin {
     return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Remove-HalfcutWinUserLanguageList {
+    $HalfcutTipRegex = '^0411:\{7A4C5E10-9B31-4F2D-A862-[0-9A-Fa-f]{12}\}\{7A4C5E10-9B31-4F2D-A862-1148616C6602\}$'
+    Add-Type -Namespace HalfcutWin32 -Name InputDllUninstall -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("input.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool InstallLayoutOrTip(string psz, uint dwFlags);
+"@ -ErrorAction SilentlyContinue
+
+    $ToRemove = @()
+    try {
+        $LangList = Get-WinUserLanguageList
+        $Changed = $false
+        foreach ($Lang in $LangList) {
+            if ($Lang.LanguageTag -like "ja*") {
+                $Keep = New-Object System.Collections.Generic.List[string]
+                foreach ($Tip in @($Lang.InputMethodTips)) {
+                    if ($Tip -match $HalfcutTipRegex) {
+                        $ToRemove += $Tip
+                        $Changed = $true
+                    } else {
+                        $Keep.Add($Tip)
+                    }
+                }
+                if ($Changed) {
+                    $Lang.InputMethodTips.Clear()
+                    foreach ($K in $Keep) { [void]$Lang.InputMethodTips.Add($K) }
+                }
+            }
+        }
+        if ($Changed) {
+            Set-WinUserLanguageList -LanguageList $LangList -Force -WarningAction SilentlyContinue
+        }
+    } catch {}
+
+    foreach ($Tip in ($ToRemove | Select-Object -Unique)) {
+        try { [void][HalfcutWin32.InputDllUninstall]::InstallLayoutOrTip($Tip, 1) } catch {}
+    }
+
+    $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (Test-Path $RunKey) {
+        Remove-ItemProperty -Path $RunKey -Name "HalfcutDaemon" -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not (Test-IsAdmin)) {
     if ($SelfElevate) {
+        Remove-HalfcutWinUserLanguageList
         $ArgList = @(
             "-NoProfile",
             "-ExecutionPolicy", "Bypass",
@@ -25,8 +69,9 @@ if (-not (Test-IsAdmin)) {
         if ($PurgeUserData) {
             $ArgList += "-PurgeUserData"
         }
-        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait
-        exit $LASTEXITCODE
+        $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait -PassThru
+        Remove-HalfcutWinUserLanguageList
+        exit $ElevatedProc.ExitCode
     }
     Write-Error "Administrator privileges are required to unregister Halfcut TSF from HKLM. Re-run elevated or pass -SelfElevate."
     exit 1
@@ -40,10 +85,7 @@ if (Test-Path $CliExe) {
 Start-Sleep -Milliseconds 150
 Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-$RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (Test-Path $RunKey) {
-    Remove-ItemProperty -Path $RunKey -Name "HalfcutDaemon" -ErrorAction SilentlyContinue
-}
+Remove-HalfcutWinUserLanguageList
 
 # 2. Unregister all TSF DLL slots via regsvr32 /u /s.
 $TsfRoot = Join-Path $InstallRoot "tsf"

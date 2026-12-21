@@ -61,6 +61,7 @@ pub const TF_MOD_IGNORE_ALL_MODIFIER: u32 = 0x0400;
 
 // ITfInputProcessorProfileMgr constants (`msctf.h`)
 pub const TF_PROFILETYPE_INPUTPROCESSOR: DWORD = 0x0001;
+pub const TF_RIP_FLAG_FREEUNUSEDLIBRARIES: DWORD = 0x0000_0001;
 pub const TF_IPPMF_FORPROCESS: DWORD = 0x1000_0000;
 pub const TF_IPPMF_FORSESSION: DWORD = 0x2000_0000;
 pub const TF_IPPMF_ENABLEPROFILE: DWORD = 0x0000_0001;
@@ -393,6 +394,23 @@ pub struct ITfThreadMgr {
 }
 
 #[repr(C)]
+pub struct ITfDocumentMgrVtbl {
+    pub base: IUnknownVtbl,
+    pub create_context: *const c_void,
+    pub push: *const c_void,
+    pub pop: *const c_void,
+    pub get_top:
+        unsafe extern "system" fn(this: *mut c_void, ppic: *mut *mut ITfContext) -> HRESULT,
+    pub get_base: *const c_void,
+    pub enum_contexts: *const c_void,
+}
+
+#[repr(C)]
+pub struct ITfDocumentMgr {
+    pub lp_vtbl: *const ITfDocumentMgrVtbl,
+}
+
+#[repr(C)]
 pub struct ITfSourceVtbl {
     pub base: IUnknownVtbl,
     pub advise_sink: unsafe extern "system" fn(
@@ -673,7 +691,13 @@ pub struct ITfInputProcessorProfileMgrVtbl {
         hkl: *mut c_void,
         dw_flags: DWORD,
     ) -> HRESULT,
-    pub _unused_tail: [*const c_void; 7],
+    pub _unused_mid: [*const c_void; 2],
+    pub release_input_processor: unsafe extern "system" fn(
+        this: *mut c_void,
+        rclsid: *const Guid,
+        dw_flags: DWORD,
+    ) -> HRESULT,
+    pub _unused_tail: [*const c_void; 3],
 }
 
 #[repr(C)]
@@ -705,6 +729,7 @@ pub struct ITfCategoryMgr {
 
 // SAFETY: COM vtable structs are immutable tables of function pointers and null padding slots.
 unsafe impl Sync for ITfThreadMgrVtbl {}
+unsafe impl Sync for ITfDocumentMgrVtbl {}
 unsafe impl Sync for ITfKeystrokeMgrVtbl {}
 unsafe impl Sync for ITfContextVtbl {}
 unsafe impl Sync for ITfContextCompositionVtbl {}

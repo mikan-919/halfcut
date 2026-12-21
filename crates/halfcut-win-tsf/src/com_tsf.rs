@@ -718,6 +718,28 @@ unsafe extern "system" fn key_sink_on_test_key_up(
     S_OK
 }
 
+unsafe fn resolve_top_context_from_thread_mgr(ptim: *mut ITfThreadMgr) -> *mut ITfContext {
+    if ptim.is_null() {
+        return ptr::null_mut();
+    }
+    let mut doc_mgr_raw: *mut c_void = ptr::null_mut();
+    let hr_foc = unsafe { ((*(*ptim).lp_vtbl).get_focus)(ptim as *mut c_void, &mut doc_mgr_raw) };
+    if hr_foc < 0 || doc_mgr_raw.is_null() {
+        return ptr::null_mut();
+    }
+    let doc_mgr = doc_mgr_raw as *mut ITfDocumentMgr;
+    let mut top_ctx: *mut ITfContext = ptr::null_mut();
+    let hr_top = unsafe { ((*(*doc_mgr).lp_vtbl).get_top)(doc_mgr_raw, &mut top_ctx) };
+    unsafe {
+        com_release(doc_mgr_raw);
+    }
+    if hr_top >= 0 && !top_ctx.is_null() {
+        top_ctx
+    } else {
+        ptr::null_mut()
+    }
+}
+
 unsafe fn dispatch_key_down_with_mods(
     this: *mut c_void,
     pic: *mut ITfContext,
@@ -733,30 +755,57 @@ unsafe fn dispatch_key_down_with_mods(
     let svc = unsafe { &*outer };
     let ch = translate_vk_to_ascii_char(vk, lparam, mods);
 
-    let (eat, actions, tid) = match svc.state.lock() {
+    let (eat, actions, tid, fallback_tm) = match svc.state.lock() {
         Ok(mut g) => {
             let (e, a) = g.controller.on_key_down_with_char(vk, mods, ch);
-            (e, a, g.tid)
+            let tm = if pic.is_null() && !a.is_empty() && !g.thread_mgr.is_null() {
+                unsafe {
+                    com_add_ref(g.thread_mgr as *mut c_void);
+                }
+                g.thread_mgr
+            } else {
+                ptr::null_mut()
+            };
+            (e, a, g.tid, tm)
         }
-        Err(_) => (false, Vec::new(), TF_CLIENTID_NULL),
+        Err(_) => (false, Vec::new(), TF_CLIENTID_NULL, ptr::null_mut()),
     };
 
     unsafe {
         *pf_eaten = if eat { 1 } else { 0 };
     }
 
-    if !actions.is_empty() && !pic.is_null() {
-        let session = unsafe { HalfcutEditSession::new_boxed(outer, pic, actions) };
-        let mut hr_session: HRESULT = S_OK;
+    if !actions.is_empty() {
+        let mut owned_ctx: *mut ITfContext = ptr::null_mut();
+        let target_pic = if !pic.is_null() {
+            pic
+        } else {
+            owned_ctx = unsafe { resolve_top_context_from_thread_mgr(fallback_tm) };
+            owned_ctx
+        };
+        if !target_pic.is_null() {
+            let session = unsafe { HalfcutEditSession::new_boxed(outer, target_pic, actions) };
+            let mut hr_session: HRESULT = S_OK;
+            unsafe {
+                let _ = ((*(*target_pic).lp_vtbl).request_edit_session)(
+                    target_pic as *mut c_void,
+                    tid,
+                    session as *mut c_void,
+                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                    &mut hr_session,
+                );
+                com_release(session as *mut c_void);
+            }
+        }
+        if !owned_ctx.is_null() {
+            unsafe {
+                com_release(owned_ctx as *mut c_void);
+            }
+        }
+    }
+    if !fallback_tm.is_null() {
         unsafe {
-            let _ = ((*(*pic).lp_vtbl).request_edit_session)(
-                pic as *mut c_void,
-                tid,
-                session as *mut c_void,
-                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-                &mut hr_session,
-            );
-            com_release(session as *mut c_void);
+            com_release(fallback_tm as *mut c_void);
         }
     }
 
@@ -1476,12 +1525,14 @@ mod win_reg {
 
     const HKEY_CURRENT_USER: HKEY = 0x8000_0001_usize as HKEY;
     const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002_usize as HKEY;
+    const KEY_READ: DWORD = 0x0002_0019;
     const KEY_WRITE: DWORD = 0x0002_0006;
     const REG_OPTION_NON_VOLATILE: DWORD = 0;
     const REG_SZ: DWORD = 1;
     const REG_DWORD: DWORD = 4;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_ACCESS_DENIED: i32 = 5;
+    const ILOT_UNINSTALL: DWORD = 0x0000_0001;
 
     const DLL_PROCESS_ATTACH: DWORD = 1;
     const COINIT_APARTMENTTHREADED: DWORD = 0x2;
@@ -1499,10 +1550,20 @@ mod win_reg {
             ph_module: *mut *mut c_void,
         ) -> BOOL;
         fn DisableThreadLibraryCalls(h_lib_module: *mut c_void) -> BOOL;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> BOOL;
     }
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
+        fn RegOpenKeyExW(
+            h_key: HKEY,
+            lp_sub_key: *const u16,
+            ul_options: DWORD,
+            sam_desired: DWORD,
+            phk_result: *mut HKEY,
+        ) -> i32;
         fn RegCreateKeyExW(
             h_key: HKEY,
             lp_sub_key: *const u16,
@@ -1698,12 +1759,72 @@ mod win_reg {
         Ok(())
     }
 
+    fn tip_layout_id_for(clsid: &Guid) -> String {
+        format!(
+            "{HALFCUT_LANGID_JA_JP:04X}:{}{}",
+            clsid.to_windows_guid_string(),
+            GUID_HALFCUT_PROFILE.to_windows_guid_string()
+        )
+    }
+
+    fn invoke_install_layout_or_tip(clsid: &Guid, flags: DWORD) {
+        type InstallLayoutOrTipFn = unsafe extern "system" fn(*const u16, DWORD) -> BOOL;
+        let input_dll_w = to_wide_null("input.dll");
+        let h_input = unsafe { LoadLibraryW(input_dll_w.as_ptr()) };
+        if h_input.is_null() {
+            return;
+        }
+        let proc_ptr = unsafe { GetProcAddress(h_input, c"InstallLayoutOrTip".as_ptr().cast()) };
+        if !proc_ptr.is_null() {
+            let pfn: InstallLayoutOrTipFn = unsafe { std::mem::transmute(proc_ptr) };
+            let tip_w = to_wide_null(&tip_layout_id_for(clsid));
+            unsafe {
+                let _ = pfn(tip_w.as_ptr(), flags);
+            }
+        }
+        unsafe {
+            let _ = FreeLibrary(h_input);
+        }
+    }
+
+    fn reg_subkey_exists(hive: HKEY, subkey: &str) -> bool {
+        let subkey_w = to_wide_null(subkey);
+        let mut hkey: HKEY = ptr::null_mut();
+        let status = unsafe { RegOpenKeyExW(hive, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if status == ERROR_SUCCESS {
+            if !hkey.is_null() {
+                unsafe {
+                    RegCloseKey(hkey);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clsid_present_in_registry(clsid: &Guid) -> bool {
+        let clsid_str = clsid.to_windows_guid_string();
+        let tip_subkey = format!("Software\\Microsoft\\CTF\\TIP\\{clsid_str}");
+        let cls_subkey = format!("Software\\Classes\\CLSID\\{clsid_str}");
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            if reg_subkey_exists(hive, &tip_subkey) || reg_subkey_exists(hive, &cls_subkey) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn purge_clsid_in_current_context(
         cat_ptr: *mut c_void,
         prof_ptr: *mut c_void,
         mgr_ptr: *mut c_void,
         target_clsid: &Guid,
+        uninstall_user_tip: bool,
     ) {
+        if uninstall_user_tip {
+            invoke_install_layout_or_tip(target_clsid, ILOT_UNINSTALL);
+        }
         if !cat_ptr.is_null() {
             let cat_mgr = cat_ptr as *mut ITfCategoryMgr;
             for cat_guid in ALL_HALFCUT_TIP_CATEGORIES {
@@ -1728,6 +1849,11 @@ mod win_reg {
                     &GUID_HALFCUT_PROFILE,
                     ptr::null_mut(),
                     TF_IPPMF_FORSESSION | TF_IPPMF_DISABLEPROFILE,
+                );
+                let _ = ((*(*mgr).lp_vtbl).release_input_processor)(
+                    mgr_ptr,
+                    target_clsid,
+                    TF_RIP_FLAG_FREEUNUSEDLIBRARIES,
                 );
             }
         }
@@ -1839,10 +1965,6 @@ mod win_reg {
             ptr::null_mut()
         };
 
-        for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
-            purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid);
-        }
-
         if !prof_ptr.is_null() {
             let prof = prof_ptr as *mut ITfInputProcessorProfiles;
             let desc_w: Vec<u16> = HALFCUT_TIP_NAME.encode_utf16().collect();
@@ -1874,6 +1996,12 @@ mod win_reg {
                         &CLSID_HALFCUT_TIP,
                     );
                 }
+            }
+        }
+
+        for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
+            if clsid_present_in_registry(&old_clsid) {
+                purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid, false);
             }
         }
 
@@ -1926,9 +2054,11 @@ mod win_reg {
             ptr::null_mut()
         };
 
-        purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &CLSID_HALFCUT_TIP);
+        purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &CLSID_HALFCUT_TIP, true);
         for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
-            purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid);
+            if clsid_present_in_registry(&old_clsid) {
+                purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid, true);
+            }
         }
 
         unsafe {
@@ -2034,8 +2164,13 @@ mod win_reg {
             ptr::null_mut()
         };
 
+        // Install the current Halfcut TIP into the interactive user's Windows 10/11 keyboard list
+        // FIRST so Japanese (`0411`) never momentarily drops Halfcut during a CLSID upgrade.
+        invoke_install_layout_or_tip(&CLSID_HALFCUT_TIP, 0);
         for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
-            purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid);
+            if clsid_present_in_registry(&old_clsid) {
+                purge_clsid_in_current_context(cat_ptr, prof_ptr, mgr_ptr, &old_clsid, true);
+            }
         }
         activate_current_profile_session_wide(prof_ptr);
 
