@@ -15,10 +15,13 @@ use std::time::{Duration, Instant};
 use halfcut_engine::HalfcutEngine;
 use halfcut_format::ZbtSessionDelta;
 use halfcut_ime::lattice::{MozcLatticeDict, discover_default_dict_path};
-use halfcut_ime::{ImeOutcome, ImePhase, ImeSession, ImeView, KeyInput, UserLexicon};
+use halfcut_ime::{
+    ForcedInputMode as ImeForcedInputMode, ImeOutcome, ImePhase, ImeSession, ImeView, KeyInput,
+    UserLexicon,
+};
 use halfcut_ipc::{
-    IpcRequest, IpcResponse, WireImeView, WireKey, decode_request, encode_response, read_frame,
-    write_frame,
+    ForcedInputMode as WireForcedInputMode, IpcRequest, IpcResponse, WireImeView, WireKey,
+    decode_request, encode_response, read_frame, write_frame,
 };
 use tray_assets::TrayStatusSummary;
 
@@ -200,7 +203,16 @@ impl DaemonCore {
             state_bytes: st.state_bytes as u64,
             live_conversion: self.session.is_live_conversion(),
             auto_jpen: self.session.is_auto_jpen(),
+            forced_input_mode: to_wire_forced_mode(self.session.forced_input_mode()),
         }
+    }
+
+    pub fn forced_input_mode(&self) -> WireForcedInputMode {
+        to_wire_forced_mode(self.session.forced_input_mode())
+    }
+
+    pub fn set_forced_input_mode(&mut self, mode: WireForcedInputMode) {
+        self.session.set_forced_input_mode(to_ime_forced_mode(mode));
     }
 
     pub const fn is_live_conversion(&self) -> bool {
@@ -287,11 +299,13 @@ impl DaemonCore {
 
         let prev_live = self.session.is_live_conversion();
         let prev_jpen = self.session.is_auto_jpen();
+        let prev_forced = self.session.forced_input_mode();
         let prev_lexicon = self.session.user_lexicon().clone();
         let dict = try_load_default_dict().or_else(|| self.session.dictionary().cloned());
         let mut next_session = ImeSession::with_dictionary(new_engine, dict);
         next_session.set_live_conversion(prev_live);
         next_session.set_auto_jpen(prev_jpen);
+        next_session.set_forced_input_mode(prev_forced);
         next_session.set_user_lexicon(prev_lexicon);
         self.session = next_session;
         self.active_client_id = None;
@@ -449,7 +463,36 @@ impl DaemonCore {
                     false,
                 )
             }
+            IpcRequest::GetForcedInputMode => (
+                IpcResponse::ForcedInputMode(self.forced_input_mode()),
+                false,
+            ),
+            IpcRequest::SetForcedInputMode { mode } => {
+                self.set_forced_input_mode(mode);
+                (
+                    IpcResponse::ForcedInputMode(self.forced_input_mode()),
+                    false,
+                )
+            }
         }
+    }
+}
+
+const fn to_wire_forced_mode(mode: ImeForcedInputMode) -> WireForcedInputMode {
+    match mode {
+        ImeForcedInputMode::Auto => WireForcedInputMode::Auto,
+        ImeForcedInputMode::Hiragana => WireForcedInputMode::Hiragana,
+        ImeForcedInputMode::Katakana => WireForcedInputMode::Katakana,
+        ImeForcedInputMode::HalfKatakana => WireForcedInputMode::HalfKatakana,
+    }
+}
+
+const fn to_ime_forced_mode(mode: WireForcedInputMode) -> ImeForcedInputMode {
+    match mode {
+        WireForcedInputMode::Auto => ImeForcedInputMode::Auto,
+        WireForcedInputMode::Hiragana => ImeForcedInputMode::Hiragana,
+        WireForcedInputMode::Katakana => ImeForcedInputMode::Katakana,
+        WireForcedInputMode::HalfKatakana => ImeForcedInputMode::HalfKatakana,
     }
 }
 
@@ -467,6 +510,10 @@ fn to_ime_key(key: WireKey) -> KeyInput {
         WireKey::F8 => KeyInput::F8,
         WireKey::F9 => KeyInput::F9,
         WireKey::F10 => KeyInput::F10,
+        WireKey::CommitHiragana => KeyInput::CommitHiragana,
+        WireKey::CommitKatakana => KeyInput::CommitKatakana,
+        WireKey::CommitHalfKatakana => KeyInput::CommitHalfKatakana,
+        WireKey::CommitFullAscii => KeyInput::CommitFullAscii,
         WireKey::CommitAscii => KeyInput::CommitAscii,
         WireKey::TogglePreeditLang => KeyInput::TogglePreeditLang,
         WireKey::ForceJapanese => KeyInput::ForceJapanese,

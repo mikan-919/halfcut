@@ -1,5 +1,6 @@
 //! Double-`Ctrl` inline correction & user-feedback popup (`TeachPopupLayout`,
-//! `CtrlDoubleTapDetector`, and zero-dependency Windows 11 Fluent Obsidian floating card).
+//! `CtrlDoubleTapDetector`, and zero-dependency Windows 11 Fluent Obsidian floating card
+//! with one-click `[F6 かな] [F7 カナ] [F8 半ｶﾅ] [F9 全英] [F10 半英]` forced conversion pills).
 
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,8 @@ pub const CTRL_DOUBLE_TAP_MAX_GAP: Duration = Duration::from_millis(380);
 /// Grace window keeping an armed second-tap alive between `OnTestKeyDown` and `OnKeyDown`.
 const CTRL_ARMED_GRACE: Duration = Duration::from_millis(150);
 
-pub const TEACH_POPUP_WIDTH_PX: i32 = 392;
-pub const TEACH_POPUP_HEIGHT_PX: i32 = 124;
+pub const TEACH_POPUP_WIDTH_PX: i32 = 396;
+pub const TEACH_POPUP_HEIGHT_PX: i32 = 156;
 pub const TEACH_POPUP_SIDE_GAP_PX: i32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,7 @@ pub struct TeachPopupLayout {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub raw_keys: String,
     pub header_text: String,
     pub badge_text: String,
     pub context_text: String,
@@ -260,6 +262,7 @@ impl TeachPopupLayout {
             y,
             width,
             height,
+            raw_keys: raw_keys.trim().to_string(),
             header_text,
             badge_text,
             context_text,
@@ -285,16 +288,23 @@ pub mod win32_teach {
 
     use super::{TeachPopupEvent, TeachPopupLayout};
     use crate::candidate_ui::ScreenRect;
-    use crate::key_mapper::{VK_CONTROL, VK_ESCAPE, VK_RETURN};
+    use crate::key_mapper::{
+        VK_CONTROL, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_OEM_1, VK_OEM_PLUS, VK_RETURN,
+    };
+    use crate::translit::{
+        TeachQuickMode, detect_matching_quick_mode, translit_full_ascii, translit_half_ascii,
+        translit_half_katakana, translit_hiragana, translit_katakana,
+    };
     use crate::win32_theme::win32_gdi::{
         BOOL, COL_ACCENT_CYAN, COL_BADGE_ACTIVE_BORDER, COL_BADGE_ACTIVE_FILL,
-        COL_BTN_PRIMARY_BORDER, COL_BTN_PRIMARY_FILL, COL_BTN_PRIMARY_HOVER_FILL,
-        COL_BTN_SECONDARY_BORDER, COL_BTN_SECONDARY_FILL, COL_BTN_SECONDARY_HOVER_BORDER,
-        COL_BTN_SECONDARY_HOVER_FILL, COL_CARD_BG, COL_CARD_BORDER, COL_TEXT_BRIGHT,
-        COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WELL_BG, COL_WELL_GLOW_BORDER,
-        COL_WELL_GLOW_FILL, COLORREF, CS_DROPSHADOW, DWORD, HBRUSH, HCURSOR, HDC, HFONT, HGDIOBJ,
-        HICON, HWND, POINT, RECT, UINT, apply_win11_popup_chrome, create_cleartype_ui_font,
-        draw_round_pill, load_arrow_cursor, load_hand_cursor, paint_double_buffered, to_wide_z,
+        COL_BADGE_IDLE_BORDER, COL_BADGE_IDLE_FILL, COL_BTN_PRIMARY_BORDER, COL_BTN_PRIMARY_FILL,
+        COL_BTN_PRIMARY_HOVER_FILL, COL_BTN_SECONDARY_BORDER, COL_BTN_SECONDARY_FILL,
+        COL_BTN_SECONDARY_HOVER_BORDER, COL_BTN_SECONDARY_HOVER_FILL, COL_CARD_BG, COL_CARD_BORDER,
+        COL_TEXT_BRIGHT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WELL_BG,
+        COL_WELL_GLOW_BORDER, COL_WELL_GLOW_FILL, COLORREF, CS_DROPSHADOW, DWORD, HBRUSH, HCURSOR,
+        HDC, HFONT, HGDIOBJ, HICON, HWND, POINT, RECT, UINT, apply_win11_popup_chrome,
+        create_cleartype_ui_font, draw_round_pill, load_arrow_cursor, load_hand_cursor,
+        paint_double_buffered, to_wide_z,
     };
     use crate::win32_theme::{BASE_DPI, scale_px};
 
@@ -332,11 +342,14 @@ pub mod win32_teach {
     const WM_SETFONT: UINT = 0x0030;
     const WM_KEYDOWN: UINT = 0x0100;
     const WM_CHAR: UINT = 0x0102;
+    const WM_SYSKEYDOWN: UINT = 0x0104;
+    const WM_COMMAND: UINT = 0x0111;
     const WM_CTLCOLOREDIT: UINT = 0x0133;
     const WM_MOUSEMOVE: UINT = 0x0200;
     const WM_LBUTTONDOWN: UINT = 0x0201;
     const WM_MOUSELEAVE: UINT = 0x02A3;
 
+    const EN_CHANGE: usize = 0x0300;
     const HTCLIENT: isize = 1;
     const TME_LEAVE: DWORD = 0x0000_0002;
 
@@ -368,8 +381,9 @@ pub mod win32_teach {
     const KEYEVENTF_UNICODE: DWORD = 0x0004;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum HoverButton {
+    enum HoverTarget {
         None,
+        QuickPill(TeachQuickMode),
         Cancel,
         Submit,
     }
@@ -543,7 +557,6 @@ pub mod win32_teach {
 
     #[derive(Clone, Copy)]
     struct CardMetrics {
-        pad_x: i32,
         badge_rc: RECT,
         context_rc: RECT,
         well_glow_rc: RECT,
@@ -553,6 +566,7 @@ pub mod win32_teach {
         edit_y: i32,
         edit_w: i32,
         edit_h: i32,
+        quick_pills: [(TeachQuickMode, RECT); 5],
         footer_note_rc: RECT,
         cancel_btn_rc: RECT,
         submit_btn_rc: RECT,
@@ -578,8 +592,8 @@ pub mod win32_teach {
                 bottom: badge_top + badge_h,
             };
 
-            let well_top = scale_px(41, d);
-            let well_bottom = scale_px(81, d);
+            let well_top = scale_px(40, d);
+            let well_bottom = scale_px(80, d);
             let well_rc = RECT {
                 left: pad_x,
                 top: well_top,
@@ -604,7 +618,32 @@ pub mod win32_teach {
             let edit_y = well_rc.top + ((well_rc.bottom - well_rc.top) - edit_h) / 2;
             let edit_w = (well_rc.right - scale_px(10, d) - edit_x).max(scale_px(60, d));
 
-            let btn_h = scale_px(24, d);
+            // 5 Quick Forced-Conversion Pills (`[F6 かな] [F7 カナ] [F8 半ｶﾅ] [F9 全英] [F10 半英]`)
+            let pill_top = scale_px(88, d);
+            let pill_h = scale_px(23, d);
+            let pill_gap = scale_px(5, d);
+            let total_pill_w = (width - pad_x * 2 - pill_gap * 4).max(100);
+            let single_pill_w = total_pill_w / 5;
+            let mut quick_pills = [(TeachQuickMode::Hiragana, RECT::default()); 5];
+            for (idx, &qm) in TeachQuickMode::ALL.iter().enumerate() {
+                let left = pad_x + (idx as i32) * (single_pill_w + pill_gap);
+                let right = if idx == 4 {
+                    (width - pad_x).max(left + single_pill_w)
+                } else {
+                    left + single_pill_w
+                };
+                quick_pills[idx] = (
+                    qm,
+                    RECT {
+                        left,
+                        top: pill_top,
+                        right,
+                        bottom: pill_top + pill_h,
+                    },
+                );
+            }
+
+            let btn_h = scale_px(25, d);
             let btn_bottom = height - scale_px(10, d);
             let btn_top = btn_bottom - btn_h;
             let submit_w = scale_px(116, d);
@@ -631,7 +670,6 @@ pub mod win32_teach {
             };
 
             Self {
-                pad_x,
                 badge_rc,
                 context_rc,
                 well_glow_rc,
@@ -641,6 +679,7 @@ pub mod win32_teach {
                 edit_y,
                 edit_w,
                 edit_h,
+                quick_pills,
                 footer_note_rc,
                 cancel_btn_rc,
                 submit_btn_rc,
@@ -655,13 +694,17 @@ pub mod win32_teach {
         edit_bg_brush: HBRUSH,
         edit_font: HFONT,
         edit_font_dpi: u32,
+        raw_keys: String,
         badge_text: String,
         context_text: String,
+        active_quick_mode: Option<TeachQuickMode>,
+        full_ascii_cycle: u8,
+        half_ascii_cycle: u8,
         width: i32,
         height: i32,
         dpi: u32,
         has_dwm_border: bool,
-        hover: HoverButton,
+        hover: HoverTarget,
         tracking_mouse: bool,
         closing: bool,
         on_event: Option<TeachEventCallback>,
@@ -712,15 +755,88 @@ pub mod win32_teach {
             .collect()
     }
 
-    fn hit_test_button(state: &TeachPopupWinState, x: i32, y: i32) -> HoverButton {
+    fn apply_quick_mode_to_edit(state: &mut TeachPopupWinState, mode: TeachQuickMode) {
+        if state.raw_keys.is_empty() || state.edit_hwnd.is_null() {
+            return;
+        }
+        let converted = match mode {
+            TeachQuickMode::Hiragana => translit_hiragana(&state.raw_keys),
+            TeachQuickMode::Katakana => translit_katakana(&state.raw_keys),
+            TeachQuickMode::HalfKatakana => translit_half_katakana(&state.raw_keys),
+            TeachQuickMode::FullAscii => {
+                let step = if state.active_quick_mode == Some(TeachQuickMode::FullAscii) {
+                    state.full_ascii_cycle.wrapping_add(1)
+                } else {
+                    0
+                };
+                state.full_ascii_cycle = step;
+                translit_full_ascii(&state.raw_keys, step)
+            }
+            TeachQuickMode::HalfAscii => {
+                let step = if state.active_quick_mode == Some(TeachQuickMode::HalfAscii) {
+                    state.half_ascii_cycle.wrapping_add(1)
+                } else {
+                    0
+                };
+                state.half_ascii_cycle = step;
+                translit_half_ascii(&state.raw_keys, step)
+            }
+        };
+        state.active_quick_mode = Some(mode);
+        let wide = to_wide_z(&converted);
+        unsafe {
+            let _ = SetWindowTextW(state.edit_hwnd, wide.as_ptr());
+            let _ = SetFocus(state.edit_hwnd);
+            let _ = SendMessageW(state.edit_hwnd, EM_SETSEL, 0, -1);
+            let _ = InvalidateRect(state.popup_hwnd, ptr::null(), 0);
+        }
+    }
+
+    fn hit_test_target(state: &TeachPopupWinState, x: i32, y: i32) -> HoverTarget {
         let m = CardMetrics::compute(state.width, state.height, state.dpi);
         if m.submit_btn_rc.contains(x, y) {
-            HoverButton::Submit
-        } else if m.cancel_btn_rc.contains(x, y) {
-            HoverButton::Cancel
-        } else {
-            HoverButton::None
+            return HoverTarget::Submit;
         }
+        if m.cancel_btn_rc.contains(x, y) {
+            return HoverTarget::Cancel;
+        }
+        for (qm, rc) in m.quick_pills {
+            if rc.contains(x, y) {
+                return HoverTarget::QuickPill(qm);
+            }
+        }
+        HoverTarget::None
+    }
+
+    fn quick_mode_from_edit_vk(vk: u16, ctrl_down: bool) -> Option<TeachQuickMode> {
+        if !ctrl_down {
+            match vk {
+                VK_F6 => return Some(TeachQuickMode::Hiragana),
+                VK_F7 => return Some(TeachQuickMode::Katakana),
+                VK_F8 => return Some(TeachQuickMode::HalfKatakana),
+                VK_F9 => return Some(TeachQuickMode::FullAscii),
+                VK_F10 => return Some(TeachQuickMode::HalfAscii),
+                _ => {}
+            }
+        } else {
+            match vk {
+                x if x == b'J' as u16 || x == b'U' as u16 => {
+                    return Some(TeachQuickMode::Hiragana);
+                }
+                x if x == b'K' as u16 || x == b'I' as u16 => {
+                    return Some(TeachQuickMode::Katakana);
+                }
+                x if x == b'O' as u16 => return Some(TeachQuickMode::HalfKatakana),
+                x if x == b'L' as u16 || x == b'P' as u16 => {
+                    return Some(TeachQuickMode::FullAscii);
+                }
+                x if x == b'T' as u16 || x == VK_OEM_1 || x == VK_OEM_PLUS => {
+                    return Some(TeachQuickMode::HalfAscii);
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     unsafe extern "system" fn edit_subclass_proc(
@@ -741,8 +857,9 @@ pub mod win32_teach {
         let orig: WndProcFn = unsafe { std::mem::transmute(state.orig_edit_proc) };
 
         match msg {
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wparam & 0xFFFF) as u16;
+                let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
                 if vk == VK_RETURN {
                     unsafe {
                         let _ = PostMessageW(state.popup_hwnd, WM_APP_TEACH_SUBMIT, 0, 0);
@@ -755,7 +872,11 @@ pub mod win32_teach {
                     }
                     return 0;
                 }
-                if vk == b'A' as u16 && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
+                if let Some(qm) = quick_mode_from_edit_vk(vk, ctrl_down) {
+                    apply_quick_mode_to_edit(state, qm);
+                    return 0;
+                }
+                if vk == b'A' as u16 && ctrl_down {
                     unsafe {
                         let _ = SendMessageW(hwnd, EM_SETSEL, 0, -1);
                     }
@@ -763,7 +884,12 @@ pub mod win32_teach {
                 }
             }
             WM_CHAR => {
-                if wparam == 0x0D || wparam == 0x1B || wparam == 0x01 {
+                // Suppress control characters for Enter (0x0D), Esc (0x1B), Ctrl+A (0x01),
+                // and Ctrl+J/K/L/O/P/T/U (0x0A, 0x0B, 0x0C, 0x0F, 0x10, 0x14, 0x15).
+                if matches!(
+                    wparam,
+                    0x01 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0F | 0x10 | 0x14 | 0x15 | 0x1B
+                ) {
                     return 0;
                 }
             }
@@ -796,10 +922,27 @@ pub mod win32_teach {
 
         match msg {
             WM_ERASEBKGND => 1,
+            WM_COMMAND => {
+                if !state_ptr.is_null() {
+                    let notif = (wparam >> 16) & 0xFFFF;
+                    if notif == EN_CHANGE {
+                        let st = unsafe { &mut *state_ptr };
+                        let cur_txt = read_edit_text(st.edit_hwnd);
+                        let matched = detect_matching_quick_mode(&st.raw_keys, &cur_txt);
+                        if matched != st.active_quick_mode {
+                            st.active_quick_mode = matched;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                            }
+                        }
+                    }
+                }
+                0
+            }
             WM_SETCURSOR => {
                 if !state_ptr.is_null() && (lparam & 0xFFFF) == HTCLIENT {
                     let st = unsafe { &*state_ptr };
-                    let cur = if st.hover != HoverButton::None {
+                    let cur = if st.hover != HoverTarget::None {
                         load_hand_cursor()
                     } else {
                         load_arrow_cursor()
@@ -818,7 +961,7 @@ pub mod win32_teach {
                     let st = unsafe { &mut *state_ptr };
                     let x = (lparam as i16) as i32;
                     let y = ((lparam >> 16) as i16) as i32;
-                    let next_hover = hit_test_button(st, x, y);
+                    let next_hover = hit_test_target(st, x, y);
                     if !st.tracking_mouse {
                         let mut tme = TRACKMOUSEEVENT {
                             cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
@@ -843,8 +986,8 @@ pub mod win32_teach {
                 if !state_ptr.is_null() {
                     let st = unsafe { &mut *state_ptr };
                     st.tracking_mouse = false;
-                    if st.hover != HoverButton::None {
-                        st.hover = HoverButton::None;
+                    if st.hover != HoverTarget::None {
+                        st.hover = HoverTarget::None;
                         unsafe {
                             let _ = InvalidateRect(hwnd, ptr::null(), 0);
                         }
@@ -865,18 +1008,21 @@ pub mod win32_teach {
             }
             WM_LBUTTONDOWN => {
                 if !state_ptr.is_null() {
-                    let st = unsafe { &*state_ptr };
+                    let st = unsafe { &mut *state_ptr };
                     if !st.closing {
                         let x = (lparam as i16) as i32;
                         let y = ((lparam >> 16) as i16) as i32;
-                        match hit_test_button(st, x, y) {
-                            HoverButton::Submit => unsafe {
+                        match hit_test_target(st, x, y) {
+                            HoverTarget::Submit => unsafe {
                                 let _ = PostMessageW(hwnd, WM_APP_TEACH_SUBMIT, 0, 0);
                             },
-                            HoverButton::Cancel => unsafe {
+                            HoverTarget::Cancel => unsafe {
                                 let _ = PostMessageW(hwnd, WM_APP_TEACH_CANCEL, 0, 0);
                             },
-                            HoverButton::None => {
+                            HoverTarget::QuickPill(qm) => {
+                                apply_quick_mode_to_edit(st, qm);
+                            }
+                            HoverTarget::None => {
                                 if !st.edit_hwnd.is_null() {
                                     unsafe {
                                         let _ = SetFocus(st.edit_hwnd);
@@ -985,7 +1131,6 @@ pub mod win32_teach {
     fn paint_teach_card(hdc: HDC, state: &TeachPopupWinState) {
         let dpi = if state.dpi == 0 { BASE_DPI } else { state.dpi };
         let m = CardMetrics::compute(state.width, state.height, dpi);
-        let _ = m.pad_x;
 
         let full_rc = RECT {
             left: 0,
@@ -1022,6 +1167,7 @@ pub mod win32_teach {
 
         let font_badge = create_cleartype_ui_font(scale_px(-12, dpi), FW_SEMIBOLD);
         let font_chevron = create_cleartype_ui_font(scale_px(-17, dpi), FW_SEMIBOLD);
+        let font_pill = create_cleartype_ui_font(scale_px(-11, dpi), FW_SEMIBOLD);
         let font_note = create_cleartype_ui_font(scale_px(-11, dpi), FW_NORMAL);
         let font_btn = create_cleartype_ui_font(scale_px(-12, dpi), FW_SEMIBOLD);
 
@@ -1091,7 +1237,48 @@ pub mod win32_teach {
             );
         }
 
-        // 3. Footer caption + interactive hover/click Cancel & Primary Submit pill buttons
+        // 3. Quick Forced-Conversion Pill Bar (`[F6 かな] [F7 カナ] [F8 半ｶﾅ] [F9 全英] [F10 半英]`)
+        let pill_radius = scale_px(5, dpi);
+        unsafe {
+            if !font_pill.is_null() {
+                let _ = SelectObject(hdc, font_pill as HGDIOBJ);
+            }
+        }
+        for (qm, rc) in m.quick_pills {
+            let is_active = state.active_quick_mode == Some(qm);
+            let is_hovered = state.hover == HoverTarget::QuickPill(qm);
+            let (fill, border, text_col) = if is_active {
+                (COL_BADGE_ACTIVE_FILL, COL_ACCENT_CYAN, COL_ACCENT_CYAN)
+            } else if is_hovered {
+                (
+                    COL_BTN_SECONDARY_HOVER_FILL,
+                    COL_BTN_SECONDARY_HOVER_BORDER,
+                    COL_TEXT_BRIGHT,
+                )
+            } else {
+                (
+                    COL_BADGE_IDLE_FILL,
+                    COL_BADGE_IDLE_BORDER,
+                    COL_TEXT_SECONDARY,
+                )
+            };
+            draw_round_pill(hdc, rc, pill_radius, fill, border, 1);
+
+            let mut text_rc = rc;
+            let label_wide: Vec<u16> = qm.label().encode_utf16().collect();
+            unsafe {
+                SetTextColor(hdc, text_col);
+                let _ = DrawTextW(
+                    hdc,
+                    label_wide.as_ptr(),
+                    label_wide.len() as i32,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // 4. Footer caption + interactive hover/click Cancel & Primary Submit pill buttons
         let note_str = "次回から最優先で変換";
         let note_wide: Vec<u16> = note_str.encode_utf16().collect();
         let mut note_rc = m.footer_note_rc;
@@ -1110,7 +1297,7 @@ pub mod win32_teach {
         }
 
         let btn_radius = scale_px(6, dpi);
-        let cancel_hovered = state.hover == HoverButton::Cancel;
+        let cancel_hovered = state.hover == HoverTarget::Cancel;
         draw_round_pill(
             hdc,
             m.cancel_btn_rc,
@@ -1128,7 +1315,7 @@ pub mod win32_teach {
             1,
         );
 
-        let submit_hovered = state.hover == HoverButton::Submit;
+        let submit_hovered = state.hover == HoverTarget::Submit;
         draw_round_pill(
             hdc,
             m.submit_btn_rc,
@@ -1182,7 +1369,7 @@ pub mod win32_teach {
             if !old_font.is_null() {
                 let _ = SelectObject(hdc, old_font);
             }
-            for f in [font_btn, font_note, font_chevron, font_badge] {
+            for f in [font_btn, font_note, font_pill, font_chevron, font_badge] {
                 if !f.is_null() {
                     let _ = DeleteObject(f as HGDIOBJ);
                 }
@@ -1259,13 +1446,17 @@ pub mod win32_teach {
                 edit_bg_brush,
                 edit_font,
                 edit_font_dpi: BASE_DPI,
+                raw_keys: String::new(),
                 badge_text: "✦ 訂正・学習".to_string(),
                 context_text: String::new(),
+                active_quick_mode: None,
+                full_ascii_cycle: 0,
+                half_ascii_cycle: 0,
                 width: super::TEACH_POPUP_WIDTH_PX,
                 height: super::TEACH_POPUP_HEIGHT_PX,
                 dpi: BASE_DPI,
                 has_dwm_border,
-                hover: HoverButton::None,
+                hover: HoverTarget::None,
                 tracking_mouse: false,
                 closing: true,
                 on_event: Some(on_event),
@@ -1312,15 +1503,19 @@ pub mod win32_teach {
                 layout.dpi
             };
             self.state.closing = true;
-            self.state.hover = HoverButton::None;
+            self.state.hover = HoverTarget::None;
             self.state.tracking_mouse = false;
+            self.state.raw_keys.clone_from(&layout.raw_keys);
             self.state.badge_text.clone_from(&layout.badge_text);
             self.state.context_text.clone_from(&layout.context_text);
+            self.state.full_ascii_cycle = 0;
+            self.state.half_ascii_cycle = 0;
+            self.state.active_quick_mode =
+                detect_matching_quick_mode(&layout.raw_keys, initial_text);
             self.state.width = layout.width;
             self.state.height = layout.height;
             self.state.dpi = dpi;
 
-            // Rescale the child EDIT font and geometry whenever target monitor DPI or card size changes.
             if self.state.edit_font_dpi != dpi || self.state.edit_font.is_null() {
                 let new_font = create_cleartype_ui_font(scale_px(-16, dpi), FW_NORMAL);
                 if !new_font.is_null() {
@@ -1379,7 +1574,7 @@ pub mod win32_teach {
 
         pub fn hide(&mut self) {
             self.state.closing = true;
-            self.state.hover = HoverButton::None;
+            self.state.hover = HoverTarget::None;
             if !self.hwnd.is_null() {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1556,7 +1751,6 @@ mod tests {
         let mut det = CtrlDoubleTapDetector::new();
         let t0 = Instant::now();
 
-        // 1. Idle (`composing == false`): double-tap Ctrl must NEVER trigger!
         assert!(!det.on_test_key_down(VK_CONTROL, false, KeyModifiers::ctrl(), false, false, t0));
         det.on_test_key_up(VK_CONTROL, false, false, t0 + Duration::from_millis(60));
         assert!(!det.on_test_key_down(
@@ -1568,7 +1762,6 @@ mod tests {
             t0 + Duration::from_millis(140)
         ));
 
-        // 2. Composing chord (`Ctrl + J`): pressing `J` cancels tap detection!
         det.reset();
         assert!(!det.on_test_key_down(VK_CONTROL, false, KeyModifiers::ctrl(), true, false, t0));
         assert!(!det.on_test_key_down(
@@ -1589,7 +1782,6 @@ mod tests {
             t0 + Duration::from_millis(150)
         ));
 
-        // 3. Long hold (`> 350 ms`) with auto-repeats: must NOT trigger!
         det.reset();
         assert!(!det.on_test_key_down(VK_LCONTROL, false, KeyModifiers::ctrl(), true, false, t0));
         assert!(!det.on_test_key_down(
@@ -1610,7 +1802,6 @@ mod tests {
             t0 + Duration::from_millis(580)
         ));
 
-        // 4. Clean double-tap while composing: arms on 2nd OnTestKeyDown and consumes on OnKeyDown!
         det.reset();
         assert!(!det.on_test_key_down(VK_CONTROL, false, KeyModifiers::ctrl(), true, false, t0));
         det.on_test_key_up(VK_CONTROL, true, false, t0 + Duration::from_millis(75));
@@ -1635,9 +1826,9 @@ mod tests {
         assert!(lay.placed_to_side);
         assert_eq!(lay.x, 456 + TEACH_POPUP_SIDE_GAP_PX);
         assert_eq!(lay.y, 256);
+        assert_eq!(lay.raw_keys, "garoa");
         assert!(lay.header_text.contains("garoa"));
 
-        // Near right edge -> flips to the left side of the caret/composition!
         let right_caret = ScreenRect::new(1700, 300, 1890, 324);
         let flipped_left = TeachPopupLayout::compute(right_caret, None, work, "kawakami");
         assert!(flipped_left.placed_to_side);
@@ -1646,10 +1837,10 @@ mod tests {
             1700 - TEACH_POPUP_WIDTH_PX - TEACH_POPUP_SIDE_GAP_PX
         );
 
-        // Session layout formats `raw_keys -> initial_surface` and scales with High-DPI.
         let session_lay =
             TeachPopupLayout::compute_for_session(caret, None, work, "garoa", "ガロア", 144);
         assert_eq!(session_lay.context_text, "garoa  →  ガロア");
+        assert_eq!(session_lay.raw_keys, "garoa");
         assert_eq!(session_lay.width, scale_px(TEACH_POPUP_WIDTH_PX, 144));
         assert_eq!(session_lay.height, scale_px(TEACH_POPUP_HEIGHT_PX, 144));
     }

@@ -14,16 +14,22 @@ pub struct TrayStatusSummary {
     pub state_bytes: u64,
     pub live_conversion: bool,
     pub auto_jpen: bool,
+    pub forced_input_mode: halfcut_ipc::ForcedInputMode,
 }
 
 impl TrayStatusSummary {
     /// Formats the hover tooltip for `NOTIFYICONDATAW::szTip` (max 127 UTF-16 code units).
     pub fn tooltip_text(&self) -> String {
-        let mode_tag = match (self.live_conversion, self.auto_jpen) {
-            (true, true) => "ライブ変換+自動日英",
-            (true, false) => "ライブ変換",
-            (false, true) => "手動変換+自動日英",
-            (false, false) => "手動変換",
+        let mode_tag = match self.forced_input_mode {
+            halfcut_ipc::ForcedInputMode::Hiragana => "強制かな固定",
+            halfcut_ipc::ForcedInputMode::Katakana => "強制カナ固定",
+            halfcut_ipc::ForcedInputMode::HalfKatakana => "半角ｶﾅ固定",
+            halfcut_ipc::ForcedInputMode::Auto => match (self.live_conversion, self.auto_jpen) {
+                (true, true) => "ライブ変換+自動日英",
+                (true, false) => "ライブ変換",
+                (false, true) => "手動変換+自動日英",
+                (false, false) => "手動変換",
+            },
         };
         format!(
             "Halfcut Japanese IME v{} [{}]\n{}\n確定: {} / ZBT: {}",
@@ -235,6 +241,7 @@ mod tests {
             state_bytes: 2_459_686,
             live_conversion: true,
             auto_jpen: true,
+            forced_input_mode: halfcut_ipc::ForcedInputMode::Auto,
         };
         let tip = summary.tooltip_text();
         assert!(tip.encode_utf16().count() < 128);

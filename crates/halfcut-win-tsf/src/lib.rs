@@ -7,12 +7,13 @@ pub mod daemon_launcher;
 pub mod key_mapper;
 pub mod registry;
 pub mod teach_ui;
+pub mod translit;
 pub mod tsf_abi;
 pub mod win32_theme;
 
 pub use candidate_ui::{CandidatePopupLayout, ScreenRect};
 pub use com_tsf::{
-    ClassFactory, HalfcutEditSession, HalfcutTipService, active_dll_ref_count,
+    ClassFactory, HalfcutEditSession, HalfcutTipService, PRESERVED_KEY_COUNT, active_dll_ref_count,
     dll_can_unload_now_impl, dll_get_class_object_impl,
 };
 pub use composition::{
@@ -31,16 +32,19 @@ pub use key_mapper::{
 };
 pub use registry::{
     ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE,
-    GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F10, GUID_PRESERVED_KEY_KANJI,
-    GUID_PRESERVED_KEY_SHIFT_F10, GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_COMLESS,
-    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
-    GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
-    GUID_TFCAT_TIPCAP_UIELEMENTENABLED, Guid, HALFCUT_DLL_NAME, HALFCUT_LANGID_JA_JP,
-    HALFCUT_LOADER_DLL_NAME, HALFCUT_TIP_NAME, LEGACY_CLSID_HALFCUT_TIP_V010,
+    GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F6, GUID_PRESERVED_KEY_F7,
+    GUID_PRESERVED_KEY_F8, GUID_PRESERVED_KEY_F9, GUID_PRESERVED_KEY_F10, GUID_PRESERVED_KEY_F11,
+    GUID_PRESERVED_KEY_KANJI, GUID_PRESERVED_KEY_SHIFT_F6, GUID_PRESERVED_KEY_SHIFT_F7,
+    GUID_PRESERVED_KEY_SHIFT_F8, GUID_PRESERVED_KEY_SHIFT_F9, GUID_PRESERVED_KEY_SHIFT_F10,
+    GUID_TFCAT_TIP_KEYBOARD, GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SECUREMODE,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, Guid, HALFCUT_DLL_NAME,
+    HALFCUT_LANGID_JA_JP, HALFCUT_LOADER_DLL_NAME, HALFCUT_TIP_NAME, LEGACY_CLSID_HALFCUT_TIP_V010,
     generate_hklm_registration_reg_script, generate_registration_reg_script,
     generate_unregistration_reg_script, previous_halfcut_tip_clsids, tip_clsid_for_semver,
 };
 pub use teach_ui::{CtrlDoubleTapDetector, TeachPopupEvent, TeachPopupLayout};
+pub use translit::{ForcedModeBadge, TeachQuickMode};
 pub use win32_theme::{BASE_DPI, scale_px};
 
 #[cfg(test)]
@@ -223,6 +227,34 @@ mod tests {
         assert_eq!(
             map_vk_to_key(VK_OEM_PLUS, ctrl_shift, comp),
             KeyAction::Handle(WireKey::CommitAscii)
+        );
+        assert_eq!(
+            map_vk_to_key(b'J' as u16, ctrl_shift, comp),
+            KeyAction::Handle(WireKey::CommitHiragana)
+        );
+        assert_eq!(
+            map_vk_to_key(b'K' as u16, ctrl_shift, comp),
+            KeyAction::Handle(WireKey::CommitKatakana)
+        );
+        assert_eq!(
+            map_vk_to_key(b'O' as u16, ctrl_shift, comp),
+            KeyAction::Handle(WireKey::CommitHalfKatakana)
+        );
+        assert_eq!(
+            map_vk_to_key(b'L' as u16, ctrl_shift, comp),
+            KeyAction::Handle(WireKey::CommitFullAscii)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_F6, KeyModifiers::shift(), comp),
+            KeyAction::Handle(WireKey::CommitHiragana)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_F7, KeyModifiers::shift(), comp),
+            KeyAction::Handle(WireKey::CommitKatakana)
+        );
+        assert_eq!(
+            map_vk_to_key(VK_KANA, KeyModifiers::shift(), comp),
+            KeyAction::Handle(WireKey::F7)
         );
         // JIS dedicated 半角/全角 (VK_OEM_AUTO / VK_OEM_ENLW), 英数 (VK_OEM_ATTN), カタカナ (VK_OEM_FINISH)
         assert_eq!(
@@ -1307,7 +1339,10 @@ mod tests {
         assert_eq!(layout.x, 420);
         assert_eq!(layout.y, 328);
         assert_eq!(layout.formatted_rows, vec!["1. 日本語", "2. にほんご"]);
-        assert_eq!(doc.lock().unwrap().preserved_keys_registered, 6);
+        assert_eq!(
+            doc.lock().unwrap().preserved_keys_registered,
+            PRESERVED_KEY_COUNT
+        );
 
         // OnPreservedKey(GUID_PRESERVED_KEY_F10) with null `pic` -> resolves focused DocumentMgr::GetTop
         // and delivers WM_SYSKEYDOWN VK_F10 converting preedit to "nhng"!
@@ -1378,7 +1413,10 @@ mod tests {
             unsafe { (tip_vtbl.base.deactivate)(tip as *mut c_void) },
             S_OK
         );
-        assert_eq!(doc.lock().unwrap().preserved_keys_unregistered, 6);
+        assert_eq!(
+            doc.lock().unwrap().preserved_keys_unregistered,
+            PRESERVED_KEY_COUNT
+        );
         unsafe {
             com_release(tip as *mut c_void);
         }

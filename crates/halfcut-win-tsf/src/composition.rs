@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, WireImeView};
+use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, WireImeView, WireKey};
 
 use crate::daemon_launcher::ensure_daemon_running_async;
 use crate::key_mapper::{KeyAction, KeyContext, KeyModifiers, map_vk_with_char};
+use crate::translit::ForcedModeBadge;
 
 const TSF_CONNECT_TIMEOUT: Duration = Duration::from_millis(40);
 const TSF_IO_TIMEOUT: Duration = Duration::from_millis(600);
@@ -160,6 +161,7 @@ pub struct TsfTipController<B: TransportBackend> {
     composing: bool,
     selecting: bool,
     popup_visible: bool,
+    active_forced_mode: ForcedModeBadge,
     last_raw_preedit: String,
     last_display_preedit: String,
     backend: B,
@@ -173,6 +175,7 @@ impl<B: TransportBackend> TsfTipController<B> {
             composing: false,
             selecting: false,
             popup_visible: false,
+            active_forced_mode: ForcedModeBadge::Auto,
             last_raw_preedit: String::new(),
             last_display_preedit: String::new(),
             backend,
@@ -206,6 +209,10 @@ impl<B: TransportBackend> TsfTipController<B> {
 
     pub const fn is_popup_visible(&self) -> bool {
         self.popup_visible
+    }
+
+    pub const fn active_forced_mode(&self) -> ForcedModeBadge {
+        self.active_forced_mode
     }
 
     pub fn last_raw_preedit(&self) -> &str {
@@ -289,25 +296,63 @@ impl<B: TransportBackend> TsfTipController<B> {
             }
             KeyAction::PassThrough => (false, Vec::new()),
             KeyAction::Handle(key) => {
-                let req = IpcRequest::HandleKey {
-                    client_id: self.client_id,
-                    key,
-                };
-                match self.send_with_reconnect(&req) {
-                    Ok(IpcResponse::KeyOutcome {
-                        pass_through,
-                        committed,
-                        view,
-                    }) => {
-                        let actions = self.apply_outcome(committed, view);
-                        (!pass_through, actions)
-                    }
-                    Ok(_) | Err(_) => {
-                        let mut actions = Vec::new();
-                        self.clear_local_composition(&mut actions);
-                        (false, actions)
-                    }
+                let (eat, actions) = self.dispatch_wire_key_internal(key);
+                (eat, actions)
+            }
+        }
+    }
+
+    /// Dispatches an explicit `WireKey` (such as a mouse click on a candidate row or `[F6 かな]`
+    /// mode pill inside `Win32CandidateWindow`) through the controller and returns edit actions.
+    pub fn on_wire_key(&mut self, key: WireKey) -> Vec<TsfEditAction> {
+        if !self.ime_enabled || !self.composing {
+            return Vec::new();
+        }
+        let (_eat, actions) = self.dispatch_wire_key_internal(key);
+        actions
+    }
+
+    fn dispatch_wire_key_internal(&mut self, key: WireKey) -> (bool, Vec<TsfEditAction>) {
+        let prev_mode = self.active_forced_mode;
+        let next_mode_hint = match key {
+            WireKey::F6 => Some(ForcedModeBadge::Hiragana),
+            WireKey::F7 => Some(ForcedModeBadge::Katakana),
+            WireKey::F8 => Some(ForcedModeBadge::HalfKatakana),
+            WireKey::F9 => Some(ForcedModeBadge::FullAscii),
+            WireKey::F10 => Some(ForcedModeBadge::HalfAscii),
+            WireKey::ForceJapanese | WireKey::Escape => Some(ForcedModeBadge::Auto),
+            WireKey::TogglePreeditLang => Some(
+                if matches!(
+                    prev_mode,
+                    ForcedModeBadge::HalfAscii | ForcedModeBadge::FullAscii
+                ) {
+                    ForcedModeBadge::Auto
+                } else {
+                    ForcedModeBadge::HalfAscii
+                },
+            ),
+            _ => None,
+        };
+        let req = IpcRequest::HandleKey {
+            client_id: self.client_id,
+            key,
+        };
+        match self.send_with_reconnect(&req) {
+            Ok(IpcResponse::KeyOutcome {
+                pass_through,
+                committed,
+                view,
+            }) => {
+                if let Some(m) = next_mode_hint {
+                    self.active_forced_mode = m;
                 }
+                let actions = self.apply_outcome(committed, view);
+                (!pass_through, actions)
+            }
+            Ok(_) | Err(_) => {
+                let mut actions = Vec::new();
+                self.clear_local_composition(&mut actions);
+                (false, actions)
             }
         }
     }
@@ -417,6 +462,7 @@ impl<B: TransportBackend> TsfTipController<B> {
             self.composing = false;
         }
         self.selecting = false;
+        self.active_forced_mode = ForcedModeBadge::Auto;
         self.last_raw_preedit.clear();
         self.last_display_preedit.clear();
     }
@@ -440,6 +486,7 @@ impl<B: TransportBackend> TsfTipController<B> {
                 actions.push(TsfEditAction::CancelComposition);
             }
             self.composing = false;
+            self.active_forced_mode = ForcedModeBadge::Auto;
             self.last_raw_preedit.clear();
             self.last_display_preedit.clear();
         }
@@ -462,8 +509,11 @@ impl<B: TransportBackend> TsfTipController<B> {
         } else if self.composing {
             actions.push(TsfEditAction::CancelComposition);
             self.composing = false;
+            self.active_forced_mode = ForcedModeBadge::Auto;
             self.last_raw_preedit.clear();
             self.last_display_preedit.clear();
+        } else {
+            self.active_forced_mode = ForcedModeBadge::Auto;
         }
 
         let show_popup = view.composing && view.selecting && !view.candidates.is_empty();

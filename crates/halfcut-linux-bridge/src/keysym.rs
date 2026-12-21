@@ -110,8 +110,37 @@ pub fn translate_keysym_with_composing(
     }
 
     if composing && has_ctrl && !has_alt {
-        if has_shift && (keysym == b';' as u32 || keysym == b':' as u32) {
-            return KeyAction::Forward(WireKey::CommitAscii);
+        if has_shift {
+            match keysym {
+                x if x == b'j' as u32
+                    || x == b'J' as u32
+                    || x == b'u' as u32
+                    || x == b'U' as u32 =>
+                {
+                    return KeyAction::Forward(WireKey::CommitHiragana);
+                }
+                x if x == b'k' as u32
+                    || x == b'K' as u32
+                    || x == b'i' as u32
+                    || x == b'I' as u32 =>
+                {
+                    return KeyAction::Forward(WireKey::CommitKatakana);
+                }
+                x if x == b'o' as u32 || x == b'O' as u32 => {
+                    return KeyAction::Forward(WireKey::CommitHalfKatakana);
+                }
+                x if x == b'l' as u32
+                    || x == b'L' as u32
+                    || x == b'p' as u32
+                    || x == b'P' as u32 =>
+                {
+                    return KeyAction::Forward(WireKey::CommitFullAscii);
+                }
+                x if x == b';' as u32 || x == b':' as u32 || x == XK_RETURN => {
+                    return KeyAction::Forward(WireKey::CommitAscii);
+                }
+                _ => {}
+            }
         }
         if !has_shift {
             match keysym {
@@ -172,10 +201,34 @@ pub fn translate_keysym_with_composing(
                 KeyAction::Forward(WireKey::Space)
             }
         }
-        XK_F6 => KeyAction::Forward(WireKey::F6),
-        XK_F7 => KeyAction::Forward(WireKey::F7),
-        XK_F8 => KeyAction::Forward(WireKey::F8),
-        XK_F9 => KeyAction::Forward(WireKey::F9),
+        XK_F6 => {
+            if composing && has_shift {
+                KeyAction::Forward(WireKey::CommitHiragana)
+            } else {
+                KeyAction::Forward(WireKey::F6)
+            }
+        }
+        XK_F7 => {
+            if composing && has_shift {
+                KeyAction::Forward(WireKey::CommitKatakana)
+            } else {
+                KeyAction::Forward(WireKey::F7)
+            }
+        }
+        XK_F8 => {
+            if composing && has_shift {
+                KeyAction::Forward(WireKey::CommitHalfKatakana)
+            } else {
+                KeyAction::Forward(WireKey::F8)
+            }
+        }
+        XK_F9 => {
+            if composing && has_shift {
+                KeyAction::Forward(WireKey::CommitFullAscii)
+            } else {
+                KeyAction::Forward(WireKey::F9)
+            }
+        }
         XK_F10 => {
             if has_shift {
                 KeyAction::Forward(WireKey::CommitAscii)

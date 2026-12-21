@@ -12,7 +12,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use halfcut_ipc::IpcRequest;
+use halfcut_ipc::{ForcedInputMode, IpcRequest};
 use halfcutd::RunningDaemon;
 use halfcutd::tray_assets::{encode_utf16_fixed, render_halfcut_icon_bgra};
 
@@ -96,6 +96,10 @@ const IDM_SAVE_DELTA: i32 = 1002;
 const IDM_RESET_SESSION: i32 = 1003;
 const IDM_TOGGLE_LIVE_CONV: i32 = 1004;
 const IDM_TOGGLE_AUTO_JPEN: i32 = 1005;
+const IDM_MODE_AUTO: i32 = 1010;
+const IDM_MODE_HIRAGANA: i32 = 1011;
+const IDM_MODE_KATAKANA: i32 = 1012;
+const IDM_MODE_HALF_KATAKANA: i32 = 1013;
 const IDM_EXIT: i32 = 1009;
 
 #[repr(C)]
@@ -535,7 +539,11 @@ impl TrayWindowState {
         let title_line = to_wide_z(&format!("Halfcut Japanese IME v{}", summary.version));
         let model_line = to_wide_z(&summary.menu_model_line());
         let endpoint_line = to_wide_z(&format!("待機: {}", summary.endpoint));
-        let shortcut_line = to_wide_z("操作: F10 半角英数 · Ctrl×2 訂正学習");
+        let shortcut_line = to_wide_z("操作: F6〜F10 強制かな/カナ/英数 · Ctrl×2 訂正学習");
+        let mode_auto_line = to_wide_z("入力モード: 自動変換 (漢字・日英) (&A)");
+        let mode_hira_line = to_wide_z("入力モード: 強制ひらがな固定 (&H)");
+        let mode_kata_line = to_wide_z("入力モード: 強制カタカナ固定 (&K)");
+        let mode_hkata_line = to_wide_z("入力モード: 強制半角ｶﾀｶﾅ固定 (&W)");
         let live_conv_line = to_wide_z("ライブ漢字変換 (自動漢字変換) (&L)");
         let auto_jpen_line = to_wide_z("自動日英認識 (モードレス英語) (&E)");
         let reload_line = to_wide_z("モデル・辞書を再読み込み (&R)");
@@ -550,6 +558,14 @@ impl TrayWindowState {
                 0
             };
         let jpen_flags = MF_STRING | if summary.auto_jpen { MF_CHECKED } else { 0 };
+        let mode_flag = |m: ForcedInputMode| -> UINT {
+            MF_STRING
+                | if summary.forced_input_mode == m {
+                    MF_CHECKED
+                } else {
+                    0
+                }
+        };
 
         unsafe {
             let _ = AppendMenuW(
@@ -575,6 +591,31 @@ impl TrayWindowState {
                 MF_STRING | MF_GRAYED | MF_DISABLED,
                 0,
                 shortcut_line.as_ptr(),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+            let _ = AppendMenuW(
+                hmenu,
+                mode_flag(ForcedInputMode::Auto),
+                IDM_MODE_AUTO as usize,
+                mode_auto_line.as_ptr(),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                mode_flag(ForcedInputMode::Hiragana),
+                IDM_MODE_HIRAGANA as usize,
+                mode_hira_line.as_ptr(),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                mode_flag(ForcedInputMode::Katakana),
+                IDM_MODE_KATAKANA as usize,
+                mode_kata_line.as_ptr(),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                mode_flag(ForcedInputMode::HalfKatakana),
+                IDM_MODE_HALF_KATAKANA as usize,
+                mode_hkata_line.as_ptr(),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
             let _ = AppendMenuW(
@@ -634,6 +675,30 @@ impl TrayWindowState {
         }
 
         match selected_cmd {
+            IDM_MODE_AUTO => {
+                if let Ok(mut guard) = self.daemon.core.lock() {
+                    guard.set_forced_input_mode(ForcedInputMode::Auto);
+                }
+                self.refresh_tooltip();
+            }
+            IDM_MODE_HIRAGANA => {
+                if let Ok(mut guard) = self.daemon.core.lock() {
+                    guard.set_forced_input_mode(ForcedInputMode::Hiragana);
+                }
+                self.refresh_tooltip();
+            }
+            IDM_MODE_KATAKANA => {
+                if let Ok(mut guard) = self.daemon.core.lock() {
+                    guard.set_forced_input_mode(ForcedInputMode::Katakana);
+                }
+                self.refresh_tooltip();
+            }
+            IDM_MODE_HALF_KATAKANA => {
+                if let Ok(mut guard) = self.daemon.core.lock() {
+                    guard.set_forced_input_mode(ForcedInputMode::HalfKatakana);
+                }
+                self.refresh_tooltip();
+            }
             IDM_TOGGLE_LIVE_CONV => {
                 if let Ok(mut guard) = self.daemon.core.lock() {
                     let next = !guard.is_live_conversion();

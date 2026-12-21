@@ -21,12 +21,16 @@ use crate::composition::{
 use crate::daemon_launcher::ensure_daemon_running_async;
 use crate::key_mapper::KeyModifiers;
 use crate::registry::{
-    CLSID_HALFCUT_TIP, GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F10,
-    GUID_PRESERVED_KEY_KANJI, GUID_PRESERVED_KEY_SHIFT_F10, Guid,
+    CLSID_HALFCUT_TIP, GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F6, GUID_PRESERVED_KEY_F7,
+    GUID_PRESERVED_KEY_F8, GUID_PRESERVED_KEY_F9, GUID_PRESERVED_KEY_F10, GUID_PRESERVED_KEY_F11,
+    GUID_PRESERVED_KEY_KANJI, GUID_PRESERVED_KEY_SHIFT_F6, GUID_PRESERVED_KEY_SHIFT_F7,
+    GUID_PRESERVED_KEY_SHIFT_F8, GUID_PRESERVED_KEY_SHIFT_F9, GUID_PRESERVED_KEY_SHIFT_F10, Guid,
 };
 use crate::teach_ui::CtrlDoubleTapDetector;
 #[cfg(target_os = "windows")]
 use crate::teach_ui::{TeachPopupEvent, TeachPopupLayout};
+#[cfg(target_os = "windows")]
+use crate::translit::ForcedModeBadge;
 use crate::tsf_abi::*;
 
 struct PreservedKeySpec {
@@ -35,6 +39,15 @@ struct PreservedKeySpec {
     desc: &'static [u16],
 }
 
+const DESC_FORCED_MODE: &[u16] = &[
+    b'H' as u16,
+    b'a' as u16,
+    b'l' as u16,
+    b'f' as u16,
+    b'c' as u16,
+    b'u' as u16,
+    b't' as u16,
+];
 const DESC_F10: &[u16] = &[b'F' as u16, b'1' as u16, b'0' as u16];
 const DESC_SHIFT_F10: &[u16] = &[
     b'S' as u16,
@@ -57,6 +70,70 @@ const DESC_ONOFF: &[u16] = &[
 
 const PRESERVED_KEY_SPECS: &[PreservedKeySpec] = &[
     PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_F6,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F6 as u32,
+            uModifiers: 0,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_SHIFT_F6,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F6 as u32,
+            uModifiers: TF_MOD_SHIFT,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_F7,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F7 as u32,
+            uModifiers: 0,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_SHIFT_F7,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F7 as u32,
+            uModifiers: TF_MOD_SHIFT,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_F8,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F8 as u32,
+            uModifiers: 0,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_SHIFT_F8,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F8 as u32,
+            uModifiers: TF_MOD_SHIFT,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_F9,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F9 as u32,
+            uModifiers: 0,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_SHIFT_F9,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F9 as u32,
+            uModifiers: TF_MOD_SHIFT,
+        },
+        desc: DESC_FORCED_MODE,
+    },
+    PreservedKeySpec {
         guid: GUID_PRESERVED_KEY_F10,
         prekey: TF_PRESERVEDKEY {
             uVKey: crate::key_mapper::VK_F10 as u32,
@@ -71,6 +148,14 @@ const PRESERVED_KEY_SPECS: &[PreservedKeySpec] = &[
             uModifiers: TF_MOD_SHIFT,
         },
         desc: DESC_SHIFT_F10,
+    },
+    PreservedKeySpec {
+        guid: GUID_PRESERVED_KEY_F11,
+        prekey: TF_PRESERVEDKEY {
+            uVKey: crate::key_mapper::VK_F11 as u32,
+            uModifiers: 0,
+        },
+        desc: DESC_FORCED_MODE,
     },
     PreservedKeySpec {
         guid: GUID_PRESERVED_KEY_ALT_TILDE,
@@ -105,6 +190,8 @@ const PRESERVED_KEY_SPECS: &[PreservedKeySpec] = &[
         desc: DESC_ONOFF,
     },
 ];
+
+pub const PRESERVED_KEY_COUNT: u32 = PRESERVED_KEY_SPECS.len() as u32;
 
 pub static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "windows")]
@@ -996,10 +1083,28 @@ unsafe extern "system" fn key_sink_on_preserved_key(
         return E_POINTER;
     }
     let guid = unsafe { *rguid };
-    let (vk, mods) = if guid == GUID_PRESERVED_KEY_F10 {
+    let (vk, mods) = if guid == GUID_PRESERVED_KEY_F6 {
+        (crate::key_mapper::VK_F6, KeyModifiers::none())
+    } else if guid == GUID_PRESERVED_KEY_SHIFT_F6 {
+        (crate::key_mapper::VK_F6, KeyModifiers::shift())
+    } else if guid == GUID_PRESERVED_KEY_F7 {
+        (crate::key_mapper::VK_F7, KeyModifiers::none())
+    } else if guid == GUID_PRESERVED_KEY_SHIFT_F7 {
+        (crate::key_mapper::VK_F7, KeyModifiers::shift())
+    } else if guid == GUID_PRESERVED_KEY_F8 {
+        (crate::key_mapper::VK_F8, KeyModifiers::none())
+    } else if guid == GUID_PRESERVED_KEY_SHIFT_F8 {
+        (crate::key_mapper::VK_F8, KeyModifiers::shift())
+    } else if guid == GUID_PRESERVED_KEY_F9 {
+        (crate::key_mapper::VK_F9, KeyModifiers::none())
+    } else if guid == GUID_PRESERVED_KEY_SHIFT_F9 {
+        (crate::key_mapper::VK_F9, KeyModifiers::shift())
+    } else if guid == GUID_PRESERVED_KEY_F10 {
         (crate::key_mapper::VK_F10, KeyModifiers::none())
     } else if guid == GUID_PRESERVED_KEY_SHIFT_F10 {
         (crate::key_mapper::VK_F10, KeyModifiers::shift())
+    } else if guid == GUID_PRESERVED_KEY_F11 {
+        (crate::key_mapper::VK_F11, KeyModifiers::none())
     } else if guid == GUID_PRESERVED_KEY_ALT_TILDE {
         (crate::key_mapper::VK_OEM_3, KeyModifiers::alt())
     } else if guid == GUID_PRESERVED_KEY_KANJI {
@@ -1377,10 +1482,21 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
     // before issuing ANY TSF COM or Win32 window calls (`StartComposition`, `EndComposition`,
     // `SetText`, `CreateWindowExW`, `SetWindowPos`, `ShowWindow`), which can synchronously
     // re-enter our TSF sinks on the same thread.
-    let (mut active_comp, mut caret_rect) = match svc.state.lock() {
+    let (
+        mut active_comp,
+        mut caret_rect,
+        ctrl_composing,
+        ctrl_selecting,
+        forced_mode,
+        had_last_popup,
+    ) = match svc.state.lock() {
         Ok(mut guard) => (
             std::mem::replace(&mut guard.composition, ptr::null_mut()),
             guard.last_caret_rect,
+            guard.controller.is_composing(),
+            guard.controller.is_selecting(),
+            guard.controller.active_forced_mode(),
+            guard.last_popup_layout.is_some(),
         ),
         Err(_) => return E_FAIL,
     };
@@ -1518,7 +1634,8 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
 
                     let layout = CandidatePopupLayout::compute_with_dpi(
                         caret_rect, work_area, &items, selected, dpi,
-                    );
+                    )
+                    .map(|l| l.with_active_mode(forced_mode));
                     popup_change = Some(layout);
                 } else {
                     popup_change = Some(None);
@@ -1526,6 +1643,30 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
             }
         }
     }
+
+    #[cfg(target_os = "windows")]
+    if !es.open_teach_after {
+        if ctrl_composing && !ctrl_selecting && forced_mode != ForcedModeBadge::Auto {
+            let (work_area, dpi) = crate::win32_theme::win32_gdi::query_work_area_and_dpi_for_rect(
+                caret_rect,
+                ptr::null_mut(),
+            );
+            let strip = CandidatePopupLayout::compute_mode_strip_with_dpi(
+                caret_rect,
+                work_area,
+                forced_mode,
+                dpi,
+            );
+            popup_change = Some(Some(strip));
+        } else if (!ctrl_composing || (!ctrl_selecting && forced_mode == ForcedModeBadge::Auto))
+            && popup_change.is_none()
+            && had_last_popup
+        {
+            popup_change = Some(None);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (ctrl_composing, ctrl_selecting, forced_mode, had_last_popup);
 
     #[cfg(target_os = "windows")]
     let mut popup_win = None;
@@ -1559,7 +1700,11 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
             Some(lay) if still_active => {
                 let mut win = popup_win.unwrap_or_else(|| {
                     let hinst = win_reg::resolve_dll_hinstance();
-                    crate::candidate_ui::win32_popup::Win32CandidateWindow::new(hinst)
+                    crate::candidate_ui::win32_popup::Win32CandidateWindow::with_action_callback(
+                        hinst,
+                        Some(on_win32_candidate_popup_action),
+                        es.tip as *mut c_void,
+                    )
                 });
                 win.show_layout(&lay);
                 if let Ok(mut guard) = svc.state.lock()
@@ -1598,6 +1743,53 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
     }
 
     S_OK
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn on_win32_candidate_popup_action(ctx: *mut c_void, wire_key: halfcut_ipc::WireKey) {
+    if ctx.is_null() {
+        return;
+    }
+    let outer = ctx as *mut HalfcutTipService;
+    let svc = unsafe { &*outer };
+
+    let (actions, tid, ptim) = match svc.state.lock() {
+        Ok(mut g) => {
+            if g.pending_teach.is_some() || g.thread_mgr.is_null() {
+                return;
+            }
+            let act = g.controller.on_wire_key(wire_key);
+            if act.is_empty() {
+                return;
+            }
+            let tm = g.thread_mgr;
+            unsafe {
+                com_add_ref(tm as *mut c_void);
+            }
+            (act, g.tid, tm)
+        }
+        Err(_) => return,
+    };
+
+    let target_pic = unsafe { resolve_top_context_from_thread_mgr(ptim) };
+    if !target_pic.is_null() {
+        let session = unsafe { HalfcutEditSession::new_boxed(outer, target_pic, actions) };
+        let mut hr_session: HRESULT = S_OK;
+        unsafe {
+            let _ = ((*(*target_pic).lp_vtbl).request_edit_session)(
+                target_pic as *mut c_void,
+                tid,
+                session as *mut c_void,
+                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                &mut hr_session,
+            );
+            com_release(session as *mut c_void);
+            com_release(target_pic as *mut c_void);
+        }
+    }
+    unsafe {
+        com_release(ptim as *mut c_void);
+    }
 }
 
 #[cfg(target_os = "windows")]

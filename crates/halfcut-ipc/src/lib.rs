@@ -12,6 +12,15 @@ pub const DEFAULT_TCP_ADDR: &str = "127.0.0.1:41919";
 pub const IPC_MAGIC: [u8; 4] = *b"HCIP";
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ForcedInputMode {
+    #[default]
+    Auto,
+    Hiragana,
+    Katakana,
+    HalfKatakana,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WireKey {
     Char(char),
@@ -26,6 +35,10 @@ pub enum WireKey {
     F8,
     F9,
     F10,
+    CommitHiragana,
+    CommitKatakana,
+    CommitHalfKatakana,
+    CommitFullAscii,
     CommitAscii,
     TogglePreeditLang,
     ForceJapanese,
@@ -73,6 +86,10 @@ pub enum IpcRequest {
         live_conversion: bool,
         auto_jpen: bool,
     },
+    GetForcedInputMode,
+    SetForcedInputMode {
+        mode: ForcedInputMode,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -113,6 +130,7 @@ pub enum IpcResponse {
         live_conversion: bool,
         auto_jpen: bool,
     },
+    ForcedInputMode(ForcedInputMode),
     Ack,
     Error(String),
 }
@@ -183,6 +201,26 @@ mod tests {
                 client_id: 2,
                 key: WireKey::CommitAscii,
             },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::CommitHiragana,
+            },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::CommitKatakana,
+            },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::CommitHalfKatakana,
+            },
+            IpcRequest::HandleKey {
+                client_id: 2,
+                key: WireKey::CommitFullAscii,
+            },
+            IpcRequest::GetForcedInputMode,
+            IpcRequest::SetForcedInputMode {
+                mode: ForcedInputMode::Hiragana,
+            },
         ];
 
         for req in requests {
@@ -233,6 +271,7 @@ mod tests {
                 live_conversion: true,
                 auto_jpen: true,
             },
+            IpcResponse::ForcedInputMode(ForcedInputMode::Katakana),
             IpcResponse::Ack,
             IpcResponse::Error("something failed".to_string()),
         ];

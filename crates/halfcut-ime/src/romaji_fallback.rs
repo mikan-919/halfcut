@@ -18,6 +18,12 @@ pub fn romaji_to_hiragana_for_convert(input: &str) -> String {
     convert_romaji_impl(input, true)
 }
 
+/// Converts Romaji to Hiragana under explicit forced Kana/Katakana mode (`F6`/`F7`/`F8`),
+/// normalizing even all-uppercase / acronym runs (`"NIHONGO"` -> `"にほんご"`, `"API"` -> `"あぴ"`).
+pub fn romaji_to_hiragana_forced(input: &str, resolve_trailing_n: bool) -> String {
+    convert_romaji_impl(&input.to_ascii_lowercase(), resolve_trailing_n)
+}
+
 /// Returns `true` when `raw_input` is an all-lowercase consonant-only skeleton (`"nhng"`, `"rgt"`, `"kntw"`),
 /// excluding standard SKK / Google Japanese Input `z`-prefix symbol shortcuts (`zh`/`zj`/`zk`/`zl`).
 pub fn is_pure_consonant_skeleton(raw_input: &str) -> bool {

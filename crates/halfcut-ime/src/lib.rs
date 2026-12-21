@@ -49,6 +49,14 @@ pub enum KeyInput {
     F8,
     F9,
     F10,
+    /// 1-stroke direct commit as pure Hiragana (`Shift+F6` / `Ctrl+Shift+J`).
+    CommitHiragana,
+    /// 1-stroke direct commit as Full-width Katakana (`Shift+F7` / `Ctrl+Shift+K`).
+    CommitKatakana,
+    /// 1-stroke direct commit as Half-width Katakana (`Shift+F8` / `Ctrl+Shift+O`).
+    CommitHalfKatakana,
+    /// 1-stroke direct commit as Full-width Alphanumeric (`Shift+F9` / `Ctrl+Shift+L`).
+    CommitFullAscii,
     /// 1-stroke direct commit as Half-width ASCII (`F11` / `Shift+F10`, teaching ZBT English immediately!).
     CommitAscii,
     /// Mid-composition language flip (`半角/全角` / `Alt+~` while composing: Japanese ⇔ Raw ASCII).
@@ -112,6 +120,16 @@ fn to_ascii_title_case(raw: &str) -> String {
     out
 }
 
+/// Persistent session-wide forced Kana / Katakana input mode (selectable from the System Tray or IPC).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ForcedInputMode {
+    #[default]
+    Auto,
+    Hiragana,
+    Katakana,
+    HalfKatakana,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum PreeditOverride {
     #[default]
@@ -160,12 +178,14 @@ pub struct ImeSession {
     opts: ConvertOptions,
     live_conversion: bool,
     auto_jpen: bool,
+    forced_input_mode: ForcedInputMode,
     phase: ImePhase,
     raw_preedit: String,
     display_preedit: String,
     candidates: Vec<String>,
     selected_idx: usize,
     hiragana_locked: bool,
+    resolve_trailing_n_in_preview: bool,
     preedit_override: PreeditOverride,
     ends_with_english: bool,
     is_all_english: bool,
@@ -200,12 +220,14 @@ impl ImeSession {
             opts,
             live_conversion: true,
             auto_jpen: true,
+            forced_input_mode: ForcedInputMode::Auto,
             phase: ImePhase::Idle,
             raw_preedit: String::new(),
             display_preedit: String::new(),
             candidates: Vec::new(),
             selected_idx: 0,
             hiragana_locked: false,
+            resolve_trailing_n_in_preview: false,
             preedit_override: PreeditOverride::Auto,
             ends_with_english: false,
             is_all_english: false,
@@ -258,6 +280,40 @@ impl ImeSession {
         self.last_stable_surface.clear();
         if self.phase == ImePhase::Composing {
             self.update_composing_preview();
+        }
+    }
+
+    pub const fn forced_input_mode(&self) -> ForcedInputMode {
+        self.forced_input_mode
+    }
+
+    pub fn set_forced_input_mode(&mut self, mode: ForcedInputMode) {
+        self.forced_input_mode = mode;
+        self.invalidate_caches();
+        if self.phase == ImePhase::Composing {
+            self.apply_default_forced_input_override();
+            self.update_composing_preview();
+        }
+    }
+
+    fn apply_default_forced_input_override(&mut self) {
+        match self.forced_input_mode {
+            ForcedInputMode::Auto => {
+                self.preedit_override = PreeditOverride::Auto;
+                self.hiragana_locked = false;
+            }
+            ForcedInputMode::Hiragana => {
+                self.preedit_override = PreeditOverride::ForceHiragana;
+                self.hiragana_locked = true;
+            }
+            ForcedInputMode::Katakana => {
+                self.preedit_override = PreeditOverride::ForceKatakana;
+                self.hiragana_locked = false;
+            }
+            ForcedInputMode::HalfKatakana => {
+                self.preedit_override = PreeditOverride::ForceHalfKatakana;
+                self.hiragana_locked = false;
+            }
         }
     }
 
@@ -318,6 +374,7 @@ impl ImeSession {
             .collect();
         if !clean.is_empty() {
             self.phase = ImePhase::Composing;
+            self.apply_default_forced_input_override();
             self.raw_preedit = clean;
             self.update_composing_preview();
         }
@@ -365,6 +422,8 @@ impl ImeSession {
         match key {
             KeyInput::Char(c) if is_printable_ascii(c) => {
                 self.phase = ImePhase::Composing;
+                self.resolve_trailing_n_in_preview = false;
+                self.apply_default_forced_input_override();
                 self.raw_preedit.push(c);
                 self.update_composing_preview();
                 ImeOutcome::Updated(self.view())
@@ -376,12 +435,14 @@ impl ImeSession {
     fn handle_composing(&mut self, key: KeyInput) -> ImeOutcome {
         match key {
             KeyInput::Char(c) if is_printable_ascii(c) => {
+                self.resolve_trailing_n_in_preview = false;
                 if self.raw_preedit.len() + c.len_utf8() > MAX_PREEDIT_BYTES {
                     let committed = self.resolve_composing_commit_text();
                     let raw = self.raw_preedit.clone();
                     self.commit_to_engine(&raw, &committed);
                     self.clear_preedit_state();
                     self.phase = ImePhase::Composing;
+                    self.apply_default_forced_input_override();
                     self.raw_preedit.push(c);
                     self.update_composing_preview();
                     ImeOutcome::Committed {
@@ -424,7 +485,11 @@ impl ImeSession {
                 self.enter_selecting_at_first()
             }
             KeyInput::ShiftSpace | KeyInput::Tab => self.enter_selecting_at_first(),
-            KeyInput::CommitAscii => self.commit_ascii_immediately(),
+            KeyInput::CommitHiragana
+            | KeyInput::CommitKatakana
+            | KeyInput::CommitHalfKatakana
+            | KeyInput::CommitFullAscii
+            | KeyInput::CommitAscii => self.commit_forced_mode_immediately(key),
             KeyInput::TogglePreeditLang => self.toggle_composing_language(),
             KeyInput::ForceJapanese => self.apply_force_japanese_in_composing(),
             KeyInput::F6 | KeyInput::F7 | KeyInput::F8 | KeyInput::F9 | KeyInput::F10 => {
@@ -435,6 +500,7 @@ impl ImeSession {
                 self.commit_candidate_at(idx)
             }
             KeyInput::Backspace => {
+                self.resolve_trailing_n_in_preview = false;
                 self.raw_preedit.pop();
                 if self.raw_preedit.is_empty() {
                     self.clear_preedit_state();
@@ -492,6 +558,8 @@ impl ImeSession {
             KeyInput::Char(c) if is_printable_ascii(c) => {
                 let committed = self.commit_current_selection();
                 self.phase = ImePhase::Composing;
+                self.resolve_trailing_n_in_preview = false;
+                self.apply_default_forced_input_override();
                 self.raw_preedit.push(c);
                 self.update_composing_preview();
                 ImeOutcome::Committed {
@@ -515,7 +583,11 @@ impl ImeSession {
                 self.sync_display_preedit();
                 ImeOutcome::Updated(self.view())
             }
-            KeyInput::CommitAscii => self.commit_ascii_immediately(),
+            KeyInput::CommitHiragana
+            | KeyInput::CommitKatakana
+            | KeyInput::CommitHalfKatakana
+            | KeyInput::CommitFullAscii
+            | KeyInput::CommitAscii => self.commit_forced_mode_immediately(key),
             KeyInput::TogglePreeditLang => {
                 self.phase = ImePhase::Composing;
                 self.toggle_composing_language()
@@ -568,13 +640,34 @@ impl ImeSession {
         ImeOutcome::Updated(self.view())
     }
 
-    fn commit_ascii_immediately(&mut self) -> ImeOutcome {
+    fn commit_forced_mode_immediately(&mut self, key: KeyInput) -> ImeOutcome {
         if self.raw_preedit.is_empty() {
             return ImeOutcome::PassThrough;
         }
-        let chosen = match self.preedit_override {
-            PreeditOverride::ForceAscii(cycle) => cycle.apply(&self.raw_preedit),
-            _ => self.raw_preedit.clone(),
+        let chosen = match key {
+            KeyInput::CommitHiragana => {
+                romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true)
+            }
+            KeyInput::CommitKatakana => {
+                let h = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
+                jpen_segmenter::to_fullwidth_katakana(&h)
+            }
+            KeyInput::CommitHalfKatakana => {
+                let h = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
+                jpen_segmenter::to_halfwidth_katakana(&h)
+            }
+            KeyInput::CommitFullAscii => {
+                let ascii = match self.preedit_override {
+                    PreeditOverride::ForceFullAscii(cycle) => cycle.apply(&self.raw_preedit),
+                    _ => self.raw_preedit.clone(),
+                };
+                jpen_segmenter::to_fullwidth_ascii(&ascii)
+            }
+            KeyInput::CommitAscii => match self.preedit_override {
+                PreeditOverride::ForceAscii(cycle) => cycle.apply(&self.raw_preedit),
+                _ => self.raw_preedit.clone(),
+            },
+            _ => return ImeOutcome::PassThrough,
         };
         let raw = self.raw_preedit.clone();
         self.commit_to_engine(&raw, &chosen);
@@ -607,10 +700,17 @@ impl ImeSession {
         self.preedit_override = match key {
             KeyInput::F6 => {
                 self.hiragana_locked = true;
+                self.resolve_trailing_n_in_preview = true;
                 PreeditOverride::ForceHiragana
             }
-            KeyInput::F7 => PreeditOverride::ForceKatakana,
-            KeyInput::F8 => PreeditOverride::ForceHalfKatakana,
+            KeyInput::F7 => {
+                self.resolve_trailing_n_in_preview = true;
+                PreeditOverride::ForceKatakana
+            }
+            KeyInput::F8 => {
+                self.resolve_trailing_n_in_preview = true;
+                PreeditOverride::ForceHalfKatakana
+            }
             KeyInput::F9 => match self.preedit_override {
                 PreeditOverride::ForceFullAscii(cycle) => {
                     PreeditOverride::ForceFullAscii(cycle.next(raw_is_all_lower))
@@ -692,18 +792,21 @@ impl ImeSession {
             .chars()
             .filter(|c| c.is_ascii_alphabetic())
             .all(|c| c.is_ascii_lowercase());
-        let full_hira = romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit);
+        let full_hira = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
         let target = match key {
             KeyInput::F6 => {
                 self.hiragana_locked = true;
+                self.resolve_trailing_n_in_preview = true;
                 self.preedit_override = PreeditOverride::ForceHiragana;
                 full_hira
             }
             KeyInput::F7 => {
+                self.resolve_trailing_n_in_preview = true;
                 self.preedit_override = PreeditOverride::ForceKatakana;
                 jpen_segmenter::to_fullwidth_katakana(&full_hira)
             }
             KeyInput::F8 => {
+                self.resolve_trailing_n_in_preview = true;
                 self.preedit_override = PreeditOverride::ForceHalfKatakana;
                 jpen_segmenter::to_halfwidth_katakana(&full_hira)
             }
@@ -787,14 +890,14 @@ impl ImeSession {
                 return jpen_segmenter::to_fullwidth_ascii(&cycle.apply(&self.raw_preedit));
             }
             PreeditOverride::ForceHiragana => {
-                return romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit);
+                return romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
             }
             PreeditOverride::ForceKatakana => {
-                let h = romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit);
+                let h = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
                 return jpen_segmenter::to_fullwidth_katakana(&h);
             }
             PreeditOverride::ForceHalfKatakana => {
-                let h = romaji_fallback::romaji_to_hiragana_for_convert(&self.raw_preedit);
+                let h = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
                 return jpen_segmenter::to_halfwidth_katakana(&h);
             }
             PreeditOverride::Auto | PreeditOverride::ForceJapanese => {}
@@ -864,9 +967,14 @@ impl ImeSession {
             PreeditOverride::ForceHiragana => {
                 self.ends_with_english = false;
                 self.is_all_english = false;
-                let (_, tail, stable_hira) =
-                    jpen_segmenter::split_japanese_pending_tail(&self.raw_preedit);
-                let live_hira = format!("{stable_hira}{tail}");
+                let live_hira = if self.resolve_trailing_n_in_preview {
+                    romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true)
+                } else {
+                    let lower = self.raw_preedit.to_ascii_lowercase();
+                    let (_, tail, stable_hira) =
+                        jpen_segmenter::split_japanese_pending_tail(&lower);
+                    format!("{stable_hira}{tail}")
+                };
                 self.display_preedit.clone_from(&live_hira);
                 self.candidates.clear();
                 push_unique(&mut self.candidates, live_hira);
@@ -876,13 +984,19 @@ impl ImeSession {
             PreeditOverride::ForceKatakana => {
                 self.ends_with_english = false;
                 self.is_all_english = false;
-                let (_, tail, stable_hira) =
-                    jpen_segmenter::split_japanese_pending_tail(&self.raw_preedit);
-                let live_kata = format!(
-                    "{}{}",
-                    jpen_segmenter::to_fullwidth_katakana(&stable_hira),
-                    tail
-                );
+                let live_kata = if self.resolve_trailing_n_in_preview {
+                    let h = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
+                    jpen_segmenter::to_fullwidth_katakana(&h)
+                } else {
+                    let lower = self.raw_preedit.to_ascii_lowercase();
+                    let (_, tail, stable_hira) =
+                        jpen_segmenter::split_japanese_pending_tail(&lower);
+                    format!(
+                        "{}{}",
+                        jpen_segmenter::to_fullwidth_katakana(&stable_hira),
+                        tail
+                    )
+                };
                 self.display_preedit.clone_from(&live_kata);
                 self.candidates.clear();
                 push_unique(&mut self.candidates, live_kata);
@@ -892,13 +1006,19 @@ impl ImeSession {
             PreeditOverride::ForceHalfKatakana => {
                 self.ends_with_english = false;
                 self.is_all_english = false;
-                let (_, tail, stable_hira) =
-                    jpen_segmenter::split_japanese_pending_tail(&self.raw_preedit);
-                let live_hk = format!(
-                    "{}{}",
-                    jpen_segmenter::to_halfwidth_katakana(&stable_hira),
-                    tail
-                );
+                let live_hk = if self.resolve_trailing_n_in_preview {
+                    let h = romaji_fallback::romaji_to_hiragana_forced(&self.raw_preedit, true);
+                    jpen_segmenter::to_halfwidth_katakana(&h)
+                } else {
+                    let lower = self.raw_preedit.to_ascii_lowercase();
+                    let (_, tail, stable_hira) =
+                        jpen_segmenter::split_japanese_pending_tail(&lower);
+                    format!(
+                        "{}{}",
+                        jpen_segmenter::to_halfwidth_katakana(&stable_hira),
+                        tail
+                    )
+                };
                 self.display_preedit.clone_from(&live_hk);
                 self.candidates.clear();
                 push_unique(&mut self.candidates, live_hk);
@@ -1066,7 +1186,37 @@ impl ImeSession {
         }
         let raw = self.raw_preedit.clone();
         let top_k = self.opts.top_k.max(6);
-        self.candidates = self.compute_ranked_candidates(&raw, top_k, false);
+        let mut cands = self.compute_ranked_candidates(&raw, top_k, false);
+        // When an explicit per-clause forced override (`F6`..`F10`) was active in `Composing`
+        // (and not a persistent global `ForcedInputMode`, where `Space` converts to Kanji on demand),
+        // promote the forced surface to #1 so opening the candidate list doesn't discard `F6`/`F7`!
+        if self.forced_input_mode == ForcedInputMode::Auto {
+            let forced_top = match self.preedit_override {
+                PreeditOverride::ForceHiragana => {
+                    Some(romaji_fallback::romaji_to_hiragana_forced(&raw, true))
+                }
+                PreeditOverride::ForceKatakana => {
+                    let h = romaji_fallback::romaji_to_hiragana_forced(&raw, true);
+                    Some(jpen_segmenter::to_fullwidth_katakana(&h))
+                }
+                PreeditOverride::ForceHalfKatakana => {
+                    let h = romaji_fallback::romaji_to_hiragana_forced(&raw, true);
+                    Some(jpen_segmenter::to_halfwidth_katakana(&h))
+                }
+                PreeditOverride::ForceFullAscii(cycle) => {
+                    Some(jpen_segmenter::to_fullwidth_ascii(&cycle.apply(&raw)))
+                }
+                PreeditOverride::ForceAscii(cycle) => Some(cycle.apply(&raw)),
+                PreeditOverride::Auto | PreeditOverride::ForceJapanese => None,
+            };
+            if let Some(ft) = forced_top
+                && !ft.is_empty()
+            {
+                cands.retain(|x| x != &ft);
+                cands.insert(0, ft);
+            }
+        }
+        self.candidates = cands;
         if !self.candidates.is_empty() {
             self.selected_idx = self.selected_idx.min(self.candidates.len() - 1);
         } else {
@@ -1115,6 +1265,7 @@ impl ImeSession {
         self.candidates.clear();
         self.selected_idx = 0;
         self.hiragana_locked = false;
+        self.resolve_trailing_n_in_preview = false;
         self.preedit_override = PreeditOverride::Auto;
         self.ends_with_english = false;
         self.is_all_english = false;
@@ -2140,5 +2291,86 @@ mod tests {
         let restored = session.restore_preedit("garoanorironn");
         assert_eq!(restored.phase, ImePhase::Composing);
         assert_eq!(restored.display_preedit, "Galoisの理論");
+    }
+
+    #[test]
+    fn forced_kana_katakana_trailing_n_uppercase_one_stroke_commits_and_persistent_mode() {
+        let dict = Arc::new(MozcLatticeDict::from_in_memory(
+            2,
+            vec![0i16; 4],
+            vec![
+                ("にほん", 1, 1, 1200, "日本"),
+                ("にほんご", 1, 1, 1100, "日本語"),
+            ],
+        ));
+        let mut session =
+            ImeSession::with_dictionary(HalfcutEngine::new_random_micro(77), Some(dict));
+
+        // 1. Pressing F6 / F7 / F8 on trailing 'n' (`nihon`) resolves 'n' -> 'ん'/'ン'/'ﾝ' immediately,
+        //    yet typing 'a' afterwards seamlessly forms 'な'/'ナ'/'ﾅ'!
+        for ch in "nihon".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        session.handle_key(KeyInput::F6);
+        assert_eq!(session.view().display_preedit, "にほん");
+        session.handle_key(KeyInput::F7);
+        assert_eq!(session.view().display_preedit, "ニホン");
+        session.handle_key(KeyInput::F8);
+        assert_eq!(session.view().display_preedit, "ﾆﾎﾝ");
+        session.handle_key(KeyInput::F6);
+        session.handle_key(KeyInput::Char('a'));
+        assert_eq!(session.view().display_preedit, "にほな");
+        let _ = session.handle_key(KeyInput::Enter);
+
+        // 2. F6 on all-uppercase `"NIHONGO"` normalizes to `"にほんご"` and stays #1 on `Space`!
+        for ch in "NIHONGO".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        session.handle_key(KeyInput::F6);
+        assert_eq!(session.view().display_preedit, "にほんご");
+        session.handle_key(KeyInput::Space);
+        assert_eq!(session.view().phase, ImePhase::Selecting);
+        assert_eq!(session.view().candidates[0], "にほんご");
+        assert!(session.view().candidates.contains(&"日本語".to_string()));
+        let _ = session.handle_key(KeyInput::Enter);
+
+        // 3. 1-stroke CommitHiragana / CommitKatakana / CommitHalfKatakana / CommitFullAscii
+        for ch in "nihon".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        let ImeOutcome::Committed { text: c_hira, .. } =
+            session.handle_key(KeyInput::CommitHiragana)
+        else {
+            panic!("expected CommitHiragana");
+        };
+        assert_eq!(c_hira, "にほん");
+
+        for ch in "nihon".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        let ImeOutcome::Committed { text: c_kata, .. } =
+            session.handle_key(KeyInput::CommitKatakana)
+        else {
+            panic!("expected CommitKatakana");
+        };
+        assert_eq!(c_kata, "ニホン");
+
+        // 4. Persistent global `ForcedInputMode::Hiragana` & `ForcedInputMode::Katakana`
+        session.set_forced_input_mode(ForcedInputMode::Hiragana);
+        for ch in "google".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(session.view().display_preedit, "ごおgぇ");
+        let _ = session.handle_key(KeyInput::Enter);
+
+        session.set_forced_input_mode(ForcedInputMode::Katakana);
+        for ch in "nihongo".chars() {
+            session.handle_key(KeyInput::Char(ch));
+        }
+        assert_eq!(session.view().display_preedit, "ニホンゴ");
+        // Pressing Space in persistent mode still lets the user select Kanji on demand!
+        session.handle_key(KeyInput::Space);
+        assert!(session.view().candidates.contains(&"日本語".to_string()));
+        let _ = session.handle_key(KeyInput::Enter);
     }
 }

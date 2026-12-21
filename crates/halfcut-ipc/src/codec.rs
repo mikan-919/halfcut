@@ -2,7 +2,9 @@
 
 use std::io::{self, Read, Write};
 
-use crate::{IPC_MAGIC, IpcRequest, IpcResponse, MAX_FRAME_LEN, WireImeView, WireKey};
+use crate::{
+    ForcedInputMode, IPC_MAGIC, IpcRequest, IpcResponse, MAX_FRAME_LEN, WireImeView, WireKey,
+};
 
 const REQ_PING: u8 = 0x01;
 const REQ_HANDLE_KEY: u8 = 0x02;
@@ -19,6 +21,8 @@ const REQ_GET_IME_MODE: u8 = 0x0C;
 const REQ_SET_IME_MODE: u8 = 0x0D;
 const REQ_TEACH_COMMIT: u8 = 0x0E;
 const REQ_RESTORE_PREEDIT: u8 = 0x0F;
+const REQ_GET_FORCED_INPUT_MODE: u8 = 0x10;
+const REQ_SET_FORCED_INPUT_MODE: u8 = 0x11;
 
 const RESP_PONG: u8 = 0x81;
 const RESP_KEY_OUTCOME: u8 = 0x82;
@@ -28,6 +32,7 @@ const RESP_ACK: u8 = 0x85;
 const RESP_ERROR: u8 = 0x86;
 const RESP_DAEMON_INFO: u8 = 0x87;
 const RESP_IME_MODE: u8 = 0x88;
+const RESP_FORCED_INPUT_MODE: u8 = 0x89;
 
 const KEY_CHAR: u8 = 0x01;
 const KEY_BACKSPACE: u8 = 0x02;
@@ -45,6 +50,20 @@ const KEY_F10: u8 = 0x0D;
 const KEY_TOGGLE_PREEDIT_LANG: u8 = 0x0E;
 const KEY_FORCE_JAPANESE: u8 = 0x0F;
 const KEY_COMMIT_ASCII: u8 = 0x10;
+const KEY_COMMIT_HIRAGANA: u8 = 0x11;
+const KEY_COMMIT_KATAKANA: u8 = 0x12;
+const KEY_COMMIT_HALF_KATAKANA: u8 = 0x13;
+const KEY_COMMIT_FULL_ASCII: u8 = 0x14;
+
+fn put_forced_mode(out: &mut Vec<u8>, mode: ForcedInputMode) {
+    let tag = match mode {
+        ForcedInputMode::Auto => 0,
+        ForcedInputMode::Hiragana => 1,
+        ForcedInputMode::Katakana => 2,
+        ForcedInputMode::HalfKatakana => 3,
+    };
+    put_u8(out, tag);
+}
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -104,6 +123,10 @@ fn put_key(out: &mut Vec<u8>, key: WireKey) {
         WireKey::F8 => put_u8(out, KEY_F8),
         WireKey::F9 => put_u8(out, KEY_F9),
         WireKey::F10 => put_u8(out, KEY_F10),
+        WireKey::CommitHiragana => put_u8(out, KEY_COMMIT_HIRAGANA),
+        WireKey::CommitKatakana => put_u8(out, KEY_COMMIT_KATAKANA),
+        WireKey::CommitHalfKatakana => put_u8(out, KEY_COMMIT_HALF_KATAKANA),
+        WireKey::CommitFullAscii => put_u8(out, KEY_COMMIT_FULL_ASCII),
         WireKey::CommitAscii => put_u8(out, KEY_COMMIT_ASCII),
         WireKey::TogglePreeditLang => put_u8(out, KEY_TOGGLE_PREEDIT_LANG),
         WireKey::ForceJapanese => put_u8(out, KEY_FORCE_JAPANESE),
@@ -226,11 +249,25 @@ impl<'a> Cursor<'a> {
             KEY_F8 => Ok(WireKey::F8),
             KEY_F9 => Ok(WireKey::F9),
             KEY_F10 => Ok(WireKey::F10),
+            KEY_COMMIT_HIRAGANA => Ok(WireKey::CommitHiragana),
+            KEY_COMMIT_KATAKANA => Ok(WireKey::CommitKatakana),
+            KEY_COMMIT_HALF_KATAKANA => Ok(WireKey::CommitHalfKatakana),
+            KEY_COMMIT_FULL_ASCII => Ok(WireKey::CommitFullAscii),
             KEY_COMMIT_ASCII => Ok(WireKey::CommitAscii),
             KEY_TOGGLE_PREEDIT_LANG => Ok(WireKey::TogglePreeditLang),
             KEY_FORCE_JAPANESE => Ok(WireKey::ForceJapanese),
             KEY_SELECT => Ok(WireKey::Select(self.get_u8()?)),
             other => Err(format!("unknown WireKey tag: {other:#x}")),
+        }
+    }
+
+    fn get_forced_mode(&mut self) -> Result<ForcedInputMode, String> {
+        match self.get_u8()? {
+            0 => Ok(ForcedInputMode::Auto),
+            1 => Ok(ForcedInputMode::Hiragana),
+            2 => Ok(ForcedInputMode::Katakana),
+            3 => Ok(ForcedInputMode::HalfKatakana),
+            other => Err(format!("invalid ForcedInputMode byte: {other:#x}")),
         }
     }
 
@@ -325,6 +362,11 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
             put_u32(&mut out, *client_id);
             put_str(&mut out, raw_keys);
         }
+        IpcRequest::GetForcedInputMode => put_u8(&mut out, REQ_GET_FORCED_INPUT_MODE),
+        IpcRequest::SetForcedInputMode { mode } => {
+            put_u8(&mut out, REQ_SET_FORCED_INPUT_MODE);
+            put_forced_mode(&mut out, *mode);
+        }
     }
     out
 }
@@ -371,6 +413,10 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest, String> {
         REQ_RESTORE_PREEDIT => IpcRequest::RestorePreedit {
             client_id: cur.get_u32()?,
             raw_keys: cur.get_str()?,
+        },
+        REQ_GET_FORCED_INPUT_MODE => IpcRequest::GetForcedInputMode,
+        REQ_SET_FORCED_INPUT_MODE => IpcRequest::SetForcedInputMode {
+            mode: cur.get_forced_mode()?,
         },
         other => return Err(format!("unknown IpcRequest tag: {other:#x}")),
     };
@@ -434,6 +480,10 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             put_bool(&mut out, *live_conversion);
             put_bool(&mut out, *auto_jpen);
         }
+        IpcResponse::ForcedInputMode(mode) => {
+            put_u8(&mut out, RESP_FORCED_INPUT_MODE);
+            put_forced_mode(&mut out, *mode);
+        }
         IpcResponse::Ack => put_u8(&mut out, RESP_ACK),
         IpcResponse::Error(msg) => {
             put_u8(&mut out, RESP_ERROR);
@@ -473,6 +523,7 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse, String> {
             live_conversion: cur.get_bool()?,
             auto_jpen: cur.get_bool()?,
         },
+        RESP_FORCED_INPUT_MODE => IpcResponse::ForcedInputMode(cur.get_forced_mode()?),
         RESP_ACK => IpcResponse::Ack,
         RESP_ERROR => IpcResponse::Error(cur.get_str()?),
         other => return Err(format!("unknown IpcResponse tag: {other:#x}")),

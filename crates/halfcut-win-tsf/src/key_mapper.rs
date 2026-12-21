@@ -214,6 +214,7 @@ pub fn map_vk_with_char(
         if ctx.ime_enabled && ctx.composing {
             return match vk {
                 VK_OEM_FINISH => KeyAction::Handle(WireKey::F7),
+                VK_KANA | VK_OEM_COPY if mods.shift => KeyAction::Handle(WireKey::F7),
                 VK_KANA | VK_OEM_COPY => KeyAction::Handle(WireKey::F6),
                 _ => KeyAction::Handle(WireKey::ForceJapanese),
             };
@@ -236,8 +237,25 @@ pub fn map_vk_with_char(
     //    - `Ctrl + Shift + ;` / `Ctrl + Shift + :` / `Ctrl + Shift + Enter` -> `CommitAscii` (1打鍵で半角英字に即時確定)
     //    - `Ctrl + Enter` / `Ctrl + M` -> `Enter` (確定), `Ctrl + H` -> `Backspace`, `Ctrl + G` / `Ctrl + [` -> `Escape`
     if ctx.composing && mods.ctrl && !mods.alt {
-        if mods.shift && matches!(vk, VK_OEM_1 | VK_OEM_PLUS | VK_RETURN) {
-            return KeyAction::Handle(WireKey::CommitAscii);
+        if mods.shift {
+            match vk {
+                x if x == b'J' as u16 || x == b'U' as u16 => {
+                    return KeyAction::Handle(WireKey::CommitHiragana);
+                }
+                x if x == b'K' as u16 || x == b'I' as u16 => {
+                    return KeyAction::Handle(WireKey::CommitKatakana);
+                }
+                x if x == b'O' as u16 => {
+                    return KeyAction::Handle(WireKey::CommitHalfKatakana);
+                }
+                x if x == b'L' as u16 || x == b'P' as u16 => {
+                    return KeyAction::Handle(WireKey::CommitFullAscii);
+                }
+                VK_OEM_1 | VK_OEM_PLUS | VK_RETURN => {
+                    return KeyAction::Handle(WireKey::CommitAscii);
+                }
+                _ => {}
+            }
         }
         if !mods.shift {
             match vk {
@@ -311,10 +329,14 @@ pub fn map_vk_with_char(
                 KeyAction::PassThrough
             }
         }
-        VK_F6 if ctx.composing => KeyAction::Handle(WireKey::F6),
-        VK_F7 if ctx.composing => KeyAction::Handle(WireKey::F7),
-        VK_F8 if ctx.composing => KeyAction::Handle(WireKey::F8),
-        VK_F9 if ctx.composing => KeyAction::Handle(WireKey::F9),
+        VK_F6 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F6),
+        VK_F6 if ctx.composing && mods.shift => KeyAction::Handle(WireKey::CommitHiragana),
+        VK_F7 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F7),
+        VK_F7 if ctx.composing && mods.shift => KeyAction::Handle(WireKey::CommitKatakana),
+        VK_F8 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F8),
+        VK_F8 if ctx.composing && mods.shift => KeyAction::Handle(WireKey::CommitHalfKatakana),
+        VK_F9 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F9),
+        VK_F9 if ctx.composing && mods.shift => KeyAction::Handle(WireKey::CommitFullAscii),
         VK_F10 if ctx.composing && !mods.shift => KeyAction::Handle(WireKey::F10),
         VK_F10 if ctx.composing && mods.shift => KeyAction::Handle(WireKey::CommitAscii),
         VK_F11 if ctx.composing => KeyAction::Handle(WireKey::CommitAscii),
