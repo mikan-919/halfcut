@@ -41,22 +41,7 @@ function Resolve-ModelDir([string]$Base) {
 }
 
 function Resolve-ActiveHalfcutClsid([string]$Root, [string]$ActiveDll) {
-    $ProfileGuid = "{7A4C5E10-9B31-4F2D-A862-1148616C6602}"
-    foreach ($Hive in @("HKLM:\Software\Microsoft\CTF\TIP", "HKCU:\Software\Microsoft\CTF\TIP")) {
-        if (-not (Test-Path $Hive)) { continue }
-        foreach ($Key in Get-ChildItem -Path $Hive -ErrorAction SilentlyContinue) {
-            $ClsidCand = $Key.PSChildName.ToUpperInvariant()
-            if ($ClsidCand -like "{7A4C5E10-9B31-4F2D-A862-*}") {
-                $ProfKey = Join-Path $Key.PSPath "LanguageProfile\0x00000411\$ProfileGuid"
-                if (Test-Path $ProfKey) {
-                    $Props = Get-ItemProperty -Path $ProfKey -ErrorAction SilentlyContinue
-                    if (-not $ActiveDll -or ($Props -and $Props.IconFile -ieq $ActiveDll)) {
-                        return $ClsidCand
-                    }
-                }
-            }
-        }
-    }
+    $SemverClsid = $null
     $SlotTxt = Join-Path $Root "current_slot.txt"
     if (Test-Path $SlotTxt) {
         $SlotVal = (Get-Content -Raw $SlotTxt).Trim()
@@ -64,10 +49,30 @@ function Resolve-ActiveHalfcutClsid([string]$Root, [string]$ActiveDll) {
             $Maj = ([int]$Matches[1]).ToString("X2")
             $Min = ([int]$Matches[2]).ToString("X2")
             $Pat = ([int]$Matches[3]).ToString("X2")
-            return "{7A4C5E10-9B31-4F2D-A862-48616C$Maj$Min$Pat}"
+            $SemverClsid = "{7A4C5E10-9B31-4F2D-A862-48616C$Maj$Min$Pat}"
+            foreach ($ClsRoot in @("HKLM:\Software\Classes\CLSID", "HKCU:\Software\Classes\CLSID")) {
+                if (Test-Path (Join-Path $ClsRoot "$SemverClsid\InprocServer32")) {
+                    return $SemverClsid
+                }
+            }
         }
     }
-    return $null
+    foreach ($ClsRoot in @("HKLM:\Software\Classes\CLSID", "HKCU:\Software\Classes\CLSID")) {
+        if (-not (Test-Path $ClsRoot)) { continue }
+        foreach ($Key in Get-ChildItem -Path $ClsRoot -ErrorAction SilentlyContinue) {
+            $ClsidCand = $Key.PSChildName.ToUpperInvariant()
+            if ($ClsidCand -like "{7A4C5E10-9B31-4F2D-A862-*}") {
+                $InprocKey = Get-Item -Path (Join-Path $Key.PSPath "InprocServer32") -ErrorAction SilentlyContinue
+                if ($InprocKey) {
+                    $DllVal = [string]$InprocKey.GetValue("")
+                    if (-not $ActiveDll -or ($DllVal -ieq $ActiveDll)) {
+                        return $ClsidCand
+                    }
+                }
+            }
+        }
+    }
+    return $SemverClsid
 }
 
 function Sync-HalfcutWinUserLanguageList([string]$Root, [string]$ActiveDll) {
@@ -271,7 +276,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.8"
+$Version = "0.1.9"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
