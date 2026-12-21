@@ -66,43 +66,21 @@ pub const fn tip_clsid_for_semver(major: u8, minor: u8, patch: u8) -> Guid {
     )
 }
 
-const fn parse_semver_bytes(ver: &str) -> (u8, u8, u8) {
-    let b = ver.as_bytes();
-    let mut i = 0usize;
-    let mut parts = [0u8; 3];
-    let mut part_idx = 0usize;
-    while i < b.len() && part_idx < 3 {
-        let c = b[i];
-        if c >= b'0' && c <= b'9' {
-            parts[part_idx] = parts[part_idx].wrapping_mul(10).wrapping_add(c - b'0');
-        } else if c == b'.' {
-            part_idx += 1;
-        } else {
-            break;
-        }
-        i += 1;
-    }
-    (parts[0], parts[1], parts[2])
-}
+/// Permanent stable COM CLSID for Halfcut TSF Text Input Processor (`halfcut_tsf_loader.dll` -> `halfcut_win_tsf.dll`).
+///
+/// Keeping a single permanent CLSID while delegating implementation loading to the two-tier
+/// `halfcut_tsf_loader.dll` hot-swap proxy ensures Windows 10/11 `WinUserLanguageList` (`Win + Space`)
+/// and already-running host processes never lose or orphan Halfcut across updates.
+pub const CLSID_HALFCUT_TIP: Guid = LEGACY_CLSID_HALFCUT_TIP_V010;
 
-const PKG_SEMVER: (u8, u8, u8) = parse_semver_bytes(env!("CARGO_PKG_VERSION"));
-
-/// Deterministic version-scoped COM CLSID for the current Halfcut TSF Text Input Processor build.
-pub const CLSID_HALFCUT_TIP: Guid = tip_clsid_for_semver(PKG_SEMVER.0, PKG_SEMVER.1, PKG_SEMVER.2);
-
-/// Returns all historical Halfcut TIP CLSIDs (legacy `0.1.0` + prior patch releases) excluding
-/// the current build's `CLSID_HALFCUT_TIP`, used to cleanly unregister superseded slots on update.
+/// Returns transient version-scoped Halfcut TIP CLSIDs (`0.1.7`..`0.1.15`) excluding the permanent
+/// `CLSID_HALFCUT_TIP`, used to sweep temporary historical registrations on upgrade.
 pub fn previous_halfcut_tip_clsids() -> Vec<Guid> {
-    let mut out = Vec::with_capacity(66);
-    if LEGACY_CLSID_HALFCUT_TIP_V010 != CLSID_HALFCUT_TIP {
-        out.push(LEGACY_CLSID_HALFCUT_TIP_V010);
-    }
-    for minor in 0..=2u8 {
-        for patch in 0..=32u8 {
-            let cand = tip_clsid_for_semver(0, minor, patch);
-            if cand != CLSID_HALFCUT_TIP {
-                out.push(cand);
-            }
+    let mut out = Vec::with_capacity(9);
+    for patch in 7..=15u8 {
+        let cand = tip_clsid_for_semver(0, 1, patch);
+        if cand != CLSID_HALFCUT_TIP {
+            out.push(cand);
         }
     }
     out
@@ -218,6 +196,7 @@ pub const HALFCUT_LANGID_JA_JP: u16 = 0x0411;
 
 pub const HALFCUT_TIP_NAME: &str = "Halfcut Japanese IME";
 pub const HALFCUT_DLL_NAME: &str = "halfcut_win_tsf.dll";
+pub const HALFCUT_LOADER_DLL_NAME: &str = "halfcut_tsf_loader.dll";
 
 fn generate_reg_script_for_hive(hive: &str, dll_path: &str) -> String {
     let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();

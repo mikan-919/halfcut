@@ -16,7 +16,7 @@ Push-Location $RepoRoot
 try {
     if (-not $SkipBuild) {
         Write-Host "[Halfcut] Building Windows release binaries ($Target)..."
-        & cargo build --release --target $Target -p halfcut-win-tsf -p halfcutd -p halfcut-cli
+        & cargo build --release --target $Target -p halfcut-win-tsf -p halfcut-win-tsf-loader -p halfcutd -p halfcut-cli
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
@@ -33,7 +33,7 @@ try {
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.9"
+    $Version = "0.1.10"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     }
@@ -76,7 +76,7 @@ try {
     New-Item -ItemType Directory -Force -Path $StageBin | Out-Null
     New-Item -ItemType Directory -Force -Path $StageModels | Out-Null
 
-    foreach ($BinName in @("halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
+    foreach ($BinName in @("halfcut_tsf_loader.dll", "halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
         $Src = Join-Path $TargetRelease $BinName
         if (-not (Test-Path $Src)) {
             throw "Missing expected binary: $Src"

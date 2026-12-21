@@ -87,9 +87,13 @@ Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force
 
 Remove-HalfcutWinUserLanguageList
 
-# 2. Unregister all TSF DLL slots via regsvr32 /u /s.
+# 2. Unregister TSF loader and all TSF DLL slots via regsvr32 /u /s.
 $TsfRoot = Join-Path $InstallRoot "tsf"
 if (Test-Path $TsfRoot) {
+    $LoaderDll = Join-Path $TsfRoot "halfcut_tsf_loader.dll"
+    if (Test-Path $LoaderDll) {
+        Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$LoaderDll`"") -Wait | Out-Null
+    }
     foreach ($Dll in Get-ChildItem -Path $TsfRoot -Filter "halfcut_win_tsf.dll" -Recurse -File -ErrorAction SilentlyContinue) {
         Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$($Dll.FullName)`"") -Wait | Out-Null
     }

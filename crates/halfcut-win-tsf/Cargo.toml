@@ -11,5 +11,9 @@ name = "halfcut_win_tsf"
 path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = ["cdylib-exports"]
+cdylib-exports = []
+
 [dependencies]
 halfcut-ipc = { path = "../halfcut-ipc" }

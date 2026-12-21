@@ -1767,16 +1767,16 @@ mod win_reg {
         )
     }
 
-    fn invoke_install_layout_or_tip(clsid: &Guid, flags: DWORD) {
-        type InstallLayoutOrTipFn = unsafe extern "system" fn(*const u16, DWORD) -> BOOL;
+    fn invoke_input_dll_fn(proc_name: &std::ffi::CStr, clsid: &Guid, flags: DWORD) {
+        type LayoutOrTipFn = unsafe extern "system" fn(*const u16, DWORD) -> BOOL;
         let input_dll_w = to_wide_null("input.dll");
         let h_input = unsafe { LoadLibraryW(input_dll_w.as_ptr()) };
         if h_input.is_null() {
             return;
         }
-        let proc_ptr = unsafe { GetProcAddress(h_input, c"InstallLayoutOrTip".as_ptr().cast()) };
+        let proc_ptr = unsafe { GetProcAddress(h_input, proc_name.as_ptr().cast()) };
         if !proc_ptr.is_null() {
-            let pfn: InstallLayoutOrTipFn = unsafe { std::mem::transmute(proc_ptr) };
+            let pfn: LayoutOrTipFn = unsafe { std::mem::transmute(proc_ptr) };
             let tip_w = to_wide_null(&tip_layout_id_for(clsid));
             unsafe {
                 let _ = pfn(tip_w.as_ptr(), flags);
@@ -1785,6 +1785,14 @@ mod win_reg {
         unsafe {
             let _ = FreeLibrary(h_input);
         }
+    }
+
+    fn invoke_install_layout_or_tip(clsid: &Guid, flags: DWORD) {
+        invoke_input_dll_fn(c"InstallLayoutOrTip", clsid, flags);
+    }
+
+    fn invoke_set_default_layout_or_tip(clsid: &Guid, flags: DWORD) {
+        invoke_input_dll_fn(c"SetDefaultLayoutOrTip", clsid, flags);
     }
 
     fn reg_subkey_exists(hive: HKEY, subkey: &str) -> bool {
@@ -1892,6 +1900,7 @@ mod win_reg {
         if prof_ptr.is_null() {
             return;
         }
+        invoke_set_default_layout_or_tip(&CLSID_HALFCUT_TIP, 0);
         let prof = prof_ptr as *mut ITfInputProcessorProfiles;
         unsafe {
             let _ = ((*(*prof).lp_vtbl).enable_language_profile)(
@@ -1907,6 +1916,12 @@ mod win_reg {
                 HALFCUT_LANGID_JA_JP,
                 &GUID_HALFCUT_PROFILE,
                 1,
+            );
+            let _ = ((*(*prof).lp_vtbl).set_default_language_profile)(
+                prof_ptr,
+                HALFCUT_LANGID_JA_JP,
+                &CLSID_HALFCUT_TIP,
+                &GUID_HALFCUT_PROFILE,
             );
             let _ = ((*(*prof).lp_vtbl).activate_language_profile)(
                 prof_ptr,
@@ -2077,59 +2092,41 @@ mod win_reg {
         }
     }
 
-    /// Windows DLL load entry point recording the module handle for `GetModuleFileNameW`.
+    /// Records the loaded DLL module handle during `DLL_PROCESS_ATTACH`.
     ///
     /// # Safety
-    /// Invoked by the Windows loader with a valid `HINSTANCE` when `fdw_reason == DLL_PROCESS_ATTACH`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn DllMain(
-        hinst_dll: *mut c_void,
-        fdw_reason: DWORD,
-        _lpv_reserved: *mut c_void,
-    ) -> BOOL {
+    /// When `fdw_reason == DLL_PROCESS_ATTACH`, `hinst_dll` must be a valid Win32 module `HINSTANCE`.
+    pub unsafe fn record_dll_hinstance_on_attach(hinst_dll: *mut c_void, fdw_reason: DWORD) {
         if fdw_reason == DLL_PROCESS_ATTACH {
             DLL_HINSTANCE.store(hinst_dll, Ordering::Release);
             unsafe {
                 let _ = DisableThreadLibraryCalls(hinst_dll);
             }
         }
-        1
     }
 
-    /// Windows COM class factory entry point exported by `halfcut_win_tsf.dll`.
-    ///
-    /// # Safety
-    /// If non-null, `rclsid`, `riid`, and `ppv` must point to valid readable/writable COM memory.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn DllGetClassObject(
-        rclsid: *const Guid,
-        riid: *const Guid,
-        ppv: *mut *mut c_void,
-    ) -> HRESULT {
-        unsafe { dll_get_class_object_impl(rclsid, riid, ppv) }
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-        dll_can_unload_now_impl()
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "system" fn DllRegisterServer() -> HRESULT {
-        let Ok(dll_path) = get_this_dll_path() else {
-            return SELFREG_E_CLASS;
-        };
-
-        let reg_res = match write_registry_tree(HKEY_LOCAL_MACHINE, &dll_path) {
+    pub fn register_server_for_dll_path(dll_path: &str) -> HRESULT {
+        let reg_res = match write_registry_tree(HKEY_LOCAL_MACHINE, dll_path) {
             Ok(()) => Ok(()),
-            Err(ERROR_ACCESS_DENIED) => write_registry_tree(HKEY_CURRENT_USER, &dll_path),
+            Err(ERROR_ACCESS_DENIED) => write_registry_tree(HKEY_CURRENT_USER, dll_path),
             Err(e) => Err(e),
         };
         if reg_res.is_err() {
             return SELFREG_E_CLASS;
         }
+        register_with_msctf(dll_path);
+        S_OK
+    }
 
-        register_with_msctf(&dll_path);
+    pub fn register_current_dll_server() -> HRESULT {
+        let Ok(dll_path) = get_this_dll_path() else {
+            return SELFREG_E_CLASS;
+        };
+        register_server_for_dll_path(&dll_path)
+    }
+
+    pub fn unregister_all_halfcut_servers() -> HRESULT {
+        unregister_all_halfcut_clsids();
         S_OK
     }
 
@@ -2164,8 +2161,9 @@ mod win_reg {
             ptr::null_mut()
         };
 
-        // Install the current Halfcut TIP into the interactive user's Windows 10/11 keyboard list
-        // FIRST so Japanese (`0411`) never momentarily drops Halfcut during a CLSID upgrade.
+        // Install the permanent Halfcut TIP into the interactive user's Windows 10/11 keyboard list
+        // FIRST, sweep any transient 0.1.7..0.1.9 CLSIDs, and then re-assert Halfcut as the default
+        // and active session profile.
         invoke_install_layout_or_tip(&CLSID_HALFCUT_TIP, 0);
         for old_clsid in crate::registry::previous_halfcut_tip_clsids() {
             if clsid_present_in_registry(&old_clsid) {
@@ -2190,13 +2188,15 @@ mod win_reg {
         }
     }
 
-    /// Invoked via `regsvr32.exe /s /n /i:refresh halfcut_win_tsf.dll` in the non-elevated
-    /// interactive user desktop session after an update so MSCTF cycles the active language profile.
+    /// Shared `DllInstall` implementation supporting `/i:refresh` in the non-elevated user desktop session.
     ///
     /// # Safety
     /// If non-null, `psz_cmd_line` must point to a NUL-terminated UTF-16 command string.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn DllInstall(b_install: BOOL, psz_cmd_line: *const u16) -> HRESULT {
+    pub unsafe fn dll_install_for_dll_path(
+        dll_path: &str,
+        b_install: BOOL,
+        psz_cmd_line: *const u16,
+    ) -> HRESULT {
         let mut cmd = String::new();
         if !psz_cmd_line.is_null() {
             let mut len = 0usize;
@@ -2211,20 +2211,82 @@ mod win_reg {
             return S_OK;
         }
         if b_install != 0 {
-            DllRegisterServer()
+            register_server_for_dll_path(dll_path)
         } else {
-            DllUnregisterServer()
+            unregister_all_halfcut_servers()
         }
     }
 
+    /// Windows DLL load entry point recording the module handle for `GetModuleFileNameW`.
+    ///
+    /// # Safety
+    /// Invoked by the Windows loader with a valid `HINSTANCE` when `fdw_reason == DLL_PROCESS_ATTACH`.
+    #[cfg(feature = "cdylib-exports")]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn DllMain(
+        hinst_dll: *mut c_void,
+        fdw_reason: DWORD,
+        _lpv_reserved: *mut c_void,
+    ) -> BOOL {
+        unsafe {
+            record_dll_hinstance_on_attach(hinst_dll, fdw_reason);
+        }
+        1
+    }
+
+    /// Windows COM class factory entry point exported by `halfcut_win_tsf.dll`.
+    ///
+    /// # Safety
+    /// If non-null, `rclsid`, `riid`, and `ppv` must point to valid readable/writable COM memory.
+    #[cfg(feature = "cdylib-exports")]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn DllGetClassObject(
+        rclsid: *const Guid,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        unsafe { dll_get_class_object_impl(rclsid, riid, ppv) }
+    }
+
+    #[cfg(feature = "cdylib-exports")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn DllCanUnloadNow() -> HRESULT {
+        dll_can_unload_now_impl()
+    }
+
+    #[cfg(feature = "cdylib-exports")]
+    #[unsafe(no_mangle)]
+    pub extern "system" fn DllRegisterServer() -> HRESULT {
+        register_current_dll_server()
+    }
+
+    /// Invoked via `regsvr32.exe /s /n /i:refresh halfcut_win_tsf.dll` in the non-elevated
+    /// interactive user desktop session after an update so MSCTF cycles the active language profile.
+    ///
+    /// # Safety
+    /// If non-null, `psz_cmd_line` must point to a NUL-terminated UTF-16 command string.
+    #[cfg(feature = "cdylib-exports")]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn DllInstall(b_install: BOOL, psz_cmd_line: *const u16) -> HRESULT {
+        let Ok(dll_path) = get_this_dll_path() else {
+            return SELFREG_E_CLASS;
+        };
+        unsafe { dll_install_for_dll_path(&dll_path, b_install, psz_cmd_line) }
+    }
+
+    #[cfg(feature = "cdylib-exports")]
     #[unsafe(no_mangle)]
     pub extern "system" fn DllUnregisterServer() -> HRESULT {
-        unregister_all_halfcut_clsids();
-        S_OK
+        unregister_all_halfcut_servers()
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "cdylib-exports"))]
 pub use win_reg::{
     DllCanUnloadNow, DllGetClassObject, DllInstall, DllMain, DllRegisterServer, DllUnregisterServer,
+};
+#[cfg(target_os = "windows")]
+pub use win_reg::{
+    dll_install_for_dll_path, get_this_dll_path, record_dll_hinstance_on_attach,
+    register_current_dll_server, register_server_for_dll_path, unregister_all_halfcut_servers,
 };

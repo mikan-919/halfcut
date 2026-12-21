@@ -1,0 +1,14 @@
+[package]
+name = "halfcut-win-tsf-loader"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency hot-swapping Windows TSF proxy loader shim for Halfcut IME"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "halfcut_tsf_loader"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]

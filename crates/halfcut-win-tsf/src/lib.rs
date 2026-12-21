@@ -31,9 +31,9 @@ pub use registry::{
     GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
     GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
     GUID_TFCAT_TIPCAP_UIELEMENTENABLED, Guid, HALFCUT_DLL_NAME, HALFCUT_LANGID_JA_JP,
-    HALFCUT_TIP_NAME, LEGACY_CLSID_HALFCUT_TIP_V010, generate_hklm_registration_reg_script,
-    generate_registration_reg_script, generate_unregistration_reg_script,
-    previous_halfcut_tip_clsids, tip_clsid_for_semver,
+    HALFCUT_LOADER_DLL_NAME, HALFCUT_TIP_NAME, LEGACY_CLSID_HALFCUT_TIP_V010,
+    generate_hklm_registration_reg_script, generate_registration_reg_script,
+    generate_unregistration_reg_script, previous_halfcut_tip_clsids, tip_clsid_for_semver,
 };
 
 #[cfg(test)]
@@ -274,8 +274,8 @@ mod tests {
             std::mem::size_of::<ITfKeystrokeMgrVtbl>(),
             17 * std::mem::size_of::<*const c_void>()
         );
-        assert_ne!(CLSID_HALFCUT_TIP, LEGACY_CLSID_HALFCUT_TIP_V010);
-        assert!(previous_halfcut_tip_clsids().contains(&LEGACY_CLSID_HALFCUT_TIP_V010));
+        assert_eq!(CLSID_HALFCUT_TIP, LEGACY_CLSID_HALFCUT_TIP_V010);
+        assert!(previous_halfcut_tip_clsids().contains(&tip_clsid_for_semver(0, 1, 9)));
         assert!(!previous_halfcut_tip_clsids().contains(&CLSID_HALFCUT_TIP));
         assert_eq!(
             map_vk_to_key(VK_F11, KeyModifiers::none(), comp),

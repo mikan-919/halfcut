@@ -40,44 +40,8 @@ function Resolve-ModelDir([string]$Base) {
     return $null
 }
 
-function Resolve-ActiveHalfcutClsid([string]$Root, [string]$ActiveDll) {
-    $SemverClsid = $null
-    $SlotTxt = Join-Path $Root "current_slot.txt"
-    if (Test-Path $SlotTxt) {
-        $SlotVal = (Get-Content -Raw $SlotTxt).Trim()
-        if ($SlotVal -match '^(\d+)\.(\d+)\.(\d+)') {
-            $Maj = ([int]$Matches[1]).ToString("X2")
-            $Min = ([int]$Matches[2]).ToString("X2")
-            $Pat = ([int]$Matches[3]).ToString("X2")
-            $SemverClsid = "{7A4C5E10-9B31-4F2D-A862-48616C$Maj$Min$Pat}"
-            foreach ($ClsRoot in @("HKLM:\Software\Classes\CLSID", "HKCU:\Software\Classes\CLSID")) {
-                if (Test-Path (Join-Path $ClsRoot "$SemverClsid\InprocServer32")) {
-                    return $SemverClsid
-                }
-            }
-        }
-    }
-    foreach ($ClsRoot in @("HKLM:\Software\Classes\CLSID", "HKCU:\Software\Classes\CLSID")) {
-        if (-not (Test-Path $ClsRoot)) { continue }
-        foreach ($Key in Get-ChildItem -Path $ClsRoot -ErrorAction SilentlyContinue) {
-            $ClsidCand = $Key.PSChildName.ToUpperInvariant()
-            if ($ClsidCand -like "{7A4C5E10-9B31-4F2D-A862-*}") {
-                $InprocKey = Get-Item -Path (Join-Path $Key.PSPath "InprocServer32") -ErrorAction SilentlyContinue
-                if ($InprocKey) {
-                    $DllVal = [string]$InprocKey.GetValue("")
-                    if (-not $ActiveDll -or ($DllVal -ieq $ActiveDll)) {
-                        return $ClsidCand
-                    }
-                }
-            }
-        }
-    }
-    return $SemverClsid
-}
-
-function Sync-HalfcutWinUserLanguageList([string]$Root, [string]$ActiveDll) {
-    $ClsidStr = Resolve-ActiveHalfcutClsid -Root $Root -ActiveDll $ActiveDll
-    if (-not $ClsidStr) { return }
+function Sync-HalfcutWinUserLanguageList {
+    $ClsidStr = "{7A4C5E10-9B31-4F2D-A862-1148616C6601}"
     $ProfileGuid = "{7A4C5E10-9B31-4F2D-A862-1148616C6602}"
     $NewTip = "0411:$ClsidStr$ProfileGuid"
     $HalfcutTipRegex = '^0411:\{7A4C5E10-9B31-4F2D-A862-[0-9A-Fa-f]{12}\}\{7A4C5E10-9B31-4F2D-A862-1148616C6602\}$'
@@ -85,6 +49,8 @@ function Sync-HalfcutWinUserLanguageList([string]$Root, [string]$ActiveDll) {
     Add-Type -Namespace HalfcutWin32 -Name InputDll -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("input.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern bool InstallLayoutOrTip(string psz, uint dwFlags);
+[System.Runtime.InteropServices.DllImport("input.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool SetDefaultLayoutOrTip(string psz, uint dwFlags);
 "@ -ErrorAction SilentlyContinue
 
     $SupersededTips = @()
@@ -126,6 +92,7 @@ public static extern bool InstallLayoutOrTip(string psz, uint dwFlags);
         foreach ($OldTip in ($SupersededTips | Select-Object -Unique)) {
             [void][HalfcutWin32.InputDll]::InstallLayoutOrTip($OldTip, 1)
         }
+        [void][HalfcutWin32.InputDll]::SetDefaultLayoutOrTip($NewTip, 0)
     } catch {}
 }
 
@@ -159,44 +126,50 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
         Write-Warning "halfcutd started in the system tray; status check will become available once model finishes loading."
     }
 
-    # Ensure Halfcut's current version-scoped CLSID is present in Windows 10/11's Win + Space
-    # user language list (`WinUserLanguageList` + `input.dll!InstallLayoutOrTip`) and refresh
-    # the active MSCTF session profile inside the interactive user desktop session.
+    # Sync Halfcut's permanent CLSID into Windows 10/11's Win + Space user language list and
+    # refresh the active MSCTF session profile inside the interactive user desktop session.
     $SlotTxt = Join-Path $Root "current_slot.txt"
     if (Test-Path $SlotTxt) {
         $ActiveSlot = (Get-Content -Raw $SlotTxt).Trim()
-        $ActiveDll = Join-Path $Root "tsf\$ActiveSlot\halfcut_win_tsf.dll"
-        Sync-HalfcutWinUserLanguageList -Root $Root -ActiveDll $ActiveDll
-        if (Test-Path $ActiveDll) {
+        $LoaderDll = Join-Path $Root "tsf\halfcut_tsf_loader.dll"
+        $RegTargetDll = if (Test-Path $LoaderDll) {
+            $LoaderDll
+        } else {
+            Join-Path $Root "tsf\$ActiveSlot\halfcut_win_tsf.dll"
+        }
+        Sync-HalfcutWinUserLanguageList
+        if (Test-Path $RegTargetDll) {
             try {
-                Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/n", "/i:refresh", "`"$ActiveDll`"") -Wait | Out-Null
+                Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/n", "/i:refresh", "`"$RegTargetDll`"") -Wait | Out-Null
             } catch {}
         }
-        $StaleApps = @()
-        $UpdatedApps = @()
+        $LegacyMonolithicApps = @()
+        $HotLoaderApps = @()
         foreach ($P in Get-Process -ErrorAction SilentlyContinue) {
             try {
-                $HasNew = $false
-                $HasOld = $false
+                $HasLoader = $false
+                $HasLegacyOld = $false
                 foreach ($Mod in $P.Modules) {
-                    if ($Mod.ModuleName -ieq "halfcut_win_tsf.dll") {
-                        if ($Mod.FileName -like "*\$ActiveSlot\*") {
-                            $HasNew = $true
-                        } else {
-                            $HasOld = $true
-                        }
+                    if ($Mod.ModuleName -ieq "halfcut_tsf_loader.dll") {
+                        $HasLoader = $true
+                    } elseif ($Mod.ModuleName -ieq "halfcut_win_tsf.dll" -and $Mod.FileName -notlike "*\$ActiveSlot\*") {
+                        $HasLegacyOld = $true
                     }
                 }
-                if ($HasNew) {
-                    $UpdatedApps += $P.ProcessName
-                } elseif ($HasOld) {
-                    $StaleApps += $P.ProcessName
+                if ($HasLoader) {
+                    $HotLoaderApps += $P.ProcessName
+                } elseif ($HasLegacyOld) {
+                    $LegacyMonolithicApps += $P.ProcessName
                 }
             } catch {}
         }
-        $UniqueUpdated = @($UpdatedApps | Sort-Object -Unique)
-        if ($UniqueUpdated.Count -gt 0) {
-            Write-Host "[Halfcut] Active apps already switched live to $ActiveSlot : $($UniqueUpdated -join ', ')"
+        $UniqueLoader = @($HotLoaderApps | Sort-Object -Unique)
+        if ($UniqueLoader.Count -gt 0) {
+            Write-Host "[Halfcut] Hot-reload loader active in: $($UniqueLoader -join ', ') (auto-switches to $ActiveSlot on focus)"
+        }
+        $UniqueLegacy = @($LegacyMonolithicApps | Where-Object { $_ -notin @("explorer", "SearchHost") } | Sort-Object -Unique)
+        if ($UniqueLegacy.Count -gt 0) {
+            Write-Host "[Halfcut] One-time restart needed for apps still holding pre-0.1.10 monolithic TSF DLL: $($UniqueLegacy -join ', ')"
         }
     }
 
@@ -220,8 +193,11 @@ if (-not (Test-IsAdmin)) {
                 New-Item -ItemType Directory -Force -Path $TempModels | Out-Null
 
                 $PreBin = Resolve-BinaryDir $ResolvedSourceDir
-                foreach ($B in @("halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
-                    Copy-Item -Force (Join-Path $PreBin $B) (Join-Path $TempBin $B)
+                foreach ($B in @("halfcut_tsf_loader.dll", "halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
+                    $BSrc = Join-Path $PreBin $B
+                    if (Test-Path $BSrc) {
+                        Copy-Item -Force $BSrc (Join-Path $TempBin $B)
+                    }
                 }
                 $PreModels = Resolve-ModelDir $ResolvedSourceDir
                 if ($PreModels) {
@@ -276,7 +252,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.9"
+$Version = "0.1.10"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -312,6 +288,31 @@ Copy-Item -Force (Join-Path $BinSrc "halfcutd.exe") (Join-Path $DestBin "halfcut
 Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.exe")
 Copy-Item -Force $DllSrc $DestDll
 
+$LoaderSrc = Join-Path $BinSrc "halfcut_tsf_loader.dll"
+$DestLoaderDll = Join-Path $DestTsfRoot "halfcut_tsf_loader.dll"
+$RegTargetDll = $DestDll
+if (Test-Path $LoaderSrc) {
+    $NeedLoaderCopy = $true
+    if (Test-Path $DestLoaderDll) {
+        $SrcLoaderHash = (Get-FileHash -Algorithm SHA256 -Path $LoaderSrc).Hash
+        $DstLoaderHash = (Get-FileHash -Algorithm SHA256 -Path $DestLoaderDll).Hash
+        if ($SrcLoaderHash -ieq $DstLoaderHash) {
+            $NeedLoaderCopy = $false
+        }
+    }
+    if ($NeedLoaderCopy) {
+        try {
+            Copy-Item -Force $LoaderSrc $DestLoaderDll
+        } catch {
+            # NTFS permits renaming an in-use mapped DLL so the updated shim can be placed immediately.
+            $RetiredLoader = Join-Path $DestTsfRoot ("halfcut_tsf_loader.old-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".dll")
+            Move-Item -Force $DestLoaderDll $RetiredLoader
+            Copy-Item -Force $LoaderSrc $DestLoaderDll
+        }
+    }
+    $RegTargetDll = $DestLoaderDll
+}
+
 $ScriptRootPath = (Resolve-Path $PSScriptRoot).ProviderPath
 foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1", "install.cmd", "update.cmd", "uninstall.cmd")) {
     $HSrc = Join-Path $ScriptRootPath $Helper
@@ -335,22 +336,18 @@ $SlotId | Set-Content -Encoding ASCII (Join-Path $InstallRoot "current_slot.txt"
 #    can load halfcut_win_tsf.dll across all localized (including Japanese) Windows 10/11 editions.
 & icacls.exe $InstallRoot /grant "*S-1-15-2-1:(OI)(CI)(RX)" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /Q | Out-Null
 
-# 4. Unregister any superseded side-by-side TSF DLL slots, then register the new version-scoped TSF COM DLL
-#    (HKLM + MSCTF language profile 0x0411 + all 7 Windows 10/11 Immersive categories + session activation).
-foreach ($OldDir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction SilentlyContinue) {
-    if ($OldDir.Name -ne $SlotId) {
-        $OldDll = Join-Path $OldDir.FullName "halfcut_win_tsf.dll"
-        if (Test-Path $OldDll) {
-            Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$OldDll`"") -Wait | Out-Null
-        }
-    }
-}
-$RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$DestDll`"") -Wait -PassThru
+# 4. Register the permanent Halfcut TSF proxy loader (`halfcut_tsf_loader.dll`) in-place without
+#    unregistering Halfcut's permanent CLSID (preserving Windows 10/11 WinUserLanguageList and
+#    sweeping any transient 0.1.7..0.1.9 CLSIDs cleanly).
+$RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$RegTargetDll`"") -Wait -PassThru
 if ($RegProc.ExitCode -ne 0) {
-    throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $DestDll"
+    throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $RegTargetDll"
 }
 
-# 5. Opportunistically clean up unlocked older tsf\* slots.
+# 5. Opportunistically clean up unlocked older tsf\* slots and retired loader backups.
+foreach ($OldLoader in Get-ChildItem -Path $DestTsfRoot -Filter "halfcut_tsf_loader.old-*.dll" -File -ErrorAction SilentlyContinue) {
+    Remove-Item -Force $OldLoader.FullName -ErrorAction SilentlyContinue
+}
 foreach ($Dir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction SilentlyContinue) {
     if ($Dir.Name -ne $SlotId) {
         Remove-Item -Recurse -Force $Dir.FullName -ErrorAction SilentlyContinue
