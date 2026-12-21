@@ -1,5 +1,7 @@
-//! Platform-independent candidate popup layout geometry + native Win32 non-activating
-//! top-most GDI popup window (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
+//! Platform-independent candidate popup layout geometry + native Windows 11 Fluent Obsidian
+//! non-activating top-most GDI popup card (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
+
+use crate::win32_theme::{BASE_DPI, scale_px};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScreenRect {
@@ -29,11 +31,12 @@ impl ScreenRect {
 }
 
 pub const MAX_VISIBLE_CANDIDATES: usize = 9;
-pub const POPUP_ROW_HEIGHT_PX: i32 = 28;
+pub const POPUP_ROW_HEIGHT_PX: i32 = 32;
 pub const POPUP_PADDING_X_PX: i32 = 12;
-pub const POPUP_PADDING_Y_PX: i32 = 6;
-pub const POPUP_MIN_WIDTH_PX: i32 = 180;
-pub const POPUP_MAX_WIDTH_PX: i32 = 520;
+pub const POPUP_PADDING_Y_PX: i32 = 8;
+pub const POPUP_FOOTER_HEIGHT_PX: i32 = 25;
+pub const POPUP_MIN_WIDTH_PX: i32 = 240;
+pub const POPUP_MAX_WIDTH_PX: i32 = 560;
 pub const POPUP_CARET_GAP_PX: i32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,39 +47,62 @@ pub struct CandidatePopupLayout {
     pub height: i32,
     pub selected: usize,
     pub formatted_rows: Vec<String>,
+    pub raw_items: Vec<String>,
+    pub total_items: usize,
+    pub dpi: u32,
     pub flipped_above_caret: bool,
 }
 
 impl CandidatePopupLayout {
-    /// Computes deterministic popup placement relative to `caret_rect`, flipping above the caret
-    /// when overflowing `work_area.bottom` and clamping horizontally inside `work_area`.
+    /// Computes deterministic 96-DPI popup placement relative to `caret_rect`, flipping above the
+    /// caret when overflowing `work_area.bottom` and clamping horizontally inside `work_area`.
     pub fn compute(
         caret_rect: ScreenRect,
         work_area: ScreenRect,
         items: &[String],
         selected: usize,
     ) -> Option<Self> {
+        Self::compute_with_dpi(caret_rect, work_area, items, selected, BASE_DPI)
+    }
+
+    /// Per-Monitor DPI-aware variant of [`Self::compute`].
+    pub fn compute_with_dpi(
+        caret_rect: ScreenRect,
+        work_area: ScreenRect,
+        items: &[String],
+        selected: usize,
+        dpi: u32,
+    ) -> Option<Self> {
         if items.is_empty() {
             return None;
         }
+        let eff_dpi = if dpi == 0 { BASE_DPI } else { dpi };
         let visible_count = items.len().min(MAX_VISIBLE_CANDIDATES);
         let clamped_selected = selected.min(visible_count - 1);
 
         let mut max_display_cols = 8usize;
         let mut formatted_rows = Vec::with_capacity(visible_count);
+        let mut raw_items = Vec::with_capacity(visible_count);
         for (idx, item) in items.iter().take(visible_count).enumerate() {
             let row = format!("{}. {}", idx + 1, item);
-            let cols = display_width_units(&row);
+            let cols = display_width_units(item);
             if cols > max_display_cols {
                 max_display_cols = cols;
             }
             formatted_rows.push(row);
+            raw_items.push(item.clone());
         }
 
-        let estimated_text_px = (max_display_cols as i32) * 10;
-        let width = (estimated_text_px + POPUP_PADDING_X_PX * 2)
+        // Keycap badge (20px) + badge-to-text gap (10px) + text width + horizontal margins
+        let logical_text_px = (max_display_cols as i32) * 10 + 36;
+        let logical_width = (logical_text_px + POPUP_PADDING_X_PX * 2)
             .clamp(POPUP_MIN_WIDTH_PX, POPUP_MAX_WIDTH_PX);
-        let height = (visible_count as i32) * POPUP_ROW_HEIGHT_PX + POPUP_PADDING_Y_PX * 2;
+        let width = scale_px(logical_width, eff_dpi);
+
+        let row_h = scale_px(POPUP_ROW_HEIGHT_PX, eff_dpi);
+        let pad_y = scale_px(POPUP_PADDING_Y_PX, eff_dpi);
+        let footer_h = scale_px(POPUP_FOOTER_HEIGHT_PX, eff_dpi);
+        let height = (visible_count as i32) * row_h + pad_y * 2 + footer_h;
 
         let valid_work = work_area.width() > 0 && work_area.height() > 0;
         let mut x = caret_rect.left;
@@ -111,6 +137,9 @@ impl CandidatePopupLayout {
             height,
             selected: clamped_selected,
             formatted_rows,
+            raw_items,
+            total_items: items.len(),
+            dpi: eff_dpi,
             flipped_above_caret,
         })
     }
@@ -130,26 +159,24 @@ pub mod win32_popup {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        CandidatePopupLayout, POPUP_PADDING_X_PX, POPUP_PADDING_Y_PX, POPUP_ROW_HEIGHT_PX,
-        ScreenRect,
+        CandidatePopupLayout, POPUP_FOOTER_HEIGHT_PX, POPUP_PADDING_X_PX, POPUP_PADDING_Y_PX,
+        POPUP_ROW_HEIGHT_PX, ScreenRect,
     };
+    use crate::win32_theme::win32_gdi::{
+        BOOL, COL_ACCENT_CYAN, COL_BADGE_ACTIVE_BORDER, COL_BADGE_ACTIVE_FILL,
+        COL_BADGE_IDLE_BORDER, COL_BADGE_IDLE_FILL, COL_CARD_BG, COL_CARD_BORDER, COL_DIVIDER,
+        COL_ROW_SEL_BORDER, COL_ROW_SEL_FILL, COL_TEXT_BRIGHT, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+        COL_TEXT_SECONDARY, COLORREF, CS_DROPSHADOW, DWORD, HBRUSH, HCURSOR, HDC, HGDIOBJ, HICON,
+        HWND, RECT, UINT, apply_win11_popup_chrome, create_cleartype_ui_font, draw_round_pill,
+        load_arrow_cursor, paint_double_buffered, query_primary_work_area_fallback, to_wide_z,
+    };
+    use crate::win32_theme::{BASE_DPI, scale_px};
 
-    type HWND = *mut c_void;
-    type HDC = *mut c_void;
-    type HBRUSH = *mut c_void;
-    type HFONT = *mut c_void;
-    type HGDIOBJ = *mut c_void;
     type HINSTANCE = *mut c_void;
-    type HICON = *mut c_void;
-    type HCURSOR = *mut c_void;
     type ATOM = u16;
-    type UINT = u32;
-    type DWORD = u32;
-    type BOOL = i32;
     type WPARAM = usize;
     type LPARAM = isize;
     type LRESULT = isize;
-    type COLORREF = u32;
 
     const WS_POPUP: DWORD = 0x8000_0000;
     const WS_EX_TOPMOST: DWORD = 0x0000_0008;
@@ -166,30 +193,19 @@ pub mod win32_popup {
     const WM_MOUSEACTIVATE: UINT = 0x0021;
     const MA_NOACTIVATE: LRESULT = 3;
 
-    const SPI_GETWORKAREA: UINT = 0x0030;
     const TRANSPARENT: i32 = 1;
     const DT_LEFT: UINT = 0x0000;
+    const DT_CENTER: UINT = 0x0001;
+    const DT_RIGHT: UINT = 0x0002;
     const DT_VCENTER: UINT = 0x0004;
     const DT_SINGLELINE: UINT = 0x0020;
     const DT_NOPREFIX: UINT = 0x0800;
+    const DT_END_ELLIPSIS: UINT = 0x8000;
 
     const FW_NORMAL: i32 = 400;
-    const DEFAULT_CHARSET: DWORD = 1;
-    const OUT_DEFAULT_PRECIS: DWORD = 0;
-    const CLIP_DEFAULT_PRECIS: DWORD = 0;
-    const CLEARTYPE_QUALITY: DWORD = 5;
-    const DEFAULT_PITCH: DWORD = 0;
+    const FW_SEMIBOLD: i32 = 600;
 
     const GWLP_USERDATA: i32 = -21;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
 
     #[repr(C)]
     struct PAINTSTRUCT {
@@ -260,12 +276,6 @@ pub mod win32_popup {
         fn DefWindowProcW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
         fn SetWindowLongPtrW(h_wnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
         fn GetWindowLongPtrW(h_wnd: HWND, n_index: i32) -> isize;
-        fn SystemParametersInfoW(
-            ui_action: UINT,
-            ui_param: UINT,
-            pv_param: *mut c_void,
-            f_win_ini: UINT,
-        ) -> BOOL;
     }
 
     #[link(name = "gdi32")]
@@ -275,33 +285,16 @@ pub mod win32_popup {
         fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
         fn SetBkMode(hdc: HDC, mode: i32) -> i32;
         fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
-        fn CreateFontW(
-            c_height: i32,
-            c_width: i32,
-            c_escapement: i32,
-            c_orientation: i32,
-            c_weight: i32,
-            b_italic: DWORD,
-            b_underline: DWORD,
-            b_strike_out: DWORD,
-            i_char_set: DWORD,
-            i_out_precision: DWORD,
-            i_clip_precision: DWORD,
-            i_quality: DWORD,
-            i_pitch_and_family: DWORD,
-            psz_face_name: *const u16,
-        ) -> HFONT;
-    }
-
-    const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
 
     struct PopupPaintState {
-        rows: Vec<String>,
+        items: Vec<String>,
+        total_items: usize,
         selected: usize,
         width: i32,
         height: i32,
+        dpi: u32,
+        has_dwm_border: bool,
     }
 
     static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -309,10 +302,10 @@ pub mod win32_popup {
     fn class_name_wide() -> &'static [u16] {
         static NAME: OnceLock<Vec<u16>> = OnceLock::new();
         NAME.get_or_init(|| {
-            "HalfcutCandidatePopupWindow"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect()
+            to_wide_z(concat!(
+                "HalfcutCandidatePopupWindow_",
+                env!("CARGO_PKG_VERSION")
+            ))
         })
     }
 
@@ -322,22 +315,22 @@ pub mod win32_popup {
         }
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
-            style: 0,
+            style: CS_DROPSHADOW,
             lpfn_wnd_proc: popup_wnd_proc,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: hinst,
             h_icon: ptr::null_mut(),
-            h_cursor: ptr::null_mut(),
+            h_cursor: load_arrow_cursor(),
             hbr_background: ptr::null_mut(),
             lpsz_menu_name: ptr::null(),
             lpsz_class_name: class_name_wide().as_ptr(),
             h_icon_sm: ptr::null_mut(),
         };
-        unsafe {
-            let _ = RegisterClassExW(&wc);
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom != 0 {
+            CLASS_REGISTERED.store(true, Ordering::Release);
         }
-        CLASS_REGISTERED.store(true, Ordering::Release);
     }
 
     unsafe extern "system" fn popup_wnd_proc(
@@ -362,9 +355,14 @@ pub mod win32_popup {
                 if !hdc.is_null() {
                     let state_ptr =
                         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupPaintState };
-                    unsafe { paint_popup(hdc, state_ptr) };
+                    if !state_ptr.is_null() {
+                        let st = unsafe { &*state_ptr };
+                        paint_double_buffered(hdc, st.width, st.height, |mem_dc| {
+                            paint_popup_frame(mem_dc, st);
+                        });
+                    }
                     unsafe {
-                        EndPaint(hwnd, &ps);
+                        let _ = EndPaint(hwnd, &ps);
                     }
                 }
                 0
@@ -373,11 +371,8 @@ pub mod win32_popup {
         }
     }
 
-    unsafe fn paint_popup(hdc: HDC, state_ptr: *const PopupPaintState) {
-        if state_ptr.is_null() {
-            return;
-        }
-        let state = unsafe { &*state_ptr };
+    fn paint_popup_frame(hdc: HDC, state: &PopupPaintState) {
+        let dpi = if state.dpi == 0 { BASE_DPI } else { state.dpi };
         let full_rc = RECT {
             left: 0,
             top: 0,
@@ -385,114 +380,249 @@ pub mod win32_popup {
             bottom: state.height,
         };
 
-        let bg_brush = unsafe { CreateSolidBrush(rgb(0x1E, 0x22, 0x2A)) };
-        let border_brush = unsafe { CreateSolidBrush(rgb(0x3A, 0x42, 0x52)) };
-        let sel_brush = unsafe { CreateSolidBrush(rgb(0x2E, 0x5B, 0x9E)) };
-
+        let bg_brush = unsafe { CreateSolidBrush(COL_CARD_BG) };
         unsafe {
             FillRect(hdc, &full_rc, bg_brush);
-            FrameRect(hdc, &full_rc, border_brush);
+            let _ = DeleteObject(bg_brush as HGDIOBJ);
+        }
+        if !state.has_dwm_border {
+            let border_brush = unsafe { CreateSolidBrush(COL_CARD_BORDER) };
+            unsafe {
+                FrameRect(hdc, &full_rc, border_brush);
+                let _ = DeleteObject(border_brush as HGDIOBJ);
+            }
+        }
+        unsafe {
             SetBkMode(hdc, TRANSPARENT);
         }
 
-        let face: Vec<u16> = "Yu Gothic UI"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let font = unsafe {
-            CreateFontW(
-                -16,
-                0,
-                0,
-                0,
-                FW_NORMAL,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH,
-                face.as_ptr(),
-            )
-        };
-        let old_font = if !font.is_null() {
-            unsafe { SelectObject(hdc, font as HGDIOBJ) }
+        let pad_x = scale_px(POPUP_PADDING_X_PX, dpi);
+        let pad_y = scale_px(POPUP_PADDING_Y_PX, dpi);
+        let row_h = scale_px(POPUP_ROW_HEIGHT_PX, dpi);
+        let footer_h = scale_px(POPUP_FOOTER_HEIGHT_PX, dpi);
+        let pill_inset_x = scale_px(6, dpi);
+        let pill_radius = scale_px(6, dpi);
+        let badge_size = scale_px(20, dpi);
+        let badge_radius = scale_px(5, dpi);
+
+        let font_cand_norm = create_cleartype_ui_font(scale_px(-16, dpi), FW_NORMAL);
+        let font_cand_sel = create_cleartype_ui_font(scale_px(-16, dpi), FW_SEMIBOLD);
+        let font_badge = create_cleartype_ui_font(scale_px(-12, dpi), FW_SEMIBOLD);
+        let font_footer = create_cleartype_ui_font(scale_px(-11, dpi), FW_NORMAL);
+        let font_counter = create_cleartype_ui_font(scale_px(-11, dpi), FW_SEMIBOLD);
+
+        let old_font = if !font_cand_norm.is_null() {
+            unsafe { SelectObject(hdc, font_cand_norm as HGDIOBJ) }
         } else {
             ptr::null_mut()
         };
 
-        for (idx, row_text) in state.rows.iter().enumerate() {
-            let row_top = POPUP_PADDING_Y_PX + (idx as i32) * POPUP_ROW_HEIGHT_PX;
-            let row_bottom = row_top + POPUP_ROW_HEIGHT_PX;
-            if idx == state.selected {
+        let accent_brush = unsafe { CreateSolidBrush(COL_ACCENT_CYAN) };
+
+        for (idx, item_text) in state.items.iter().enumerate() {
+            let row_top = pad_y + (idx as i32) * row_h;
+            let row_bottom = row_top + row_h;
+            let is_sel = idx == state.selected;
+
+            if is_sel {
                 let hi_rc = RECT {
-                    left: 2,
-                    top: row_top,
-                    right: state.width - 2,
-                    bottom: row_bottom,
+                    left: pill_inset_x,
+                    top: row_top + scale_px(1, dpi),
+                    right: state.width - pill_inset_x,
+                    bottom: row_bottom - scale_px(1, dpi),
+                };
+                draw_round_pill(
+                    hdc,
+                    hi_rc,
+                    pill_radius,
+                    COL_ROW_SEL_FILL,
+                    COL_ROW_SEL_BORDER,
+                    1,
+                );
+
+                // WinUI 3 vertical left accent bar
+                let bar_h = scale_px(16, dpi);
+                let bar_w = scale_px(3, dpi);
+                let bar_top = row_top + (row_h - bar_h) / 2;
+                let bar_rc = RECT {
+                    left: hi_rc.left + scale_px(3, dpi),
+                    top: bar_top,
+                    right: hi_rc.left + scale_px(3, dpi) + bar_w,
+                    bottom: bar_top + bar_h,
                 };
                 unsafe {
-                    FillRect(hdc, &hi_rc, sel_brush);
-                    SetTextColor(hdc, rgb(0xFF, 0xFF, 0xFF));
-                }
-            } else {
-                unsafe {
-                    SetTextColor(hdc, rgb(0xE6, 0xEC, 0xF5));
+                    FillRect(hdc, &bar_rc, accent_brush);
                 }
             }
 
+            // Keycap index badge (`1`..`9`)
+            let badge_left = pad_x + scale_px(4, dpi);
+            let badge_top = row_top + (row_h - badge_size) / 2;
+            let mut badge_rc = RECT {
+                left: badge_left,
+                top: badge_top,
+                right: badge_left + badge_size,
+                bottom: badge_top + badge_size,
+            };
+            if is_sel {
+                draw_round_pill(
+                    hdc,
+                    badge_rc,
+                    badge_radius,
+                    COL_BADGE_ACTIVE_FILL,
+                    COL_BADGE_ACTIVE_BORDER,
+                    1,
+                );
+            } else {
+                draw_round_pill(
+                    hdc,
+                    badge_rc,
+                    badge_radius,
+                    COL_BADGE_IDLE_FILL,
+                    COL_BADGE_IDLE_BORDER,
+                    1,
+                );
+            }
+
+            let digit_str = format!("{}", idx + 1);
+            let digit_wide: Vec<u16> = digit_str.encode_utf16().collect();
+            unsafe {
+                if !font_badge.is_null() {
+                    let _ = SelectObject(hdc, font_badge as HGDIOBJ);
+                }
+                SetTextColor(
+                    hdc,
+                    if is_sel {
+                        COL_ACCENT_CYAN
+                    } else {
+                        COL_TEXT_SECONDARY
+                    },
+                );
+                let _ = DrawTextW(
+                    hdc,
+                    digit_wide.as_ptr(),
+                    digit_wide.len() as i32,
+                    &mut badge_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // Candidate surface text
             let mut text_rc = RECT {
-                left: POPUP_PADDING_X_PX,
+                left: badge_rc.right + scale_px(10, dpi),
                 top: row_top,
-                right: state.width - POPUP_PADDING_X_PX,
+                right: state.width - pad_x,
                 bottom: row_bottom,
             };
-            let wide: Vec<u16> = row_text.encode_utf16().collect();
+            let item_wide: Vec<u16> = item_text.encode_utf16().collect();
             unsafe {
-                DrawTextW(
+                let target_font = if is_sel {
+                    font_cand_sel
+                } else {
+                    font_cand_norm
+                };
+                if !target_font.is_null() {
+                    let _ = SelectObject(hdc, target_font as HGDIOBJ);
+                }
+                SetTextColor(
                     hdc,
-                    wide.as_ptr(),
-                    wide.len() as i32,
+                    if is_sel {
+                        COL_TEXT_BRIGHT
+                    } else {
+                        COL_TEXT_PRIMARY
+                    },
+                );
+                let _ = DrawTextW(
+                    hdc,
+                    item_wide.as_ptr(),
+                    item_wide.len() as i32,
                     &mut text_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
         }
 
-        if !old_font.is_null() {
-            unsafe {
-                SelectObject(hdc, old_font);
-            }
-        }
-        if !font.is_null() {
-            unsafe {
-                DeleteObject(font as HGDIOBJ);
-            }
-        }
+        // Subtle footer strip (`Space/↑↓ 選択 · Ctrl×2 訂正` + `1 / N`)
+        let footer_top = (state.height - footer_h).max(0);
+        let divider_rc = RECT {
+            left: pad_x,
+            top: footer_top,
+            right: state.width - pad_x,
+            bottom: footer_top + 1,
+        };
+        let divider_brush = unsafe { CreateSolidBrush(COL_DIVIDER) };
         unsafe {
-            DeleteObject(sel_brush as HGDIOBJ);
-            DeleteObject(border_brush as HGDIOBJ);
-            DeleteObject(bg_brush as HGDIOBJ);
+            FillRect(hdc, &divider_rc, divider_brush);
+            let _ = DeleteObject(divider_brush as HGDIOBJ);
+        }
+
+        let total = state.total_items.max(state.items.len()).max(1);
+        let counter_str = format!("{} / {}", (state.selected + 1).min(total), total);
+        let counter_wide: Vec<u16> = counter_str.encode_utf16().collect();
+        let counter_w = scale_px(52, dpi);
+        let mut counter_rc = RECT {
+            left: (state.width - pad_x - counter_w).max(pad_x),
+            top: footer_top + 1,
+            right: state.width - pad_x,
+            bottom: state.height - scale_px(2, dpi),
+        };
+        unsafe {
+            if !font_counter.is_null() {
+                let _ = SelectObject(hdc, font_counter as HGDIOBJ);
+            }
+            SetTextColor(hdc, COL_TEXT_SECONDARY);
+            let _ = DrawTextW(
+                hdc,
+                counter_wide.as_ptr(),
+                counter_wide.len() as i32,
+                &mut counter_rc,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        let hint_str = "Space/↑↓ · Ctrl×2 訂正";
+        let hint_wide: Vec<u16> = hint_str.encode_utf16().collect();
+        let mut hint_rc = RECT {
+            left: pad_x,
+            top: footer_top + 1,
+            right: (counter_rc.left - scale_px(6, dpi)).max(pad_x),
+            bottom: state.height - scale_px(2, dpi),
+        };
+        unsafe {
+            if !font_footer.is_null() {
+                let _ = SelectObject(hdc, font_footer as HGDIOBJ);
+            }
+            SetTextColor(hdc, COL_TEXT_MUTED);
+            let _ = DrawTextW(
+                hdc,
+                hint_wide.as_ptr(),
+                hint_wide.len() as i32,
+                &mut hint_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        unsafe {
+            if !old_font.is_null() {
+                let _ = SelectObject(hdc, old_font);
+            }
+            for f in [
+                font_counter,
+                font_footer,
+                font_badge,
+                font_cand_sel,
+                font_cand_norm,
+            ] {
+                if !f.is_null() {
+                    let _ = DeleteObject(f as HGDIOBJ);
+                }
+            }
+            let _ = DeleteObject(accent_brush as HGDIOBJ);
         }
     }
 
     pub fn query_primary_work_area() -> ScreenRect {
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let ok = unsafe {
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rc as *mut RECT) as *mut c_void, 0)
-        };
-        if ok != 0 && rc.right > rc.left && rc.bottom > rc.top {
-            ScreenRect::new(rc.left, rc.top, rc.right, rc.bottom)
-        } else {
-            ScreenRect::new(0, 0, 1920, 1080)
-        }
+        query_primary_work_area_fallback()
     }
 
     pub struct Win32CandidateWindow {
@@ -504,11 +634,14 @@ pub mod win32_popup {
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub fn new(hinst: HINSTANCE) -> Self {
             ensure_class_registered(hinst);
-            let paint_state = Box::new(PopupPaintState {
-                rows: Vec::new(),
+            let mut paint_state = Box::new(PopupPaintState {
+                items: Vec::new(),
+                total_items: 0,
                 selected: 0,
-                width: 220,
-                height: 60,
+                width: 240,
+                height: 80,
+                dpi: BASE_DPI,
+                has_dwm_border: false,
             });
             let empty_title = [0u16; 1];
             let hwnd = unsafe {
@@ -519,32 +652,50 @@ pub mod win32_popup {
                     WS_POPUP,
                     0,
                     0,
-                    220,
-                    60,
+                    240,
+                    80,
                     ptr::null_mut(),
                     ptr::null_mut(),
                     hinst,
                     ptr::null_mut(),
                 )
             };
-            let win = Self { hwnd, paint_state };
-            if !win.hwnd.is_null() {
-                let state_ptr = (&*win.paint_state as *const PopupPaintState) as isize;
+            if !hwnd.is_null() {
+                paint_state.has_dwm_border = apply_win11_popup_chrome(hwnd, COL_CARD_BORDER);
+                let state_ptr = (&*paint_state as *const PopupPaintState) as isize;
                 unsafe {
-                    SetWindowLongPtrW(win.hwnd, GWLP_USERDATA, state_ptr);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
                 }
             }
-            win
+            Self { hwnd, paint_state }
         }
 
         pub fn show_layout(&mut self, layout: &CandidatePopupLayout) {
             if self.hwnd.is_null() {
                 return;
             }
-            self.paint_state.rows.clone_from(&layout.formatted_rows);
+            if !layout.raw_items.is_empty() {
+                self.paint_state.items.clone_from(&layout.raw_items);
+            } else {
+                self.paint_state.items = layout
+                    .formatted_rows
+                    .iter()
+                    .map(|r| {
+                        r.split_once(". ")
+                            .map(|(_, rest)| rest.to_owned())
+                            .unwrap_or_else(|| r.clone())
+                    })
+                    .collect();
+            }
+            self.paint_state.total_items = layout.total_items.max(self.paint_state.items.len());
             self.paint_state.selected = layout.selected;
             self.paint_state.width = layout.width;
             self.paint_state.height = layout.height;
+            self.paint_state.dpi = if layout.dpi == 0 {
+                BASE_DPI
+            } else {
+                layout.dpi
+            };
             let state_ptr = (&*self.paint_state as *const PopupPaintState) as isize;
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, state_ptr);
@@ -557,7 +708,7 @@ pub mod win32_popup {
                     layout.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                InvalidateRect(self.hwnd, ptr::null(), 1);
+                InvalidateRect(self.hwnd, ptr::null(), 0);
             }
         }
 
@@ -580,5 +731,29 @@ pub mod win32_popup {
                 self.hwnd = ptr::null_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_popup_layout_scales_dimensions_with_dpi_and_tracks_total_items() {
+        let work = ScreenRect::new(0, 0, 3840, 2100);
+        let caret = ScreenRect::new(500, 400, 504, 436);
+        let items: Vec<String> = (1..=12).map(|i| format!("候補{i}")).collect();
+
+        let base = CandidatePopupLayout::compute(caret, work, &items, 2).expect("96 dpi");
+        let hi =
+            CandidatePopupLayout::compute_with_dpi(caret, work, &items, 2, 144).expect("144 dpi");
+
+        assert_eq!(base.raw_items.len(), MAX_VISIBLE_CANDIDATES);
+        assert_eq!(base.total_items, 12);
+        assert_eq!(base.raw_items[0], "候補1");
+        assert_eq!(base.formatted_rows[0], "1. 候補1");
+        assert_eq!(hi.y, caret.bottom + POPUP_CARET_GAP_PX);
+        assert!(hi.width > base.width);
+        assert!(hi.height > base.height);
     }
 }

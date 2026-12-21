@@ -8,6 +8,7 @@ pub mod key_mapper;
 pub mod registry;
 pub mod teach_ui;
 pub mod tsf_abi;
+pub mod win32_theme;
 
 pub use candidate_ui::{CandidatePopupLayout, ScreenRect};
 pub use com_tsf::{
@@ -40,6 +41,7 @@ pub use registry::{
     generate_unregistration_reg_script, previous_halfcut_tip_clsids, tip_clsid_for_semver,
 };
 pub use teach_ui::{CtrlDoubleTapDetector, TeachPopupEvent, TeachPopupLayout};
+pub use win32_theme::{BASE_DPI, scale_px};
 
 #[cfg(test)]
 mod tests {

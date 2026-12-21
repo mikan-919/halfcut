@@ -200,6 +200,8 @@ const _: () = {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HMODULE;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> HMODULE;
+    fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const u8) -> *const c_void;
     fn GetStdHandle(n_std_handle: DWORD) -> HANDLE;
     fn AttachConsole(dw_process_id: DWORD) -> BOOL;
 }
@@ -533,6 +535,7 @@ impl TrayWindowState {
         let title_line = to_wide_z(&format!("Halfcut Japanese IME v{}", summary.version));
         let model_line = to_wide_z(&summary.menu_model_line());
         let endpoint_line = to_wide_z(&format!("待機: {}", summary.endpoint));
+        let shortcut_line = to_wide_z("操作: F10 半角英数 · Ctrl×2 訂正学習");
         let live_conv_line = to_wide_z("ライブ漢字変換 (自動漢字変換) (&L)");
         let auto_jpen_line = to_wide_z("自動日英認識 (モードレス英語) (&E)");
         let reload_line = to_wide_z("モデル・辞書を再読み込み (&R)");
@@ -566,6 +569,12 @@ impl TrayWindowState {
                 MF_STRING | MF_GRAYED | MF_DISABLED,
                 0,
                 endpoint_line.as_ptr(),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING | MF_GRAYED | MF_DISABLED,
+                0,
+                shortcut_line.as_ptr(),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
             let _ = AppendMenuW(
@@ -796,9 +805,53 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }
 
+fn enable_win11_dark_tray_theme(hwnd: HWND) {
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, DWORD, *const c_void, DWORD) -> i32;
+
+    unsafe {
+        let uxtheme = to_wide_z("uxtheme.dll");
+        let h_ux = LoadLibraryW(uxtheme.as_ptr());
+        if !h_ux.is_null() {
+            // Ordinal 135: SetPreferredAppMode(AllowDark = 1) on Win10 1903+ / Win11
+            // (and AllowDarkModeForApp(TRUE = 1) on Win10 1809).
+            let raw_135 = GetProcAddress(h_ux, 135usize as *const u8);
+            if !raw_135.is_null() {
+                let set_mode: SetPreferredAppModeFn = std::mem::transmute(raw_135);
+                let _ = set_mode(1);
+            }
+            let raw_136 = GetProcAddress(h_ux, 136usize as *const u8);
+            if !raw_136.is_null() {
+                let flush_themes: FlushMenuThemesFn = std::mem::transmute(raw_136);
+                flush_themes();
+            }
+        }
+        if !hwnd.is_null() {
+            let dwmapi = to_wide_z("dwmapi.dll");
+            let h_dwm = LoadLibraryW(dwmapi.as_ptr());
+            if !h_dwm.is_null() {
+                let raw_dwm = GetProcAddress(h_dwm, c"DwmSetWindowAttribute".as_ptr().cast());
+                if !raw_dwm.is_null() {
+                    let dwm_set: DwmSetWindowAttributeFn = std::mem::transmute(raw_dwm);
+                    let dark: BOOL = 1;
+                    let _ = dwm_set(
+                        hwnd,
+                        20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+                        (&dark as *const BOOL) as *const c_void,
+                        std::mem::size_of::<BOOL>() as DWORD,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Runs `halfcutd` silently in the Windows System Tray until exited from the tray menu,
 /// stopped via `halfcut daemon-stop` IPC, or logged off by Windows.
 pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
+    enable_win11_dark_tray_theme(ptr::null_mut());
     daemon.set_on_shutdown_hook(Box::new(|| {
         let raw_hwnd = ACTIVE_TRAY_HWND.load(Ordering::Acquire);
         if raw_hwnd != 0 {
@@ -851,6 +904,7 @@ pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
         daemon.join();
         return Err("CreateWindowExW failed for Halfcut system tray window".to_string());
     }
+    enable_win11_dark_tray_theme(hwnd);
 
     let taskbar_created_name = to_wide_z("TaskbarCreated");
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_created_name.as_ptr()) };

@@ -1,10 +1,11 @@
 //! Double-`Ctrl` inline correction & user-feedback popup (`TeachPopupLayout`,
-//! `CtrlDoubleTapDetector`, and zero-dependency Win32 dark-mode floating `EDIT` box).
+//! `CtrlDoubleTapDetector`, and zero-dependency Windows 11 Fluent Obsidian floating card).
 
 use std::time::{Duration, Instant};
 
 use crate::candidate_ui::{CandidatePopupLayout, ScreenRect};
 use crate::key_mapper::{KeyModifiers, is_ctrl_vk};
+use crate::win32_theme::{BASE_DPI, scale_px};
 
 /// Maximum press-to-release duration for a single clean `Ctrl` tap.
 pub const CTRL_TAP_MAX_HOLD: Duration = Duration::from_millis(350);
@@ -13,8 +14,8 @@ pub const CTRL_DOUBLE_TAP_MAX_GAP: Duration = Duration::from_millis(380);
 /// Grace window keeping an armed second-tap alive between `OnTestKeyDown` and `OnKeyDown`.
 const CTRL_ARMED_GRACE: Duration = Duration::from_millis(150);
 
-pub const TEACH_POPUP_WIDTH_PX: i32 = 340;
-pub const TEACH_POPUP_HEIGHT_PX: i32 = 88;
+pub const TEACH_POPUP_WIDTH_PX: i32 = 392;
+pub const TEACH_POPUP_HEIGHT_PX: i32 = 124;
 pub const TEACH_POPUP_SIDE_GAP_PX: i32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,28 +153,67 @@ pub struct TeachPopupLayout {
     pub width: i32,
     pub height: i32,
     pub header_text: String,
+    pub badge_text: String,
+    pub context_text: String,
+    pub dpi: u32,
     pub placed_to_side: bool,
 }
 
+fn truncate_middle_ellipsis(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() > max_chars {
+        let keep = max_chars.saturating_sub(1);
+        let prefix: String = trimmed.chars().take(keep).collect();
+        format!("{prefix}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl TeachPopupLayout {
-    /// Places the feedback input box directly beside (`caret_rect.right + 10`, or beside an active
-    /// candidate popup), flipping to the left or below when constrained by `work_area`.
+    /// Places the 96-DPI feedback input card directly beside (`caret_rect.right + 10`, or beside an
+    /// active candidate popup), flipping to the left or below when constrained by `work_area`.
     pub fn compute(
         caret_rect: ScreenRect,
         candidate_popup: Option<&CandidatePopupLayout>,
         work_area: ScreenRect,
         raw_keys: &str,
     ) -> Self {
-        let width = TEACH_POPUP_WIDTH_PX;
-        let height = TEACH_POPUP_HEIGHT_PX;
-        let trimmed = raw_keys.trim();
-        let display_key: String = if trimmed.chars().count() > 28 {
-            let prefix: String = trimmed.chars().take(25).collect();
-            format!("{prefix}...")
+        Self::compute_for_session(
+            caret_rect,
+            candidate_popup,
+            work_area,
+            raw_keys,
+            "",
+            BASE_DPI,
+        )
+    }
+
+    /// Per-Monitor DPI-aware placement including both typed `raw_keys` and prior `initial_surface`.
+    pub fn compute_for_session(
+        caret_rect: ScreenRect,
+        candidate_popup: Option<&CandidatePopupLayout>,
+        work_area: ScreenRect,
+        raw_keys: &str,
+        initial_surface: &str,
+        dpi: u32,
+    ) -> Self {
+        let eff_dpi = if dpi == 0 { BASE_DPI } else { dpi };
+        let width = scale_px(TEACH_POPUP_WIDTH_PX, eff_dpi);
+        let height = scale_px(TEACH_POPUP_HEIGHT_PX, eff_dpi);
+        let side_gap = scale_px(TEACH_POPUP_SIDE_GAP_PX, eff_dpi);
+        let vert_gap = scale_px(6, eff_dpi);
+
+        let display_key = truncate_middle_ellipsis(raw_keys, 22);
+        let trimmed_surf = initial_surface.trim();
+        let context_text = if !trimmed_surf.is_empty() && trimmed_surf != raw_keys.trim() {
+            let display_surf = truncate_middle_ellipsis(trimmed_surf, 14);
+            format!("{display_key}  →  {display_surf}")
         } else {
-            trimmed.to_string()
+            display_key.clone()
         };
-        let header_text = format!("訂正・学習  [{display_key}]");
+        let badge_text = "✦ 訂正・学習".to_string();
+        let header_text = format!("訂正・学習  [{context_text}]");
 
         let valid_work = work_area.width() > 0 && work_area.height() > 0;
         let anchor_right = candidate_popup
@@ -182,25 +222,25 @@ impl TeachPopupLayout {
         let anchor_left = candidate_popup.map(|p| p.x).unwrap_or(caret_rect.left);
         let anchor_top = candidate_popup
             .map(|p| p.y)
-            .unwrap_or(caret_rect.top.saturating_sub(4));
+            .unwrap_or(caret_rect.top.saturating_sub(scale_px(4, eff_dpi)));
 
-        let mut x = anchor_right + TEACH_POPUP_SIDE_GAP_PX;
+        let mut x = anchor_right + side_gap;
         let mut y = anchor_top;
         let mut placed_to_side = true;
 
         if valid_work {
             if x + width > work_area.right {
-                let left_x = anchor_left - width - TEACH_POPUP_SIDE_GAP_PX;
+                let left_x = anchor_left - width - side_gap;
                 if left_x >= work_area.left {
                     x = left_x;
                 } else {
                     placed_to_side = false;
                     x = (work_area.right - width).max(work_area.left);
-                    y = caret_rect.bottom + 6;
+                    y = caret_rect.bottom + vert_gap;
                 }
             }
             if y + height > work_area.bottom {
-                let above_y = caret_rect.top - height - 6;
+                let above_y = caret_rect.top - height - vert_gap;
                 if !placed_to_side && above_y >= work_area.top {
                     y = above_y;
                 } else {
@@ -221,6 +261,9 @@ impl TeachPopupLayout {
             width,
             height,
             header_text,
+            badge_text,
+            context_text,
+            dpi: eff_dpi,
             placed_to_side,
         }
     }
@@ -243,24 +286,24 @@ pub mod win32_teach {
     use super::{TeachPopupEvent, TeachPopupLayout};
     use crate::candidate_ui::ScreenRect;
     use crate::key_mapper::{VK_CONTROL, VK_ESCAPE, VK_RETURN};
+    use crate::win32_theme::win32_gdi::{
+        BOOL, COL_ACCENT_CYAN, COL_BADGE_ACTIVE_BORDER, COL_BADGE_ACTIVE_FILL,
+        COL_BTN_PRIMARY_BORDER, COL_BTN_PRIMARY_FILL, COL_BTN_PRIMARY_HOVER_FILL,
+        COL_BTN_SECONDARY_BORDER, COL_BTN_SECONDARY_FILL, COL_BTN_SECONDARY_HOVER_BORDER,
+        COL_BTN_SECONDARY_HOVER_FILL, COL_CARD_BG, COL_CARD_BORDER, COL_TEXT_BRIGHT,
+        COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WELL_BG, COL_WELL_GLOW_BORDER,
+        COL_WELL_GLOW_FILL, COLORREF, CS_DROPSHADOW, DWORD, HBRUSH, HCURSOR, HDC, HFONT, HGDIOBJ,
+        HICON, HWND, POINT, RECT, UINT, apply_win11_popup_chrome, create_cleartype_ui_font,
+        draw_round_pill, load_arrow_cursor, load_hand_cursor, paint_double_buffered, to_wide_z,
+    };
+    use crate::win32_theme::{BASE_DPI, scale_px};
 
-    type HWND = *mut c_void;
-    type HDC = *mut c_void;
-    type HBRUSH = *mut c_void;
-    type HFONT = *mut c_void;
-    type HGDIOBJ = *mut c_void;
     type HINSTANCE = *mut c_void;
-    type HICON = *mut c_void;
-    type HCURSOR = *mut c_void;
     type ATOM = u16;
-    type UINT = u32;
-    type DWORD = u32;
     type WORD = u16;
-    type BOOL = i32;
     type WPARAM = usize;
     type LPARAM = isize;
     type LRESULT = isize;
-    type COLORREF = u32;
 
     type WndProcFn = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
     pub type TeachEventCallback = unsafe fn(*mut c_void, TeachPopupEvent);
@@ -277,17 +320,25 @@ pub mod win32_teach {
 
     const SW_HIDE: i32 = 0;
     const HWND_TOPMOST: HWND = (-1isize) as HWND;
+    const SWP_NOZORDER: UINT = 0x0004;
+    const SWP_NOACTIVATE: UINT = 0x0010;
     const SWP_SHOWWINDOW: UINT = 0x0040;
 
     const WM_SETFOCUS: UINT = 0x0007;
     const WM_KILLFOCUS: UINT = 0x0008;
     const WM_PAINT: UINT = 0x000F;
     const WM_ERASEBKGND: UINT = 0x0014;
+    const WM_SETCURSOR: UINT = 0x0020;
     const WM_SETFONT: UINT = 0x0030;
     const WM_KEYDOWN: UINT = 0x0100;
     const WM_CHAR: UINT = 0x0102;
     const WM_CTLCOLOREDIT: UINT = 0x0133;
+    const WM_MOUSEMOVE: UINT = 0x0200;
     const WM_LBUTTONDOWN: UINT = 0x0201;
+    const WM_MOUSELEAVE: UINT = 0x02A3;
+
+    const HTCLIENT: isize = 1;
+    const TME_LEAVE: DWORD = 0x0000_0002;
 
     const EM_SETSEL: UINT = 0x00B1;
     const EM_SETMARGINS: UINT = 0x00D3;
@@ -300,17 +351,14 @@ pub mod win32_teach {
 
     const TRANSPARENT: i32 = 1;
     const DT_LEFT: UINT = 0x0000;
+    const DT_CENTER: UINT = 0x0001;
     const DT_VCENTER: UINT = 0x0004;
     const DT_SINGLELINE: UINT = 0x0020;
     const DT_NOPREFIX: UINT = 0x0800;
+    const DT_END_ELLIPSIS: UINT = 0x8000;
 
     const FW_NORMAL: i32 = 400;
     const FW_SEMIBOLD: i32 = 600;
-    const DEFAULT_CHARSET: DWORD = 1;
-    const OUT_DEFAULT_PRECIS: DWORD = 0;
-    const CLIP_DEFAULT_PRECIS: DWORD = 0;
-    const CLEARTYPE_QUALITY: DWORD = 5;
-    const DEFAULT_PITCH: DWORD = 0;
 
     const GWLP_WNDPROC: i32 = -4;
     const GWLP_USERDATA: i32 = -21;
@@ -319,20 +367,11 @@ pub mod win32_teach {
     const KEYEVENTF_KEYUP: DWORD = 0x0002;
     const KEYEVENTF_UNICODE: DWORD = 0x0004;
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RECT {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct POINT {
-        x: i32,
-        y: i32,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HoverButton {
+        None,
+        Cancel,
+        Submit,
     }
 
     #[repr(C)]
@@ -359,6 +398,14 @@ pub mod win32_teach {
         lpsz_menu_name: *const u16,
         lpsz_class_name: *const u16,
         h_icon_sm: HICON,
+    }
+
+    #[repr(C)]
+    struct TRACKMOUSEEVENT {
+        cb_size: DWORD,
+        dw_flags: DWORD,
+        hwnd_track: HWND,
+        dw_hover_time: DWORD,
     }
 
     #[repr(C)]
@@ -463,6 +510,8 @@ pub mod win32_teach {
         fn ClientToScreen(h_wnd: HWND, lp_point: *mut POINT) -> BOOL;
         fn GetWindowRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
         fn SendInput(c_inputs: UINT, p_inputs: *const INPUT, cb_size: i32) -> UINT;
+        fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> BOOL;
+        fn SetCursor(h_cursor: HCURSOR) -> HCURSOR;
     }
 
     #[link(name = "gdi32")]
@@ -473,30 +522,6 @@ pub mod win32_teach {
         fn SetBkMode(hdc: HDC, mode: i32) -> i32;
         fn SetBkColor(hdc: HDC, color: COLORREF) -> COLORREF;
         fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
-        fn CreateFontW(
-            c_height: i32,
-            c_width: i32,
-            c_escapement: i32,
-            c_orientation: i32,
-            c_weight: i32,
-            b_italic: DWORD,
-            b_underline: DWORD,
-            b_strike_out: DWORD,
-            i_char_set: DWORD,
-            i_out_precision: DWORD,
-            i_clip_precision: DWORD,
-            i_quality: DWORD,
-            i_pitch_and_family: DWORD,
-            psz_face_name: *const u16,
-        ) -> HFONT;
-    }
-
-    const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-    }
-
-    fn to_wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     static TEACH_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -516,25 +541,110 @@ pub mod win32_teach {
         EDIT.get_or_init(|| to_wide_z("EDIT"))
     }
 
-    fn create_ui_font(height: i32, weight: i32) -> HFONT {
-        let face = to_wide_z("Yu Gothic UI");
-        unsafe {
-            CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH,
-                face.as_ptr(),
-            )
+    #[derive(Clone, Copy)]
+    struct CardMetrics {
+        pad_x: i32,
+        badge_rc: RECT,
+        context_rc: RECT,
+        well_glow_rc: RECT,
+        well_rc: RECT,
+        chevron_rc: RECT,
+        edit_x: i32,
+        edit_y: i32,
+        edit_w: i32,
+        edit_h: i32,
+        footer_note_rc: RECT,
+        cancel_btn_rc: RECT,
+        submit_btn_rc: RECT,
+    }
+
+    impl CardMetrics {
+        fn compute(width: i32, height: i32, dpi: u32) -> Self {
+            let d = if dpi == 0 { BASE_DPI } else { dpi };
+            let pad_x = scale_px(14, d);
+            let badge_top = scale_px(11, d);
+            let badge_h = scale_px(22, d);
+            let badge_w = scale_px(94, d);
+            let badge_rc = RECT {
+                left: pad_x,
+                top: badge_top,
+                right: pad_x + badge_w,
+                bottom: badge_top + badge_h,
+            };
+            let context_rc = RECT {
+                left: badge_rc.right + scale_px(10, d),
+                top: badge_top,
+                right: (width - pad_x).max(badge_rc.right + scale_px(20, d)),
+                bottom: badge_top + badge_h,
+            };
+
+            let well_top = scale_px(41, d);
+            let well_bottom = scale_px(81, d);
+            let well_rc = RECT {
+                left: pad_x,
+                top: well_top,
+                right: width - pad_x,
+                bottom: well_bottom,
+            };
+            let glow_pad = scale_px(1, d).max(1);
+            let well_glow_rc = RECT {
+                left: well_rc.left - glow_pad,
+                top: well_rc.top - glow_pad,
+                right: well_rc.right + glow_pad,
+                bottom: well_rc.bottom + glow_pad,
+            };
+            let chevron_rc = RECT {
+                left: well_rc.left + scale_px(10, d),
+                top: well_rc.top,
+                right: well_rc.left + scale_px(24, d),
+                bottom: well_rc.bottom,
+            };
+            let edit_x = well_rc.left + scale_px(24, d);
+            let edit_h = scale_px(24, d);
+            let edit_y = well_rc.top + ((well_rc.bottom - well_rc.top) - edit_h) / 2;
+            let edit_w = (well_rc.right - scale_px(10, d) - edit_x).max(scale_px(60, d));
+
+            let btn_h = scale_px(24, d);
+            let btn_bottom = height - scale_px(10, d);
+            let btn_top = btn_bottom - btn_h;
+            let submit_w = scale_px(116, d);
+            let cancel_w = scale_px(74, d);
+            let btn_gap = scale_px(8, d);
+
+            let submit_btn_rc = RECT {
+                left: width - pad_x - submit_w,
+                top: btn_top,
+                right: width - pad_x,
+                bottom: btn_bottom,
+            };
+            let cancel_btn_rc = RECT {
+                left: submit_btn_rc.left - btn_gap - cancel_w,
+                top: btn_top,
+                right: submit_btn_rc.left - btn_gap,
+                bottom: btn_bottom,
+            };
+            let footer_note_rc = RECT {
+                left: pad_x + scale_px(2, d),
+                top: btn_top,
+                right: (cancel_btn_rc.left - scale_px(8, d)).max(pad_x + scale_px(16, d)),
+                bottom: btn_bottom,
+            };
+
+            Self {
+                pad_x,
+                badge_rc,
+                context_rc,
+                well_glow_rc,
+                well_rc,
+                chevron_rc,
+                edit_x,
+                edit_y,
+                edit_w,
+                edit_h,
+                footer_note_rc,
+                cancel_btn_rc,
+                submit_btn_rc,
+            }
         }
     }
 
@@ -544,9 +654,15 @@ pub mod win32_teach {
         orig_edit_proc: isize,
         edit_bg_brush: HBRUSH,
         edit_font: HFONT,
-        header_text: String,
+        edit_font_dpi: u32,
+        badge_text: String,
+        context_text: String,
         width: i32,
         height: i32,
+        dpi: u32,
+        has_dwm_border: bool,
+        hover: HoverButton,
+        tracking_mouse: bool,
         closing: bool,
         on_event: Option<TeachEventCallback>,
         cb_ctx: *mut c_void,
@@ -558,13 +674,13 @@ pub mod win32_teach {
         }
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
-            style: 0,
+            style: CS_DROPSHADOW,
             lpfn_wnd_proc: teach_wnd_proc,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: hinst,
             h_icon: ptr::null_mut(),
-            h_cursor: ptr::null_mut(),
+            h_cursor: load_arrow_cursor(),
             hbr_background: ptr::null_mut(),
             lpsz_menu_name: ptr::null(),
             lpsz_class_name: teach_class_name_wide().as_ptr(),
@@ -594,6 +710,17 @@ pub mod win32_teach {
             .chars()
             .filter(|&c| c != '\r' && c != '\n' && c != '\0')
             .collect()
+    }
+
+    fn hit_test_button(state: &TeachPopupWinState, x: i32, y: i32) -> HoverButton {
+        let m = CardMetrics::compute(state.width, state.height, state.dpi);
+        if m.submit_btn_rc.contains(x, y) {
+            HoverButton::Submit
+        } else if m.cancel_btn_rc.contains(x, y) {
+            HoverButton::Cancel
+        } else {
+            HoverButton::None
+        }
     }
 
     unsafe extern "system" fn edit_subclass_proc(
@@ -669,7 +796,63 @@ pub mod win32_teach {
 
         match msg {
             WM_ERASEBKGND => 1,
-            WM_SETFOCUS | WM_LBUTTONDOWN => {
+            WM_SETCURSOR => {
+                if !state_ptr.is_null() && (lparam & 0xFFFF) == HTCLIENT {
+                    let st = unsafe { &*state_ptr };
+                    let cur = if st.hover != HoverButton::None {
+                        load_hand_cursor()
+                    } else {
+                        load_arrow_cursor()
+                    };
+                    if !cur.is_null() {
+                        unsafe {
+                            let _ = SetCursor(cur);
+                        }
+                        return 1;
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_MOUSEMOVE => {
+                if !state_ptr.is_null() {
+                    let st = unsafe { &mut *state_ptr };
+                    let x = (lparam as i16) as i32;
+                    let y = ((lparam >> 16) as i16) as i32;
+                    let next_hover = hit_test_button(st, x, y);
+                    if !st.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+                            dw_flags: TME_LEAVE,
+                            hwnd_track: hwnd,
+                            dw_hover_time: 0,
+                        };
+                        if unsafe { TrackMouseEvent(&mut tme) } != 0 {
+                            st.tracking_mouse = true;
+                        }
+                    }
+                    if next_hover != st.hover {
+                        st.hover = next_hover;
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                if !state_ptr.is_null() {
+                    let st = unsafe { &mut *state_ptr };
+                    st.tracking_mouse = false;
+                    if st.hover != HoverButton::None {
+                        st.hover = HoverButton::None;
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
+                0
+            }
+            WM_SETFOCUS => {
                 if !state_ptr.is_null() {
                     let st = unsafe { &*state_ptr };
                     if !st.closing && !st.edit_hwnd.is_null() {
@@ -680,13 +863,38 @@ pub mod win32_teach {
                 }
                 0
             }
+            WM_LBUTTONDOWN => {
+                if !state_ptr.is_null() {
+                    let st = unsafe { &*state_ptr };
+                    if !st.closing {
+                        let x = (lparam as i16) as i32;
+                        let y = ((lparam >> 16) as i16) as i32;
+                        match hit_test_button(st, x, y) {
+                            HoverButton::Submit => unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_TEACH_SUBMIT, 0, 0);
+                            },
+                            HoverButton::Cancel => unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_TEACH_CANCEL, 0, 0);
+                            },
+                            HoverButton::None => {
+                                if !st.edit_hwnd.is_null() {
+                                    unsafe {
+                                        let _ = SetFocus(st.edit_hwnd);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                0
+            }
             WM_CTLCOLOREDIT => {
                 if !state_ptr.is_null() {
                     let st = unsafe { &*state_ptr };
                     let hdc = wparam as HDC;
                     unsafe {
-                        SetTextColor(hdc, rgb(0xF8, 0xFA, 0xFC));
-                        SetBkColor(hdc, rgb(0x0F, 0x13, 0x1A));
+                        SetTextColor(hdc, COL_TEXT_BRIGHT);
+                        SetBkColor(hdc, COL_WELL_BG);
                     }
                     return st.edit_bg_brush as LRESULT;
                 }
@@ -703,10 +911,13 @@ pub mod win32_teach {
                 };
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !hdc.is_null() && !state_ptr.is_null() {
-                    paint_teach_card(hdc, unsafe { &*state_ptr });
+                    let st = unsafe { &*state_ptr };
+                    paint_double_buffered(hdc, st.width, st.height, |mem_dc| {
+                        paint_teach_card(mem_dc, st);
+                    });
                 }
                 unsafe {
-                    EndPaint(hwnd, &ps);
+                    let _ = EndPaint(hwnd, &ps);
                 }
                 0
             }
@@ -772,106 +983,210 @@ pub mod win32_teach {
     }
 
     fn paint_teach_card(hdc: HDC, state: &TeachPopupWinState) {
+        let dpi = if state.dpi == 0 { BASE_DPI } else { state.dpi };
+        let m = CardMetrics::compute(state.width, state.height, dpi);
+        let _ = m.pad_x;
+
         let full_rc = RECT {
             left: 0,
             top: 0,
             right: state.width,
             bottom: state.height,
         };
-        let field_border_rc = RECT {
-            left: 11,
-            top: 28,
-            right: state.width - 11,
-            bottom: 58,
-        };
-        let field_inner_rc = RECT {
-            left: 12,
-            top: 29,
-            right: state.width - 12,
-            bottom: 57,
-        };
 
-        let bg_brush = unsafe { CreateSolidBrush(rgb(0x18, 0x1C, 0x24)) };
-        let outer_border_brush = unsafe { CreateSolidBrush(rgb(0x38, 0xBD, 0xF8)) };
-        let inner_border_brush = unsafe { CreateSolidBrush(rgb(0x33, 0x41, 0x55)) };
-
+        let bg_brush = unsafe { CreateSolidBrush(COL_CARD_BG) };
         unsafe {
             FillRect(hdc, &full_rc, bg_brush);
-            FrameRect(hdc, &full_rc, outer_border_brush);
-            FillRect(hdc, &field_inner_rc, state.edit_bg_brush);
-            FrameRect(hdc, &field_border_rc, inner_border_brush);
+            let _ = DeleteObject(bg_brush as HGDIOBJ);
+        }
+        if !state.has_dwm_border {
+            let border_brush = unsafe { CreateSolidBrush(COL_CARD_BORDER) };
+            unsafe {
+                FrameRect(hdc, &full_rc, border_brush);
+                let _ = DeleteObject(border_brush as HGDIOBJ);
+            }
+        }
+        unsafe {
             SetBkMode(hdc, TRANSPARENT);
         }
 
-        let header_font = create_ui_font(-13, FW_SEMIBOLD);
-        let old_font = if !header_font.is_null() {
-            unsafe { SelectObject(hdc, header_font as HGDIOBJ) }
+        // 1. Header pill badge (`✦ 訂正・学習`) + context preview (`garoa  →  ガロア`)
+        draw_round_pill(
+            hdc,
+            m.badge_rc,
+            scale_px(6, dpi),
+            COL_BADGE_ACTIVE_FILL,
+            COL_BADGE_ACTIVE_BORDER,
+            1,
+        );
+
+        let font_badge = create_cleartype_ui_font(scale_px(-12, dpi), FW_SEMIBOLD);
+        let font_chevron = create_cleartype_ui_font(scale_px(-17, dpi), FW_SEMIBOLD);
+        let font_note = create_cleartype_ui_font(scale_px(-11, dpi), FW_NORMAL);
+        let font_btn = create_cleartype_ui_font(scale_px(-12, dpi), FW_SEMIBOLD);
+
+        let old_font = if !font_badge.is_null() {
+            unsafe { SelectObject(hdc, font_badge as HGDIOBJ) }
         } else {
             ptr::null_mut()
         };
 
-        let mut header_rc = RECT {
-            left: 12,
-            top: 5,
-            right: state.width - 12,
-            bottom: 26,
-        };
-        let header_wide: Vec<u16> = state.header_text.encode_utf16().collect();
+        let mut badge_text_rc = m.badge_rc;
+        let badge_wide: Vec<u16> = state.badge_text.encode_utf16().collect();
         unsafe {
-            SetTextColor(hdc, rgb(0x7D, 0xD3, 0xFC));
-            DrawTextW(
+            SetTextColor(hdc, COL_ACCENT_CYAN);
+            let _ = DrawTextW(
                 hdc,
-                header_wide.as_ptr(),
-                header_wide.len() as i32,
-                &mut header_rc,
+                badge_wide.as_ptr(),
+                badge_wide.len() as i32,
+                &mut badge_text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        let mut ctx_rc = m.context_rc;
+        let ctx_wide: Vec<u16> = state.context_text.encode_utf16().collect();
+        unsafe {
+            SetTextColor(hdc, COL_TEXT_SECONDARY);
+            let _ = DrawTextW(
+                hdc,
+                ctx_wide.as_ptr(),
+                ctx_wide.len() as i32,
+                &mut ctx_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // 2. Elevated Obsidian input well with soft focus glow & left prompt chevron `›`
+        draw_round_pill(
+            hdc,
+            m.well_glow_rc,
+            scale_px(8, dpi),
+            COL_WELL_GLOW_FILL,
+            COL_WELL_GLOW_BORDER,
+            1,
+        );
+        draw_round_pill(
+            hdc,
+            m.well_rc,
+            scale_px(7, dpi),
+            COL_WELL_BG,
+            COL_ACCENT_CYAN,
+            1,
+        );
+
+        let mut chev_rc = m.chevron_rc;
+        let chev_wide: Vec<u16> = "›".encode_utf16().collect();
+        unsafe {
+            if !font_chevron.is_null() {
+                let _ = SelectObject(hdc, font_chevron as HGDIOBJ);
+            }
+            SetTextColor(hdc, COL_ACCENT_CYAN);
+            let _ = DrawTextW(
+                hdc,
+                chev_wide.as_ptr(),
+                chev_wide.len() as i32,
+                &mut chev_rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 
-        let hint_font = create_ui_font(-12, FW_NORMAL);
-        if !hint_font.is_null() {
-            unsafe {
-                SelectObject(hdc, hint_font as HGDIOBJ);
-            }
-        }
-        let hint_str = "Enter: 学習して入力   Esc: 戻る";
-        let hint_wide: Vec<u16> = hint_str.encode_utf16().collect();
-        let mut hint_rc = RECT {
-            left: 12,
-            top: 61,
-            right: state.width - 12,
-            bottom: state.height - 5,
-        };
+        // 3. Footer caption + interactive hover/click Cancel & Primary Submit pill buttons
+        let note_str = "次回から最優先で変換";
+        let note_wide: Vec<u16> = note_str.encode_utf16().collect();
+        let mut note_rc = m.footer_note_rc;
         unsafe {
-            SetTextColor(hdc, rgb(0x94, 0xA3, 0xB8));
-            DrawTextW(
+            if !font_note.is_null() {
+                let _ = SelectObject(hdc, font_note as HGDIOBJ);
+            }
+            SetTextColor(hdc, COL_TEXT_MUTED);
+            let _ = DrawTextW(
                 hdc,
-                hint_wide.as_ptr(),
-                hint_wide.len() as i32,
-                &mut hint_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                note_wide.as_ptr(),
+                note_wide.len() as i32,
+                &mut note_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         }
 
-        if !old_font.is_null() {
-            unsafe {
-                SelectObject(hdc, old_font);
-            }
-        }
-        if !hint_font.is_null() {
-            unsafe {
-                DeleteObject(hint_font as HGDIOBJ);
-            }
-        }
-        if !header_font.is_null() {
-            unsafe {
-                DeleteObject(header_font as HGDIOBJ);
-            }
-        }
+        let btn_radius = scale_px(6, dpi);
+        let cancel_hovered = state.hover == HoverButton::Cancel;
+        draw_round_pill(
+            hdc,
+            m.cancel_btn_rc,
+            btn_radius,
+            if cancel_hovered {
+                COL_BTN_SECONDARY_HOVER_FILL
+            } else {
+                COL_BTN_SECONDARY_FILL
+            },
+            if cancel_hovered {
+                COL_BTN_SECONDARY_HOVER_BORDER
+            } else {
+                COL_BTN_SECONDARY_BORDER
+            },
+            1,
+        );
+
+        let submit_hovered = state.hover == HoverButton::Submit;
+        draw_round_pill(
+            hdc,
+            m.submit_btn_rc,
+            btn_radius,
+            if submit_hovered {
+                COL_BTN_PRIMARY_HOVER_FILL
+            } else {
+                COL_BTN_PRIMARY_FILL
+            },
+            if submit_hovered {
+                COL_ACCENT_CYAN
+            } else {
+                COL_BTN_PRIMARY_BORDER
+            },
+            1,
+        );
+
+        let cancel_label: Vec<u16> = "Esc 戻る".encode_utf16().collect();
+        let submit_label: Vec<u16> = "↵ 学習して確定".encode_utf16().collect();
+        let mut cancel_text_rc = m.cancel_btn_rc;
+        let mut submit_text_rc = m.submit_btn_rc;
         unsafe {
-            DeleteObject(inner_border_brush as HGDIOBJ);
-            DeleteObject(outer_border_brush as HGDIOBJ);
-            DeleteObject(bg_brush as HGDIOBJ);
+            if !font_btn.is_null() {
+                let _ = SelectObject(hdc, font_btn as HGDIOBJ);
+            }
+            SetTextColor(
+                hdc,
+                if cancel_hovered {
+                    COL_TEXT_BRIGHT
+                } else {
+                    COL_TEXT_PRIMARY
+                },
+            );
+            let _ = DrawTextW(
+                hdc,
+                cancel_label.as_ptr(),
+                cancel_label.len() as i32,
+                &mut cancel_text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            SetTextColor(hdc, COL_TEXT_BRIGHT);
+            let _ = DrawTextW(
+                hdc,
+                submit_label.as_ptr(),
+                submit_label.len() as i32,
+                &mut submit_text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            if !old_font.is_null() {
+                let _ = SelectObject(hdc, old_font);
+            }
+            for f in [font_btn, font_note, font_chevron, font_badge] {
+                if !f.is_null() {
+                    let _ = DeleteObject(f as HGDIOBJ);
+                }
+            }
         }
     }
 
@@ -884,8 +1199,13 @@ pub mod win32_teach {
         #[allow(clippy::not_unsafe_ptr_arg_deref)]
         pub fn new(hinst: HINSTANCE, on_event: TeachEventCallback, cb_ctx: *mut c_void) -> Self {
             ensure_teach_class_registered(hinst);
-            let edit_bg_brush = unsafe { CreateSolidBrush(rgb(0x0F, 0x13, 0x1A)) };
-            let edit_font = create_ui_font(-15, FW_NORMAL);
+            let edit_bg_brush = unsafe { CreateSolidBrush(COL_WELL_BG) };
+            let edit_font = create_cleartype_ui_font(-16, FW_NORMAL);
+            let m = CardMetrics::compute(
+                super::TEACH_POPUP_WIDTH_PX,
+                super::TEACH_POPUP_HEIGHT_PX,
+                BASE_DPI,
+            );
 
             let empty_title = [0u16; 1];
             let hwnd = unsafe {
@@ -905,6 +1225,12 @@ pub mod win32_teach {
                 )
             };
 
+            let has_dwm_border = if !hwnd.is_null() {
+                apply_win11_popup_chrome(hwnd, COL_CARD_BORDER)
+            } else {
+                false
+            };
+
             let edit_hwnd = if !hwnd.is_null() {
                 unsafe {
                     CreateWindowExW(
@@ -912,10 +1238,10 @@ pub mod win32_teach {
                         edit_class_name_wide().as_ptr(),
                         empty_title.as_ptr(),
                         WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
-                        13,
-                        31,
-                        super::TEACH_POPUP_WIDTH_PX - 26,
-                        24,
+                        m.edit_x,
+                        m.edit_y,
+                        m.edit_w,
+                        m.edit_h,
                         hwnd,
                         ptr::null_mut(),
                         hinst,
@@ -932,9 +1258,15 @@ pub mod win32_teach {
                 orig_edit_proc: 0,
                 edit_bg_brush,
                 edit_font,
-                header_text: String::new(),
+                edit_font_dpi: BASE_DPI,
+                badge_text: "✦ 訂正・学習".to_string(),
+                context_text: String::new(),
                 width: super::TEACH_POPUP_WIDTH_PX,
                 height: super::TEACH_POPUP_HEIGHT_PX,
+                dpi: BASE_DPI,
+                has_dwm_border,
+                hover: HoverButton::None,
+                tracking_mouse: false,
                 closing: true,
                 on_event: Some(on_event),
                 cb_ctx,
@@ -950,7 +1282,7 @@ pub mod win32_teach {
                         if !edit_font.is_null() {
                             let _ = SendMessageW(edit_hwnd, WM_SETFONT, edit_font as WPARAM, 1);
                         }
-                        let margins: LPARAM = (4 << 16) | 4;
+                        let margins: LPARAM = (2 << 16) | 2;
                         let _ = SendMessageW(
                             edit_hwnd,
                             EM_SETMARGINS,
@@ -974,15 +1306,60 @@ pub mod win32_teach {
             if self.hwnd.is_null() || self.state.edit_hwnd.is_null() {
                 return;
             }
+            let dpi = if layout.dpi == 0 {
+                BASE_DPI
+            } else {
+                layout.dpi
+            };
             self.state.closing = true;
-            self.state.header_text.clone_from(&layout.header_text);
+            self.state.hover = HoverButton::None;
+            self.state.tracking_mouse = false;
+            self.state.badge_text.clone_from(&layout.badge_text);
+            self.state.context_text.clone_from(&layout.context_text);
             self.state.width = layout.width;
             self.state.height = layout.height;
+            self.state.dpi = dpi;
+
+            // Rescale the child EDIT font and geometry whenever target monitor DPI or card size changes.
+            if self.state.edit_font_dpi != dpi || self.state.edit_font.is_null() {
+                let new_font = create_cleartype_ui_font(scale_px(-16, dpi), FW_NORMAL);
+                if !new_font.is_null() {
+                    let prev_font = self.state.edit_font;
+                    self.state.edit_font = new_font;
+                    self.state.edit_font_dpi = dpi;
+                    unsafe {
+                        let _ =
+                            SendMessageW(self.state.edit_hwnd, WM_SETFONT, new_font as WPARAM, 0);
+                        if !prev_font.is_null() {
+                            let _ = DeleteObject(prev_font as HGDIOBJ);
+                        }
+                    }
+                }
+            }
+            let m = CardMetrics::compute(layout.width, layout.height, dpi);
+            let margin_px = (scale_px(2, dpi).clamp(1, 32)) as isize;
+            let margins: LPARAM = (margin_px << 16) | margin_px;
+
             let state_ptr = (&mut *self.state as *mut TeachPopupWinState) as isize;
             let init_wide = to_wide_z(initial_text);
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, state_ptr);
                 SetWindowLongPtrW(self.state.edit_hwnd, GWLP_USERDATA, state_ptr);
+                let _ = SendMessageW(
+                    self.state.edit_hwnd,
+                    EM_SETMARGINS,
+                    EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                    margins,
+                );
+                let _ = SetWindowPos(
+                    self.state.edit_hwnd,
+                    ptr::null_mut(),
+                    m.edit_x,
+                    m.edit_y,
+                    m.edit_w,
+                    m.edit_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 let _ = SetWindowTextW(self.state.edit_hwnd, init_wide.as_ptr());
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -993,7 +1370,7 @@ pub mod win32_teach {
                     layout.height,
                     SWP_SHOWWINDOW,
                 );
-                let _ = InvalidateRect(self.hwnd, ptr::null(), 1);
+                let _ = InvalidateRect(self.hwnd, ptr::null(), 0);
                 let _ = SetFocus(self.state.edit_hwnd);
                 let _ = SendMessageW(self.state.edit_hwnd, EM_SETSEL, 0, -1);
             }
@@ -1002,6 +1379,7 @@ pub mod win32_teach {
 
         pub fn hide(&mut self) {
             self.state.closing = true;
+            self.state.hover = HoverButton::None;
             if !self.hwnd.is_null() {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1267,5 +1645,12 @@ mod tests {
             flipped_left.x,
             1700 - TEACH_POPUP_WIDTH_PX - TEACH_POPUP_SIDE_GAP_PX
         );
+
+        // Session layout formats `raw_keys -> initial_surface` and scales with High-DPI.
+        let session_lay =
+            TeachPopupLayout::compute_for_session(caret, None, work, "garoa", "ガロア", 144);
+        assert_eq!(session_lay.context_text, "garoa  →  ガロア");
+        assert_eq!(session_lay.width, scale_px(TEACH_POPUP_WIDTH_PX, 144));
+        assert_eq!(session_lay.height, scale_px(TEACH_POPUP_HEIGHT_PX, 144));
     }
 }

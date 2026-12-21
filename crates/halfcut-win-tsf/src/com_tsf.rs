@@ -1505,12 +1505,20 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
             } => {
                 if visible && !items.is_empty() {
                     #[cfg(target_os = "windows")]
-                    let work_area = crate::candidate_ui::win32_popup::query_primary_work_area();
+                    let (work_area, dpi) =
+                        crate::win32_theme::win32_gdi::query_work_area_and_dpi_for_rect(
+                            caret_rect,
+                            ptr::null_mut(),
+                        );
                     #[cfg(not(target_os = "windows"))]
-                    let work_area = ScreenRect::new(0, 0, 1920, 1080);
+                    let (work_area, dpi) = (
+                        ScreenRect::new(0, 0, 1920, 1080),
+                        crate::win32_theme::BASE_DPI,
+                    );
 
-                    let layout =
-                        CandidatePopupLayout::compute(caret_rect, work_area, &items, selected);
+                    let layout = CandidatePopupLayout::compute_with_dpi(
+                        caret_rect, work_area, &items, selected, dpi,
+                    );
                     popup_change = Some(layout);
                 } else {
                     popup_change = Some(None);
@@ -1618,8 +1626,16 @@ unsafe fn open_win32_teach_popup_now(outer: *mut HalfcutTipService) {
         return;
     }
     let caret = crate::teach_ui::win32_teach::resolve_best_caret_rect(caret_raw, host_hwnd);
-    let work_area = crate::candidate_ui::win32_popup::query_primary_work_area();
-    let layout = TeachPopupLayout::compute(caret, prev_popup.as_ref(), work_area, &snap.raw_keys);
+    let (work_area, dpi) =
+        crate::win32_theme::win32_gdi::query_work_area_and_dpi_for_rect(caret, host_hwnd);
+    let layout = TeachPopupLayout::compute_for_session(
+        caret,
+        prev_popup.as_ref(),
+        work_area,
+        &snap.raw_keys,
+        &snap.initial_surface,
+        dpi,
+    );
 
     let mut win = teach_win.take().unwrap_or_else(|| {
         let hinst = win_reg::resolve_dll_hinstance();
