@@ -148,12 +148,19 @@ impl TransportBackend for IpcTransport {
 /// Tracks composition state, peeks keys for `OnTestKeyDown` without mutating state,
 /// sends `HandleKey` / `ResetPreedit` to `halfcutd` via `TransportBackend` (with one
 /// automatic reconnect retry), and computes exact `TsfEditAction` sequences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeachSessionSnapshot {
+    pub raw_keys: String,
+    pub initial_surface: String,
+}
+
 pub struct TsfTipController<B: TransportBackend> {
     client_id: u32,
     ime_enabled: bool,
     composing: bool,
     selecting: bool,
     popup_visible: bool,
+    last_raw_preedit: String,
     last_display_preedit: String,
     backend: B,
 }
@@ -166,6 +173,7 @@ impl<B: TransportBackend> TsfTipController<B> {
             composing: false,
             selecting: false,
             popup_visible: false,
+            last_raw_preedit: String::new(),
             last_display_preedit: String::new(),
             backend,
         }
@@ -198,6 +206,10 @@ impl<B: TransportBackend> TsfTipController<B> {
 
     pub const fn is_popup_visible(&self) -> bool {
         self.popup_visible
+    }
+
+    pub fn last_raw_preedit(&self) -> &str {
+        &self.last_raw_preedit
     }
 
     pub fn last_display_preedit(&self) -> &str {
@@ -320,6 +332,59 @@ impl<B: TransportBackend> TsfTipController<B> {
         actions
     }
 
+    /// Suspends the active composition to open the `Ctrl` double-tap inline feedback box,
+    /// returning the captured `(raw_keys, initial_surface)` snapshot and host cleanup actions.
+    pub fn begin_teach_popup(&mut self) -> Option<(TeachSessionSnapshot, Vec<TsfEditAction>)> {
+        if !self.ime_enabled || !self.composing || self.last_raw_preedit.trim().is_empty() {
+            return None;
+        }
+        let snapshot = TeachSessionSnapshot {
+            raw_keys: self.last_raw_preedit.clone(),
+            initial_surface: self.last_display_preedit.clone(),
+        };
+        let mut actions = Vec::new();
+        self.reset_remote_and_local(&mut actions);
+        Some((snapshot, actions))
+    }
+
+    /// Submits a user-corrected `(raw_keys -> final_text)` pair from the `Ctrl` double-tap
+    /// feedback box to `halfcutd` (`TeachCommit`) and returns any cleanup actions for the popup edit session.
+    pub fn complete_teach_submit(
+        &mut self,
+        raw_keys: &str,
+        final_text: &str,
+    ) -> Vec<TsfEditAction> {
+        let mut actions = Vec::new();
+        if self.composing || self.popup_visible {
+            self.reset_remote_and_local(&mut actions);
+        }
+        let req = IpcRequest::TeachCommit {
+            raw_keys: raw_keys.to_string(),
+            committed_text: final_text.to_string(),
+        };
+        let _ = self.send_with_reconnect(&req);
+        actions
+    }
+
+    /// Cancels the `Ctrl` double-tap feedback box (`Esc`) and restores the suspended `raw_keys`
+    /// composition back into `halfcutd` and the host document.
+    pub fn cancel_teach_restore(&mut self, raw_keys: &str) -> Vec<TsfEditAction> {
+        let mut dump = Vec::new();
+        if self.composing || self.popup_visible {
+            self.reset_remote_and_local(&mut dump);
+        }
+        let req = IpcRequest::RestorePreedit {
+            client_id: self.client_id,
+            raw_keys: raw_keys.to_string(),
+        };
+        match self.send_with_reconnect(&req) {
+            Ok(IpcResponse::KeyOutcome {
+                committed, view, ..
+            }) => self.apply_outcome(committed, view),
+            Ok(_) | Err(_) => Vec::new(),
+        }
+    }
+
     fn send_with_reconnect(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {
         match self.backend.send_request(req) {
             Ok(resp) => Ok(resp),
@@ -352,6 +417,7 @@ impl<B: TransportBackend> TsfTipController<B> {
             self.composing = false;
         }
         self.selecting = false;
+        self.last_raw_preedit.clear();
         self.last_display_preedit.clear();
     }
 
@@ -374,6 +440,7 @@ impl<B: TransportBackend> TsfTipController<B> {
                 actions.push(TsfEditAction::CancelComposition);
             }
             self.composing = false;
+            self.last_raw_preedit.clear();
             self.last_display_preedit.clear();
         }
 
@@ -390,10 +457,12 @@ impl<B: TransportBackend> TsfTipController<B> {
                     end: caret,
                 },
             });
+            self.last_raw_preedit = view.raw_preedit;
             self.last_display_preedit = view.display_preedit;
         } else if self.composing {
             actions.push(TsfEditAction::CancelComposition);
             self.composing = false;
+            self.last_raw_preedit.clear();
             self.last_display_preedit.clear();
         }
 

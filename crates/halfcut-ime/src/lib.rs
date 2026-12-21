@@ -12,6 +12,9 @@
 pub mod jpen_segmenter;
 pub mod lattice;
 pub mod romaji_fallback;
+pub mod user_lexicon;
+
+pub use user_lexicon::{MAX_USER_LEXICON_ENTRIES, UserLexEntry, UserLexicon, UserReadingSpan};
 
 use std::sync::Arc;
 
@@ -170,6 +173,7 @@ pub struct ImeSession {
     last_stable_surface: String,
     last_live_segments: Vec<(String, String)>,
     chunk_score_cache: Vec<(String, Vec<(String, f32)>)>,
+    user_lexicon: UserLexicon,
 }
 
 impl ImeSession {
@@ -209,7 +213,17 @@ impl ImeSession {
             last_stable_surface: String::new(),
             last_live_segments: Vec::new(),
             chunk_score_cache: Vec::new(),
+            user_lexicon: UserLexicon::new(),
         }
+    }
+
+    pub fn user_lexicon(&self) -> &UserLexicon {
+        &self.user_lexicon
+    }
+
+    pub fn set_user_lexicon(&mut self, lexicon: UserLexicon) {
+        self.user_lexicon = lexicon;
+        self.invalidate_caches();
     }
 
     pub fn dictionary(&self) -> Option<&Arc<MozcLatticeDict>> {
@@ -264,6 +278,50 @@ impl ImeSession {
 
     pub fn commit_explicit(&mut self, raw_keys: &str, committed_text: &str) {
         self.commit_to_engine(raw_keys, committed_text);
+    }
+
+    /// Applies an explicit user correction (`Ctrl` double-tap inline feedback box):
+    /// promotes `(raw_keys / reading_hira -> committed_text)` to #1 in `UserLexicon`,
+    /// runs reinforced ZBT fast-weight plasticity, and clears active preedit state.
+    pub fn teach_commit(&mut self, raw_keys: &str, committed_text: &str) {
+        let raw_trimmed = raw_keys.trim();
+        if raw_trimmed.is_empty() || committed_text.is_empty() {
+            self.clear_preedit_state();
+            return;
+        }
+        self.invalidate_caches();
+        let _ = self.user_lexicon.teach(raw_trimmed, committed_text);
+        if raw_trimmed.len() <= 64 && committed_text.len() <= 128 {
+            self.engine
+                .teach_clause(raw_trimmed.as_bytes(), committed_text);
+        }
+        let hira = romaji_fallback::romaji_to_hiragana_for_convert(raw_trimmed);
+        if !hira.is_empty()
+            && hira != raw_trimmed
+            && !hira.chars().any(|c| c.is_ascii_alphabetic())
+            && hira.len() <= 64
+            && committed_text.len() <= 128
+        {
+            self.engine.teach_clause(hira.as_bytes(), committed_text);
+        }
+        self.clear_preedit_state();
+    }
+
+    /// Restores a previously suspended `raw_keys` preedit string (e.g. when `Esc` cancels the
+    /// `Ctrl` double-tap feedback box so the user returns to their composition intact).
+    pub fn restore_preedit(&mut self, raw_keys: &str) -> ImeView {
+        self.clear_preedit_state();
+        let clean: String = raw_keys
+            .chars()
+            .filter(|&c| is_printable_ascii(c) || c == ' ')
+            .take(MAX_PREEDIT_BYTES)
+            .collect();
+        if !clean.is_empty() {
+            self.phase = ImePhase::Composing;
+            self.raw_preedit = clean;
+            self.update_composing_preview();
+        }
+        self.view()
     }
 
     pub fn view(&self) -> ImeView {
@@ -681,6 +739,17 @@ impl ImeSession {
     }
 
     fn lookup_zbt_lang_pref(&self, lower_word: &str) -> Option<LearnedLangPref> {
+        if let Some(top_surface) = self.user_lexicon.lookup_by_raw(lower_word).first() {
+            if top_surface.eq_ignore_ascii_case(lower_word) {
+                return Some(LearnedLangPref::English);
+            }
+            let hira = romaji_fallback::romaji_to_hiragana_for_convert(lower_word);
+            if !top_surface.is_ascii()
+                || (!hira.is_empty() && !hira.chars().any(|c| c.is_ascii_alphabetic()))
+            {
+                return Some(LearnedLangPref::Japanese);
+            }
+        }
         let hits = self.engine.lookup_episodic(lower_word.as_bytes());
         let (top_surface, _) = hits.first()?;
         if top_surface.eq_ignore_ascii_case(lower_word) {
@@ -896,6 +965,25 @@ impl ImeSession {
             return String::new();
         }
 
+        // 0. Explicit User Feedback Lexicon exact match takes highest priority!
+        if seg.pending_romaji_tail.is_empty()
+            && let Some(taught) = self
+                .user_lexicon
+                .lookup_by_raw(&self.raw_preedit)
+                .into_iter()
+                .next()
+        {
+            return taught;
+        }
+        if let Some(taught) = self
+            .user_lexicon
+            .lookup_by_reading(stable_yomi)
+            .into_iter()
+            .next()
+        {
+            return taught;
+        }
+
         // 1. User ZBT episodic exact match takes top priority (protects user vocabulary from neural override!)
         if seg.pending_romaji_tail.is_empty()
             && let Some((ep_text, _)) = self
@@ -948,7 +1036,9 @@ impl ImeSession {
         } else {
             3
         };
-        let lattice_paths = dict.convert_nbest(stable_yomi, nbest_count);
+        let user_spans = self.user_lexicon.reading_spans();
+        let lattice_paths =
+            dict.convert_nbest_with_user_entries(stable_yomi, nbest_count, &user_spans);
         if lattice_paths.is_empty() {
             return stable_yomi.clone();
         }
@@ -1053,6 +1143,21 @@ impl ImeSession {
         let kata = romaji_fallback::hiragana_to_katakana(&full_pure_hira);
 
         let mut deduped: Vec<String> = Vec::with_capacity(top_k + 5);
+
+        // 0. Explicit User Feedback Lexicon exact matches always rank #1!
+        for taught in self.user_lexicon.lookup_by_raw(raw_preedit) {
+            push_unique(&mut deduped, taught);
+        }
+        if yomi != raw_preedit {
+            for taught in self.user_lexicon.lookup_by_reading(&yomi) {
+                push_unique(&mut deduped, taught);
+            }
+        }
+        if full_pure_hira != yomi && full_pure_hira != raw_preedit {
+            for taught in self.user_lexicon.lookup_by_reading(&full_pure_hira) {
+                push_unique(&mut deduped, taught);
+            }
+        }
 
         // 1. User ZBT Episodic Fast Memory exact matches always take top priority!
         for (ep_text, _hits) in self.engine.lookup_episodic(raw_preedit.as_bytes()) {
@@ -1191,7 +1296,9 @@ impl ImeSession {
             } else {
                 3
             };
-            let lattice_paths = dict.convert_nbest(&yomi, nbest_count);
+            let user_spans = self.user_lexicon.reading_spans();
+            let lattice_paths =
+                dict.convert_nbest_with_user_entries(&yomi, nbest_count, &user_spans);
             if !lattice_paths.is_empty() {
                 let reranked = self.rerank_lattice_with_galois(
                     &dict,
@@ -1359,7 +1466,8 @@ impl ImeSession {
                 continue;
             }
 
-            let local_paths = dict.convert_nbest(c_yomi, 4);
+            let user_spans = self.user_lexicon.reading_spans();
+            let local_paths = dict.convert_nbest_with_user_entries(c_yomi, 4, &user_spans);
             let best_cost = local_paths.first().map_or(0, |p| p.total_cost);
             let contenders: Vec<&LatticePath> = local_paths
                 .iter()
@@ -2001,5 +2109,36 @@ mod tests {
             panic!("expected Committed on ../");
         };
         assert_eq!(parent_rel, "../");
+    }
+
+    #[test]
+    fn teach_commit_overrides_prior_commit_and_injects_into_multiword_lattice() {
+        let dict = Arc::new(MozcLatticeDict::from_in_memory(
+            2,
+            vec![0i16; 4],
+            vec![
+                ("がろあ", 1, 1, 3000, "ガロア"),
+                ("かわかみ", 1, 1, 2000, "川神"),
+                ("の", 1, 1, 1500, "の"),
+                ("りろん", 1, 1, 2500, "理論"),
+            ],
+        ));
+        let mut session =
+            ImeSession::with_dictionary(HalfcutEngine::new_random_micro(55), Some(dict));
+
+        // Simulate an accidental prior commit `kawakami -> 川神`, then explicit `Ctrl`x2 feedback `kawakami -> 川上`.
+        session.commit_explicit("kawakami", "川神");
+        session.teach_commit("kawakami", "川上");
+        assert_eq!(session.convert_once("kawakami", 3)[0], "川上");
+
+        // Teach `garoa -> Galois` and verify BOTH standalone `"garoa"` AND multi-word `"garoanoriron"`!
+        session.teach_commit("garoa", "Galois");
+        assert_eq!(session.convert_once("garoa", 3)[0], "Galois");
+        assert_eq!(session.convert_once("garoanoriron", 3)[0], "Galoisの理論");
+
+        // Verify `restore_preedit` cleanly brings back live composition after `Esc` cancel!
+        let restored = session.restore_preedit("garoanorironn");
+        assert_eq!(restored.phase, ImePhase::Composing);
+        assert_eq!(restored.display_preedit, "Galoisの理論");
     }
 }

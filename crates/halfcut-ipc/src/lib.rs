@@ -47,6 +47,14 @@ pub enum IpcRequest {
         raw_keys: String,
         committed_text: String,
     },
+    TeachCommit {
+        raw_keys: String,
+        committed_text: String,
+    },
+    RestorePreedit {
+        client_id: u32,
+        raw_keys: String,
+    },
     ResetPreedit {
         client_id: u32,
     },
@@ -129,6 +137,14 @@ mod tests {
             IpcRequest::CommitExplicit {
                 raw_keys: "shinjuku".to_string(),
                 committed_text: "新宿".to_string(),
+            },
+            IpcRequest::TeachCommit {
+                raw_keys: "garoa".to_string(),
+                committed_text: "Galois".to_string(),
+            },
+            IpcRequest::RestorePreedit {
+                client_id: 7,
+                raw_keys: "garoa".to_string(),
             },
             IpcRequest::ResetPreedit { client_id: 42 },
             IpcRequest::ResetSession,

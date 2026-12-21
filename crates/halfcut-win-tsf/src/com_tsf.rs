@@ -15,13 +15,18 @@ use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::candidate_ui::{CandidatePopupLayout, ScreenRect};
-use crate::composition::{IpcTransport, TransportBackend, TsfEditAction, TsfTipController};
+use crate::composition::{
+    IpcTransport, TeachSessionSnapshot, TransportBackend, TsfEditAction, TsfTipController,
+};
 use crate::daemon_launcher::ensure_daemon_running_async;
 use crate::key_mapper::KeyModifiers;
 use crate::registry::{
     CLSID_HALFCUT_TIP, GUID_PRESERVED_KEY_ALT_TILDE, GUID_PRESERVED_KEY_F10,
     GUID_PRESERVED_KEY_KANJI, GUID_PRESERVED_KEY_SHIFT_F10, Guid,
 };
+use crate::teach_ui::CtrlDoubleTapDetector;
+#[cfg(target_os = "windows")]
+use crate::teach_ui::{TeachPopupEvent, TeachPopupLayout};
 use crate::tsf_abi::*;
 
 struct PreservedKeySpec {
@@ -210,8 +215,30 @@ pub fn current_dll_path() -> Option<PathBuf> {
     }
 }
 
+struct PendingTeachContext {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    snapshot: TeachSessionSnapshot,
+    host_pic: *mut ITfContext,
+    #[cfg(target_os = "windows")]
+    host_focus_hwnd: *mut c_void,
+    #[cfg(target_os = "windows")]
+    host_fg_hwnd: *mut c_void,
+}
+
+impl Drop for PendingTeachContext {
+    fn drop(&mut self) {
+        if !self.host_pic.is_null() {
+            unsafe {
+                com_release(self.host_pic as *mut c_void);
+            }
+            self.host_pic = ptr::null_mut();
+        }
+    }
+}
+
 struct TipRuntimeState {
     controller: TsfTipController<Box<dyn TransportBackend + Send>>,
+    ctrl_double_tap: CtrlDoubleTapDetector,
     thread_mgr: *mut ITfThreadMgr,
     tid: TfClientId,
     focus_sink_cookie: DWORD,
@@ -219,8 +246,11 @@ struct TipRuntimeState {
     composition: *mut ITfComposition,
     last_caret_rect: ScreenRect,
     last_popup_layout: Option<CandidatePopupLayout>,
+    pending_teach: Option<PendingTeachContext>,
     #[cfg(target_os = "windows")]
     popup_window: Option<crate::candidate_ui::win32_popup::Win32CandidateWindow>,
+    #[cfg(target_os = "windows")]
+    teach_window: Option<crate::teach_ui::win32_teach::Win32TeachWindow>,
 }
 
 // Raw COM pointers inside `TipRuntimeState` are accessed only on the apartment-threaded TSF STA
@@ -254,6 +284,7 @@ impl HalfcutTipService {
             ref_count: AtomicU32::new(1),
             state: Mutex::new(TipRuntimeState {
                 controller: TsfTipController::new(client_id, backend),
+                ctrl_double_tap: CtrlDoubleTapDetector::new(),
                 thread_mgr: ptr::null_mut(),
                 tid: TF_CLIENTID_NULL,
                 focus_sink_cookie: TF_INVALID_COOKIE,
@@ -261,8 +292,11 @@ impl HalfcutTipService {
                 composition: ptr::null_mut(),
                 last_caret_rect: ScreenRect::new(100, 100, 102, 124),
                 last_popup_layout: None,
+                pending_teach: None,
                 #[cfg(target_os = "windows")]
                 popup_window: None,
+                #[cfg(target_os = "windows")]
+                teach_window: None,
             }),
         }))
     }
@@ -589,6 +623,10 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
 
     #[cfg(target_os = "windows")]
     let popup = guard.popup_window.take();
+    #[cfg(target_os = "windows")]
+    let teach_win = guard.teach_window.take();
+    let pending_teach = guard.pending_teach.take();
+    guard.ctrl_double_tap.reset();
     guard.last_popup_layout = None;
 
     let comp = std::mem::replace(&mut guard.composition, ptr::null_mut());
@@ -598,6 +636,13 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     let key_advised = std::mem::replace(&mut guard.key_sink_advised, false);
     let _ = guard.controller.abort_local_only();
     drop(guard);
+    drop(pending_teach);
+
+    #[cfg(target_os = "windows")]
+    if let Some(mut twin) = teach_win {
+        twin.hide();
+        drop(twin);
+    }
 
     #[cfg(target_os = "windows")]
     if let Some(mut win) = popup {
@@ -689,12 +734,27 @@ unsafe extern "system" fn key_sink_on_test_key_down(
     let outer = unsafe { HalfcutTipService::from_key_sink(this) };
     let svc = unsafe { &*outer };
     let vk = (wparam & 0xFFFF) as u16;
+    let is_repeat = (lparam & (1 << 30)) != 0;
     let mods = query_keyboard_modifiers();
     let ch = translate_vk_to_ascii_char(vk, lparam, mods);
     let eat = svc
         .state
         .lock()
-        .map(|g| g.controller.on_test_key_down_with_char(vk, mods, ch))
+        .map(|mut g| {
+            let composing = g.controller.is_composing();
+            let teach_open = g.pending_teach.is_some();
+            if g.ctrl_double_tap.on_test_key_down(
+                vk,
+                is_repeat,
+                mods,
+                composing,
+                teach_open,
+                std::time::Instant::now(),
+            ) {
+                return true;
+            }
+            g.controller.on_test_key_down_with_char(vk, mods, ch)
+        })
         .unwrap_or(false);
     unsafe {
         *pf_eaten = if eat { 1 } else { 0 };
@@ -703,14 +763,25 @@ unsafe extern "system" fn key_sink_on_test_key_down(
 }
 
 unsafe extern "system" fn key_sink_on_test_key_up(
-    _this: *mut c_void,
+    this: *mut c_void,
     _pic: *mut ITfContext,
-    _wparam: WPARAM,
+    wparam: WPARAM,
     _lparam: LPARAM,
     pf_eaten: *mut BOOL,
 ) -> HRESULT {
     if pf_eaten.is_null() {
         return E_POINTER;
+    }
+    if !this.is_null() {
+        let outer = unsafe { HalfcutTipService::from_key_sink(this) };
+        let svc = unsafe { &*outer };
+        let vk = (wparam & 0xFFFF) as u16;
+        if let Ok(mut g) = svc.state.lock() {
+            let composing = g.controller.is_composing();
+            let teach_open = g.pending_teach.is_some();
+            g.ctrl_double_tap
+                .on_test_key_up(vk, composing, teach_open, std::time::Instant::now());
+        }
     }
     unsafe {
         *pf_eaten = 0;
@@ -755,27 +826,43 @@ unsafe fn dispatch_key_down_with_mods(
     let svc = unsafe { &*outer };
     let ch = translate_vk_to_ascii_char(vk, lparam, mods);
 
-    let (eat, actions, tid, fallback_tm) = match svc.state.lock() {
+    let (eat, actions, open_teach, tid, fallback_tm) = match svc.state.lock() {
         Ok(mut g) => {
-            let (e, a) = g.controller.on_key_down_with_char(vk, mods, ch);
-            let tm = if pic.is_null() && !a.is_empty() && !g.thread_mgr.is_null() {
-                unsafe {
-                    com_add_ref(g.thread_mgr as *mut c_void);
-                }
-                g.thread_mgr
+            if g.pending_teach.is_none()
+                && g.ctrl_double_tap
+                    .consume_armed_on_key_down(vk, std::time::Instant::now())
+                && let Some((snap, act)) = g.controller.begin_teach_popup()
+            {
+                let tm = if !g.thread_mgr.is_null() {
+                    unsafe {
+                        com_add_ref(g.thread_mgr as *mut c_void);
+                    }
+                    g.thread_mgr
+                } else {
+                    ptr::null_mut()
+                };
+                (true, act, Some(snap), g.tid, tm)
             } else {
-                ptr::null_mut()
-            };
-            (e, a, g.tid, tm)
+                let (e, a) = g.controller.on_key_down_with_char(vk, mods, ch);
+                let tm = if pic.is_null() && !a.is_empty() && !g.thread_mgr.is_null() {
+                    unsafe {
+                        com_add_ref(g.thread_mgr as *mut c_void);
+                    }
+                    g.thread_mgr
+                } else {
+                    ptr::null_mut()
+                };
+                (e, a, None, g.tid, tm)
+            }
         }
-        Err(_) => (false, Vec::new(), TF_CLIENTID_NULL, ptr::null_mut()),
+        Err(_) => (false, Vec::new(), None, TF_CLIENTID_NULL, ptr::null_mut()),
     };
 
     unsafe {
         *pf_eaten = if eat { 1 } else { 0 };
     }
 
-    if !actions.is_empty() {
+    if !actions.is_empty() || open_teach.is_some() {
         let mut owned_ctx: *mut ITfContext = ptr::null_mut();
         let target_pic = if !pic.is_null() {
             pic
@@ -783,8 +870,34 @@ unsafe fn dispatch_key_down_with_mods(
             owned_ctx = unsafe { resolve_top_context_from_thread_mgr(fallback_tm) };
             owned_ctx
         };
+
+        if let Some(ref snap) = open_teach
+            && let Ok(mut g) = svc.state.lock()
+        {
+            if !target_pic.is_null() {
+                unsafe {
+                    com_add_ref(target_pic as *mut c_void);
+                }
+            }
+            #[cfg(target_os = "windows")]
+            let (host_focus_hwnd, host_fg_hwnd) =
+                crate::teach_ui::win32_teach::query_focus_and_foreground_hwnds();
+            g.pending_teach = Some(PendingTeachContext {
+                snapshot: snap.clone(),
+                host_pic: target_pic,
+                #[cfg(target_os = "windows")]
+                host_focus_hwnd,
+                #[cfg(target_os = "windows")]
+                host_fg_hwnd,
+            });
+        }
+
         if !target_pic.is_null() {
-            let session = unsafe { HalfcutEditSession::new_boxed(outer, target_pic, actions) };
+            let session = if open_teach.is_some() {
+                unsafe { HalfcutEditSession::new_boxed_teach_open(outer, target_pic, actions) }
+            } else {
+                unsafe { HalfcutEditSession::new_boxed(outer, target_pic, actions) }
+            };
             let mut hr_session: HRESULT = S_OK;
             unsafe {
                 let _ = ((*(*target_pic).lp_vtbl).request_edit_session)(
@@ -795,6 +908,11 @@ unsafe fn dispatch_key_down_with_mods(
                     &mut hr_session,
                 );
                 com_release(session as *mut c_void);
+            }
+        } else if open_teach.is_some() {
+            #[cfg(target_os = "windows")]
+            unsafe {
+                open_win32_teach_popup_now(outer);
             }
         }
         if !owned_ctx.is_null() {
@@ -908,7 +1026,12 @@ unsafe extern "system" fn focus_sink_on_kill(this: *mut c_void) -> HRESULT {
     let svc = unsafe { &*outer };
     #[cfg(target_os = "windows")]
     let mut popup = None;
+    #[cfg(target_os = "windows")]
+    let mut teach_win = None;
+    let mut dropped_teach = None;
     if let Ok(mut guard) = svc.state.lock() {
+        guard.ctrl_double_tap.reset();
+        dropped_teach = guard.pending_teach.take();
         if guard.controller.is_composing() {
             let _ = guard.controller.on_set_focus(false);
         } else {
@@ -918,6 +1041,18 @@ unsafe extern "system" fn focus_sink_on_kill(this: *mut c_void) -> HRESULT {
         #[cfg(target_os = "windows")]
         {
             popup = guard.popup_window.take();
+            teach_win = guard.teach_window.take();
+        }
+    }
+    drop(dropped_teach);
+    #[cfg(target_os = "windows")]
+    if let Some(mut twin) = teach_win {
+        twin.hide();
+        if let Ok(mut guard) = svc.state.lock()
+            && !guard.thread_mgr.is_null()
+            && guard.teach_window.is_none()
+        {
+            guard.teach_window = Some(twin);
         }
     }
     #[cfg(target_os = "windows")]
@@ -985,6 +1120,8 @@ pub struct HalfcutEditSession {
     tip: *mut HalfcutTipService,
     context: *mut ITfContext,
     actions: Mutex<Vec<TsfEditAction>>,
+    open_teach_after: bool,
+    commit_ack: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 static EDIT_SESSION_VTBL: ITfEditSessionVtbl = ITfEditSessionVtbl {
@@ -1016,6 +1153,50 @@ impl HalfcutEditSession {
             tip,
             context,
             actions: Mutex::new(actions),
+            open_teach_after: false,
+            commit_ack: None,
+        }))
+    }
+
+    pub(crate) unsafe fn new_boxed_teach_open(
+        tip: *mut HalfcutTipService,
+        context: *mut ITfContext,
+        actions: Vec<TsfEditAction>,
+    ) -> *mut Self {
+        unsafe {
+            HalfcutTipService::add_ref_outer(tip);
+            com_add_ref(context as *mut c_void);
+        }
+        Box::into_raw(Box::new(Self {
+            lp_vtbl: &EDIT_SESSION_VTBL,
+            ref_count: AtomicU32::new(1),
+            tip,
+            context,
+            actions: Mutex::new(actions),
+            open_teach_after: true,
+            commit_ack: None,
+        }))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) unsafe fn new_boxed_with_commit_ack(
+        tip: *mut HalfcutTipService,
+        context: *mut ITfContext,
+        actions: Vec<TsfEditAction>,
+        ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> *mut Self {
+        unsafe {
+            HalfcutTipService::add_ref_outer(tip);
+            com_add_ref(context as *mut c_void);
+        }
+        Box::into_raw(Box::new(Self {
+            lp_vtbl: &EDIT_SESSION_VTBL,
+            ref_count: AtomicU32::new(1),
+            tip,
+            context,
+            actions: Mutex::new(actions),
+            open_teach_after: false,
+            commit_ack: Some(ack),
         }))
     }
 }
@@ -1231,6 +1412,7 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                 }
             },
             TsfEditAction::EndCompositionCommit { text } => unsafe {
+                let mut wrote_ok = false;
                 if !active_comp.is_null() {
                     let comp = active_comp;
                     active_comp = ptr::null_mut();
@@ -1245,6 +1427,7 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                             &text,
                             &mut caret_rect,
                         );
+                        wrote_ok = true;
                         com_release(range as *mut c_void);
                     }
                     let _ = ((*(*comp).lp_vtbl).end_composition)(comp as *mut c_void, ec);
@@ -1255,7 +1438,7 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                     let ias = ias_ptr as *mut ITfInsertAtSelection;
                     let utf16: Vec<u16> = text.encode_utf16().collect();
                     let mut range: *mut ITfRange = ptr::null_mut();
-                    let _ = ((*(*ias).lp_vtbl).insert_text_at_selection)(
+                    let hr_ins = ((*(*ias).lp_vtbl).insert_text_at_selection)(
                         ias_ptr,
                         ec,
                         0,
@@ -1263,10 +1446,16 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                         utf16.len() as i32,
                         &mut range,
                     );
+                    if hr_ins >= 0 {
+                        wrote_ok = true;
+                    }
                     if !range.is_null() {
                         com_release(range as *mut c_void);
                     }
                     com_release(ias_ptr);
+                }
+                if wrote_ok && let Some(ref ack) = es.commit_ack {
+                    ack.store(true, Ordering::Release);
                 }
             },
             TsfEditAction::CancelComposition => unsafe {
@@ -1277,7 +1466,32 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                     if ((*(*comp).lp_vtbl).get_range)(comp as *mut c_void, &mut range) >= 0
                         && !range.is_null()
                     {
-                        set_range_text_and_move_caret(es.context, ec, range, "", &mut caret_rect);
+                        // Refresh `caret_rect` from the preedit range BEFORE clearing text to `""`
+                        // so side popups (`Ctrl` double-tap) anchor cleanly beside the preedit!
+                        let mut view: *mut ITfContextView = ptr::null_mut();
+                        if ((*(*es.context).lp_vtbl).get_active_view)(
+                            es.context as *mut c_void,
+                            &mut view,
+                        ) >= 0
+                            && !view.is_null()
+                        {
+                            let mut rc = TsfRect::default();
+                            let mut clipped: BOOL = 0;
+                            if ((*(*view).lp_vtbl).get_text_ext)(
+                                view as *mut c_void,
+                                ec,
+                                range,
+                                &mut rc,
+                                &mut clipped,
+                            ) >= 0
+                                && (rc.right > rc.left || rc.bottom > rc.top)
+                            {
+                                caret_rect = ScreenRect::new(rc.left, rc.top, rc.right, rc.bottom);
+                            }
+                            com_release(view as *mut c_void);
+                        }
+                        let mut dummy_rect = caret_rect;
+                        set_range_text_and_move_caret(es.context, ec, range, "", &mut dummy_rect);
                         com_release(range as *mut c_void);
                     }
                     let _ = ((*(*comp).lp_vtbl).end_composition)(comp as *mut c_void, ec);
@@ -1360,10 +1574,269 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if es.open_teach_after && still_active {
+        unsafe {
+            open_win32_teach_popup_now(es.tip);
+        }
+    }
     #[cfg(not(target_os = "windows"))]
-    let _ = still_active;
+    let _ = (still_active, es.open_teach_after);
+
+    if let Some(ref ack) = es.commit_ack
+        && !ack.load(Ordering::Acquire)
+    {
+        return E_FAIL;
+    }
 
     S_OK
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn open_win32_teach_popup_now(outer: *mut HalfcutTipService) {
+    if outer.is_null() {
+        return;
+    }
+    let svc = unsafe { &*outer };
+    let (snap, caret_raw, prev_popup, host_hwnd, mut teach_win, active) = match svc.state.lock() {
+        Ok(mut g) => {
+            let Some(ref p) = g.pending_teach else {
+                return;
+            };
+            (
+                p.snapshot.clone(),
+                g.last_caret_rect,
+                g.last_popup_layout.clone(),
+                p.host_focus_hwnd,
+                g.teach_window.take(),
+                !g.thread_mgr.is_null(),
+            )
+        }
+        Err(_) => return,
+    };
+    if !active {
+        return;
+    }
+    let caret = crate::teach_ui::win32_teach::resolve_best_caret_rect(caret_raw, host_hwnd);
+    let work_area = crate::candidate_ui::win32_popup::query_primary_work_area();
+    let layout = TeachPopupLayout::compute(caret, prev_popup.as_ref(), work_area, &snap.raw_keys);
+
+    let mut win = teach_win.take().unwrap_or_else(|| {
+        let hinst = win_reg::resolve_dll_hinstance();
+        crate::teach_ui::win32_teach::Win32TeachWindow::new(
+            hinst,
+            on_win32_teach_popup_event,
+            outer as *mut c_void,
+        )
+    });
+    win.show(&layout, &snap.initial_surface);
+
+    if let Ok(mut g) = svc.state.lock() {
+        if !g.thread_mgr.is_null() && g.teach_window.is_none() {
+            g.teach_window = Some(win);
+        } else {
+            win.hide();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn on_win32_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
+    if ctx.is_null() {
+        return;
+    }
+    let outer = ctx as *mut HalfcutTipService;
+    let svc = unsafe { &*outer };
+
+    let (pending_opt, mut popup_win, tid, ptim) = match svc.state.lock() {
+        Ok(mut g) => {
+            g.ctrl_double_tap.reset();
+            let p = g.pending_teach.take();
+            let pw = g.popup_window.take();
+            let tm = if !g.thread_mgr.is_null() {
+                unsafe {
+                    com_add_ref(g.thread_mgr as *mut c_void);
+                }
+                g.thread_mgr
+            } else {
+                ptr::null_mut()
+            };
+            (p, pw, g.tid, tm)
+        }
+        Err(_) => return,
+    };
+
+    if let Some(mut pw) = popup_win.take() {
+        pw.hide();
+        if let Ok(mut g) = svc.state.lock()
+            && !g.thread_mgr.is_null()
+            && g.popup_window.is_none()
+        {
+            g.popup_window = Some(pw);
+        }
+    }
+
+    let Some(mut pending) = pending_opt else {
+        if !ptim.is_null() {
+            unsafe {
+                com_release(ptim as *mut c_void);
+            }
+        }
+        return;
+    };
+
+    match event {
+        TeachPopupEvent::Dismiss => {
+            if let Ok(mut g) = svc.state.lock() {
+                let _ = g.controller.abort_local_only();
+            }
+        }
+        TeachPopupEvent::Cancel => {
+            crate::teach_ui::win32_teach::restore_host_window_focus(
+                pending.host_focus_hwnd,
+                pending.host_fg_hwnd,
+            );
+            let restore_actions = svc
+                .state
+                .lock()
+                .map(|mut g| {
+                    g.controller
+                        .cancel_teach_restore(&pending.snapshot.raw_keys)
+                })
+                .unwrap_or_default();
+            if !restore_actions.is_empty() {
+                let active_ctx = unsafe { resolve_top_context_from_thread_mgr(ptim) };
+                let target_pic = if !active_ctx.is_null() {
+                    active_ctx
+                } else {
+                    pending.host_pic
+                };
+                if !target_pic.is_null() {
+                    let session = unsafe {
+                        HalfcutEditSession::new_boxed(outer, target_pic, restore_actions)
+                    };
+                    let mut hr_session: HRESULT = S_OK;
+                    unsafe {
+                        let _ = ((*(*target_pic).lp_vtbl).request_edit_session)(
+                            target_pic as *mut c_void,
+                            tid,
+                            session as *mut c_void,
+                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                            &mut hr_session,
+                        );
+                        com_release(session as *mut c_void);
+                    }
+                }
+                if !active_ctx.is_null() {
+                    unsafe {
+                        com_release(active_ctx as *mut c_void);
+                    }
+                }
+            }
+        }
+        TeachPopupEvent::Submit(final_text) => {
+            if let Ok(mut g) = svc.state.lock() {
+                let _ = g
+                    .controller
+                    .complete_teach_submit(&pending.snapshot.raw_keys, &final_text);
+            }
+            crate::teach_ui::win32_teach::restore_host_window_focus(
+                pending.host_focus_hwnd,
+                pending.host_fg_hwnd,
+            );
+
+            let active_ctx = unsafe { resolve_top_context_from_thread_mgr(ptim) };
+            let target_pic = if !active_ctx.is_null() {
+                active_ctx
+            } else {
+                std::mem::replace(&mut pending.host_pic, ptr::null_mut())
+            };
+
+            let mut committed_via_tsf = false;
+            if !target_pic.is_null() {
+                const TF_S_ASYNC: HRESULT = 0x0004_0300;
+                let commit_actions = vec![
+                    TsfEditAction::StartComposition,
+                    TsfEditAction::EndCompositionCommit {
+                        text: final_text.clone(),
+                    },
+                ];
+                let ack = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sync_session = unsafe {
+                    HalfcutEditSession::new_boxed_with_commit_ack(
+                        outer,
+                        target_pic,
+                        commit_actions.clone(),
+                        std::sync::Arc::clone(&ack),
+                    )
+                };
+                let mut hr_session: HRESULT = S_OK;
+                let hr_sync = unsafe {
+                    ((*(*target_pic).lp_vtbl).request_edit_session)(
+                        target_pic as *mut c_void,
+                        tid,
+                        sync_session as *mut c_void,
+                        TF_ES_SYNC | TF_ES_READWRITE,
+                        &mut hr_session,
+                    )
+                };
+                unsafe {
+                    com_release(sync_session as *mut c_void);
+                }
+
+                if hr_sync >= 0 && hr_session >= 0 && ack.load(Ordering::Acquire) {
+                    committed_via_tsf = true;
+                } else if !ack.load(Ordering::Acquire) {
+                    let async_session = unsafe {
+                        HalfcutEditSession::new_boxed_with_commit_ack(
+                            outer,
+                            target_pic,
+                            commit_actions,
+                            std::sync::Arc::clone(&ack),
+                        )
+                    };
+                    let mut hr_async_sess: HRESULT = S_OK;
+                    let hr_async = unsafe {
+                        ((*(*target_pic).lp_vtbl).request_edit_session)(
+                            target_pic as *mut c_void,
+                            tid,
+                            async_session as *mut c_void,
+                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                            &mut hr_async_sess,
+                        )
+                    };
+                    unsafe {
+                        com_release(async_session as *mut c_void);
+                    }
+                    if hr_async == TF_S_ASYNC
+                        || (hr_async >= 0 && hr_async_sess >= 0 && ack.load(Ordering::Acquire))
+                    {
+                        committed_via_tsf = true;
+                    }
+                }
+            }
+
+            if !active_ctx.is_null() {
+                unsafe {
+                    com_release(active_ctx as *mut c_void);
+                }
+            } else if !target_pic.is_null() {
+                unsafe {
+                    com_release(target_pic as *mut c_void);
+                }
+            }
+
+            if !committed_via_tsf {
+                crate::teach_ui::win32_teach::send_unicode_text_via_sendinput(&final_text);
+            }
+        }
+    }
+
+    if !ptim.is_null() {
+        unsafe {
+            com_release(ptim as *mut c_void);
+        }
+    }
 }
 
 // ============================================================================

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use halfcut_engine::HalfcutEngine;
 use halfcut_format::ZbtSessionDelta;
 use halfcut_ime::lattice::{MozcLatticeDict, discover_default_dict_path};
-use halfcut_ime::{ImeOutcome, ImePhase, ImeSession, ImeView, KeyInput};
+use halfcut_ime::{ImeOutcome, ImePhase, ImeSession, ImeView, KeyInput, UserLexicon};
 use halfcut_ipc::{
     IpcRequest, IpcResponse, WireImeView, WireKey, decode_request, encode_response, read_frame,
     write_frame,
@@ -141,8 +141,17 @@ pub struct DaemonCore {
 impl DaemonCore {
     pub fn new(engine: HalfcutEngine, auto_save_delta: Option<PathBuf>) -> Self {
         let dict = try_load_default_dict();
+        let mut session = ImeSession::with_dictionary(engine, dict);
+        if let Some(ref delta_path) = auto_save_delta {
+            let lex_path = delta_path.with_file_name("user_lexicon.tsv");
+            if lex_path.is_file()
+                && let Ok(lex) = UserLexicon::load_from_file(&lex_path)
+            {
+                session.set_user_lexicon(lex);
+            }
+        }
         Self {
-            session: ImeSession::with_dictionary(engine, dict),
+            session,
             active_client_id: None,
             last_latency_us: 0,
             auto_save_delta,
@@ -226,6 +235,12 @@ impl DaemonCore {
     }
 
     pub fn load_delta(&mut self, path: &Path) -> Result<(), String> {
+        let lex_path = path.with_file_name("user_lexicon.tsv");
+        if lex_path.is_file()
+            && let Ok(lex) = UserLexicon::load_from_file(&lex_path)
+        {
+            self.session.set_user_lexicon(lex);
+        }
         let delta = ZbtSessionDelta::load_from_file(path).map_err(|e| e.to_string())?;
         self.session.engine_mut().import_zbt_delta(&delta)
     }
@@ -238,6 +253,8 @@ impl DaemonCore {
                 format!("failed to create delta directory {}: {e}", parent.display())
             })?;
         }
+        let lex_path = path.with_file_name("user_lexicon.tsv");
+        let _ = self.session.user_lexicon().save_to_file(&lex_path);
         let delta = self.session.engine().export_zbt_delta();
         delta.save_to_file(path).map_err(|e| e.to_string())
     }
@@ -270,10 +287,12 @@ impl DaemonCore {
 
         let prev_live = self.session.is_live_conversion();
         let prev_jpen = self.session.is_auto_jpen();
+        let prev_lexicon = self.session.user_lexicon().clone();
         let dict = try_load_default_dict().or_else(|| self.session.dictionary().cloned());
         let mut next_session = ImeSession::with_dictionary(new_engine, dict);
         next_session.set_live_conversion(prev_live);
         next_session.set_auto_jpen(prev_jpen);
+        next_session.set_user_lexicon(prev_lexicon);
         self.session = next_session;
         self.active_client_id = None;
         self.model_path = target_path.to_string_lossy().into_owned();
@@ -329,6 +348,43 @@ impl DaemonCore {
                 self.session.commit_explicit(&raw_keys, &committed_text);
                 self.last_latency_us = start.elapsed().as_micros() as u64;
                 (IpcResponse::Ack, false)
+            }
+            IpcRequest::TeachCommit {
+                raw_keys,
+                committed_text,
+            } => {
+                let start = Instant::now();
+                self.session.teach_commit(&raw_keys, &committed_text);
+                self.active_client_id = None;
+                let _ = self.flush_user_delta();
+                self.last_latency_us = start.elapsed().as_micros() as u64;
+                (IpcResponse::Ack, false)
+            }
+            IpcRequest::RestorePreedit {
+                client_id,
+                raw_keys,
+            } => {
+                if let Some(prev_client) = self.active_client_id
+                    && prev_client != client_id
+                {
+                    let _ = self.session.reset_preedit();
+                }
+                let start = Instant::now();
+                let view = self.session.restore_preedit(&raw_keys);
+                self.last_latency_us = start.elapsed().as_micros() as u64;
+                if view.phase == ImePhase::Idle {
+                    self.active_client_id = None;
+                } else {
+                    self.active_client_id = Some(client_id);
+                }
+                (
+                    IpcResponse::KeyOutcome {
+                        pass_through: false,
+                        committed: None,
+                        view: to_wire_view(view),
+                    },
+                    false,
+                )
             }
             IpcRequest::ResetPreedit { client_id } => {
                 if self.active_client_id == Some(client_id) || client_id == 0 {

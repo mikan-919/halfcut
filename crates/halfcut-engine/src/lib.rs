@@ -627,6 +627,54 @@ impl HalfcutEngine {
         self.stats()
     }
 
+    /// Explicitly teaches a user-corrected `(raw_keys -> chosen_utf8)` conversion with
+    /// reinforced ZBT fast-weight adaptation and conflicting-slot eviction in episodic memory.
+    pub fn teach_clause(&mut self, raw_keys: &[u8], chosen_utf8: &str) -> EngineStats {
+        let t0 = Instant::now();
+        let mut bw = self.bw_state.clone();
+        let mut tr = self.tr_state.clone();
+
+        self.observe_preedit(raw_keys, &mut bw, &mut tr);
+        let z_trunk_for_zbt = bw.active_plan.h_plan.clone();
+
+        let chosen_bytes = chosen_utf8.as_bytes();
+        let mut hidden_states = Vec::with_capacity(chosen_bytes.len() + 1);
+        let mut targets = Vec::with_capacity(chosen_bytes.len() + 1);
+
+        for &b in chosen_bytes {
+            let s_byte = self.observe_byte(b, &mut bw, &mut tr);
+            hidden_states.push(s_byte);
+            targets.push(b);
+        }
+        let s_commit = self.observe_byte(TOK_COMMIT, &mut bw, &mut tr);
+        hidden_states.push(s_commit);
+        targets.push(TOK_COMMIT);
+
+        let teach_lr = 0.045 * (32.0 / (self.spec.d_byte.max(32) as f32));
+        self.zbt.update_on_commit(
+            raw_keys,
+            chosen_utf8,
+            &z_trunk_for_zbt,
+            &hidden_states,
+            &targets,
+            teach_lr,
+        );
+        self.zbt.teach_episodic(raw_keys, chosen_utf8, 16);
+
+        self.bw_state.reset(
+            &self.byte_wing.umes_init_k,
+            &self.byte_wing.umes_init_v,
+            &self.byte_wing.byte_bos,
+            &self.byte_wing.w_bos,
+        );
+        self.tr_state.reset();
+        self.prime_initial_word();
+        self.committed_clauses += 1;
+        self.zbt_updates += 1;
+        self.last_latency_us = t0.elapsed().as_micros() as u64;
+        self.stats()
+    }
+
     pub fn export_zbt_delta(&self) -> ZbtSessionDelta {
         self.zbt.export_delta()
     }

@@ -6,6 +6,7 @@ pub mod composition;
 pub mod daemon_launcher;
 pub mod key_mapper;
 pub mod registry;
+pub mod teach_ui;
 pub mod tsf_abi;
 
 pub use candidate_ui::{CandidatePopupLayout, ScreenRect};
@@ -13,16 +14,19 @@ pub use com_tsf::{
     ClassFactory, HalfcutEditSession, HalfcutTipService, active_dll_ref_count,
     dll_can_unload_now_impl, dll_get_class_object_impl,
 };
-pub use composition::{IpcTransport, TextRange, TransportBackend, TsfEditAction, TsfTipController};
+pub use composition::{
+    IpcTransport, TeachSessionSnapshot, TextRange, TransportBackend, TsfEditAction,
+    TsfTipController,
+};
 pub use daemon_launcher::{candidate_daemon_paths, resolve_existing_daemon_binary};
 pub use key_mapper::{
     KeyAction, KeyContext, KeyModifiers, VK_0, VK_1, VK_9, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL,
     VK_CONVERT, VK_DOWN, VK_ESCAPE, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_KANA, VK_KANJI,
-    VK_MENU, VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_8, VK_OEM_102, VK_OEM_ATTN, VK_OEM_AUTO, VK_OEM_COMMA, VK_OEM_COPY, VK_OEM_ENLW,
-    VK_OEM_FINISH, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP, VK_Z, is_hankaku_zenkaku_vk, is_ime_toggle, is_printable_vk_candidate, map_vk_to_key,
-    map_vk_to_wire_key, map_vk_with_char,
+    VK_LCONTROL, VK_MENU, VK_NONCONVERT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
+    VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_102, VK_OEM_ATTN, VK_OEM_AUTO, VK_OEM_COMMA, VK_OEM_COPY,
+    VK_OEM_ENLW, VK_OEM_FINISH, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_Z, is_ctrl_vk, is_hankaku_zenkaku_vk, is_ime_toggle,
+    is_printable_vk_candidate, map_vk_to_key, map_vk_to_wire_key, map_vk_with_char,
 };
 pub use registry::{
     ALL_HALFCUT_TIP_CATEGORIES, CLSID_HALFCUT_TIP, GUID_HALFCUT_PROFILE,
@@ -35,6 +39,7 @@ pub use registry::{
     generate_hklm_registration_reg_script, generate_registration_reg_script,
     generate_unregistration_reg_script, previous_halfcut_tip_clsids, tip_clsid_for_semver,
 };
+pub use teach_ui::{CtrlDoubleTapDetector, TeachPopupEvent, TeachPopupLayout};
 
 #[cfg(test)]
 mod tests {
@@ -1375,5 +1380,93 @@ mod tests {
         unsafe {
             com_release(tip as *mut c_void);
         }
+    }
+
+    #[test]
+    fn test_controller_teach_popup_begin_submit_and_cancel_restore() {
+        let mut mock = MockTransport::new();
+        mock.push_response(Ok(IpcResponse::KeyOutcome {
+            pass_through: false,
+            committed: None,
+            view: WireImeView {
+                composing: true,
+                selecting: false,
+                raw_preedit: "garoa".to_string(),
+                display_preedit: "ガロア".to_string(),
+                candidates: vec!["ガロア".to_string()],
+                selected_idx: 0,
+            },
+        }));
+        mock.push_response(Ok(IpcResponse::Ack));
+        mock.push_response(Ok(IpcResponse::Ack));
+        mock.push_response(Ok(IpcResponse::KeyOutcome {
+            pass_through: false,
+            committed: None,
+            view: WireImeView {
+                composing: true,
+                selecting: false,
+                raw_preedit: "kawakami".to_string(),
+                display_preedit: "川神".to_string(),
+                candidates: vec!["川神".to_string()],
+                selected_idx: 0,
+            },
+        }));
+        mock.push_response(Ok(IpcResponse::Ack));
+        mock.push_response(Ok(IpcResponse::KeyOutcome {
+            pass_through: false,
+            committed: None,
+            view: WireImeView {
+                composing: true,
+                selecting: false,
+                raw_preedit: "kawakami".to_string(),
+                display_preedit: "川神".to_string(),
+                candidates: vec!["川神".to_string()],
+                selected_idx: 0,
+            },
+        }));
+
+        let mut ctrl = TsfTipController::new(99, mock);
+        let (eat, _) = ctrl.on_key_down_with_char(b'A' as u16, KeyModifiers::none(), Some('a'));
+        assert!(eat);
+        assert!(ctrl.is_composing());
+        assert_eq!(ctrl.last_raw_preedit(), "garoa");
+
+        let (snap, cleanup) = ctrl.begin_teach_popup().expect("should capture snapshot");
+        assert_eq!(snap.raw_keys, "garoa");
+        assert_eq!(snap.initial_surface, "ガロア");
+        assert_eq!(cleanup, vec![TsfEditAction::CancelComposition]);
+        assert!(!ctrl.is_composing());
+
+        let submit_cleanup = ctrl.complete_teach_submit(&snap.raw_keys, "Galois");
+        assert!(submit_cleanup.is_empty());
+
+        let _ = ctrl.on_key_down_with_char(b'K' as u16, KeyModifiers::none(), Some('k'));
+        let (snap2, _) = ctrl
+            .begin_teach_popup()
+            .expect("should capture second snapshot");
+        assert_eq!(snap2.raw_keys, "kawakami");
+        let restore_actions = ctrl.cancel_teach_restore(&snap2.raw_keys);
+        assert!(ctrl.is_composing());
+        assert_eq!(ctrl.last_display_preedit(), "川神");
+        assert_eq!(
+            restore_actions,
+            vec![
+                TsfEditAction::StartComposition,
+                TsfEditAction::UpdateCompositionText {
+                    text: "川神".to_string(),
+                    selection_range: TextRange { start: 2, end: 2 },
+                },
+            ]
+        );
+
+        let recorded = &ctrl.backend().recorded;
+        assert!(recorded.contains(&IpcRequest::TeachCommit {
+            raw_keys: "garoa".to_string(),
+            committed_text: "Galois".to_string(),
+        }));
+        assert!(recorded.contains(&IpcRequest::RestorePreedit {
+            client_id: 99,
+            raw_keys: "kawakami".to_string(),
+        }));
     }
 }

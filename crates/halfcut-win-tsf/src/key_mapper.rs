@@ -47,6 +47,13 @@ pub const VK_OEM_FINISH: u16 = 0xF1; // JIS カタカナ (Shift + ひらがな: 
 pub const VK_OEM_COPY: u16 = 0xF2; // JIS ひらがな (カタカナ/ひらがな/ローマ字: VK_DBE_HIRAGANA)
 pub const VK_OEM_AUTO: u16 = 0xF3; // JIS 半角/全角 (VK_DBE_SBCSCHAR)
 pub const VK_OEM_ENLW: u16 = 0xF4; // JIS 半角/全角 (VK_DBE_DBCSCHAR)
+pub const VK_LCONTROL: u16 = 0xA2;
+pub const VK_RCONTROL: u16 = 0xA3;
+
+#[inline]
+pub const fn is_ctrl_vk(vk: u16) -> bool {
+    matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyModifiers {

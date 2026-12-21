@@ -839,6 +839,17 @@ impl MozcLatticeDict {
     /// Runs exact-reading Forward Viterbi + Backward A* search over `yomi`, returning up to
     /// `max_candidates` distinct full-span surface strings in non-decreasing Mozc lattice cost order.
     pub fn convert_nbest(&self, yomi: &str, max_candidates: usize) -> Vec<LatticePath> {
+        self.convert_nbest_with_user_entries(yomi, max_candidates, &[])
+    }
+
+    /// Runs Viterbi + backward A* N-best conversion while injecting user-taught `(reading -> surface)`
+    /// entries as high-priority noun spans so user feedback works seamlessly inside multi-word sentences.
+    pub fn convert_nbest_with_user_entries(
+        &self,
+        yomi: &str,
+        max_candidates: usize,
+        user_entries: &[crate::user_lexicon::UserReadingSpan<'_>],
+    ) -> Vec<LatticePath> {
         if yomi.is_empty() || max_candidates == 0 {
             return Vec::new();
         }
@@ -884,6 +895,51 @@ impl MozcLatticeDict {
             let b_start = char_byte_offsets[i];
             let max_j = (i + MAX_WORD_CHARS).min(n_chars);
             let mut covered_single_char = false;
+
+            if !user_entries.is_empty() {
+                let rem = &yomi[b_start..];
+                let user_pos_pairs: &[(u16, u16)] =
+                    if self.num_pos > (MOZC_POS_NOUN_GENERAL as usize) {
+                        &[
+                            (MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL),
+                            (MOZC_POS_NOUN_SAHEN, MOZC_POS_NOUN_SAHEN),
+                        ]
+                    } else {
+                        &[(0, 0)]
+                    };
+                for (u_idx, ue) in user_entries.iter().enumerate() {
+                    if !ue.reading.is_empty() && rem.starts_with(ue.reading) {
+                        let read_chars = ue.reading.chars().count();
+                        let j = i + read_chars;
+                        if read_chars == 0 || j > n_chars {
+                            continue;
+                        }
+                        let s_start = arena_surfaces.len();
+                        arena_surfaces.push_str(ue.surface);
+                        let s_end = arena_surfaces.len();
+                        let user_cost = -8_000i32 + (u_idx.min(32) as i32) * 25;
+                        for &(lid, rid) in user_pos_pairs {
+                            let node_id = nodes.len();
+                            nodes.push(Node {
+                                start_char: i,
+                                end_char: j,
+                                lid,
+                                rid,
+                                word_cost: user_cost,
+                                surface_start: s_start,
+                                surface_end: s_end,
+                                from_dict_entry: None,
+                                min_prefix_cost: i64::MAX / 4,
+                            });
+                            starting_at[i].push(node_id);
+                            ending_at[j].push(node_id);
+                        }
+                        if j == i + 1 {
+                            covered_single_char = true;
+                        }
+                    }
+                }
+            }
 
             for j in (i + 1)..=max_j {
                 let b_end = char_byte_offsets[j];

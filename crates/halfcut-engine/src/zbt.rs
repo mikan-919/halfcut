@@ -247,6 +247,52 @@ impl ZbtState {
         self.episodic_cursor = (idx + 1) % self.r_fast;
     }
 
+    /// Strongly records an explicit user feedback correction `(raw_keys -> chosen_utf8)`,
+    /// evicting any conflicting prior episodic mapping for `raw_keys` and boosting hit count.
+    pub fn teach_episodic(&mut self, raw_keys: &[u8], chosen_utf8: &str, boost_hits: u32) {
+        let chosen_bytes = chosen_utf8.as_bytes();
+        if raw_keys.is_empty()
+            || chosen_bytes.is_empty()
+            || raw_keys.len() > EPISODIC_KEY_CAP
+            || chosen_bytes.len() > EPISODIC_VAL_CAP
+        {
+            return;
+        }
+        let add_hits = boost_hits.max(1);
+        let mut matched = false;
+        for slot in &mut self.episodic_ring {
+            if slot.hits > 0
+                && slot.key_len as usize == raw_keys.len()
+                && &slot.key[..raw_keys.len()] == raw_keys
+            {
+                if !matched
+                    && slot.val_len as usize == chosen_bytes.len()
+                    && &slot.val[..chosen_bytes.len()] == chosen_bytes
+                {
+                    slot.hits = slot.hits.saturating_add(add_hits);
+                    matched = true;
+                } else {
+                    *slot = EpisodicSlot::default();
+                }
+            }
+        }
+        if matched {
+            return;
+        }
+        let idx = self.episodic_cursor % self.r_fast;
+        let mut entry = EpisodicSlot {
+            key_len: raw_keys.len() as u8,
+            val_len: chosen_bytes.len() as u8,
+            hits: add_hits,
+            key: [0u8; EPISODIC_KEY_CAP],
+            val: [0u8; EPISODIC_VAL_CAP],
+        };
+        entry.key[..raw_keys.len()].copy_from_slice(raw_keys);
+        entry.val[..chosen_bytes.len()].copy_from_slice(chosen_bytes);
+        self.episodic_ring[idx] = entry;
+        self.episodic_cursor = (idx + 1) % self.r_fast;
+    }
+
     pub fn lookup_episodic(&self, raw_keys: &[u8]) -> Vec<(String, u32)> {
         if raw_keys.is_empty() || raw_keys.len() > EPISODIC_KEY_CAP {
             return Vec::new();

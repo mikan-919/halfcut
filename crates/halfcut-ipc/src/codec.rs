@@ -17,6 +17,8 @@ const REQ_GET_DAEMON_INFO: u8 = 0x0A;
 const REQ_RELOAD_MODEL: u8 = 0x0B;
 const REQ_GET_IME_MODE: u8 = 0x0C;
 const REQ_SET_IME_MODE: u8 = 0x0D;
+const REQ_TEACH_COMMIT: u8 = 0x0E;
+const REQ_RESTORE_PREEDIT: u8 = 0x0F;
 
 const RESP_PONG: u8 = 0x81;
 const RESP_KEY_OUTCOME: u8 = 0x82;
@@ -307,6 +309,22 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
             put_bool(&mut out, *live_conversion);
             put_bool(&mut out, *auto_jpen);
         }
+        IpcRequest::TeachCommit {
+            raw_keys,
+            committed_text,
+        } => {
+            put_u8(&mut out, REQ_TEACH_COMMIT);
+            put_str(&mut out, raw_keys);
+            put_str(&mut out, committed_text);
+        }
+        IpcRequest::RestorePreedit {
+            client_id,
+            raw_keys,
+        } => {
+            put_u8(&mut out, REQ_RESTORE_PREEDIT);
+            put_u32(&mut out, *client_id);
+            put_str(&mut out, raw_keys);
+        }
     }
     out
 }
@@ -345,6 +363,14 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest, String> {
         REQ_SET_IME_MODE => IpcRequest::SetImeMode {
             live_conversion: cur.get_bool()?,
             auto_jpen: cur.get_bool()?,
+        },
+        REQ_TEACH_COMMIT => IpcRequest::TeachCommit {
+            raw_keys: cur.get_str()?,
+            committed_text: cur.get_str()?,
+        },
+        REQ_RESTORE_PREEDIT => IpcRequest::RestorePreedit {
+            client_id: cur.get_u32()?,
+            raw_keys: cur.get_str()?,
         },
         other => return Err(format!("unknown IpcRequest tag: {other:#x}")),
     };

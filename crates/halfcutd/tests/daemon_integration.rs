@@ -322,3 +322,88 @@ fn running_daemon_shutdown_hook_and_tray_summary_work_end_to_end() {
     );
     let _ = std::fs::remove_file(&delta_path);
 }
+
+#[test]
+fn teach_commit_persists_user_lexicon_and_survives_hot_reload_and_restore_preedit() {
+    use halfcutd::{DaemonConfig, RunningDaemon};
+
+    let tmp_dir = std::env::temp_dir().join(format!("halfcut_teach_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let delta_path = tmp_dir.join("user_zbt.hczbt");
+    let lex_path = tmp_dir.join("user_lexicon.tsv");
+    let model_path = tmp_dir.join("micro_test.hcpt");
+
+    let base_engine = HalfcutEngine::new_random_micro(777);
+    base_engine
+        .to_hcpt()
+        .save_to_file(&model_path)
+        .expect("save micro .hcpt");
+
+    let daemon = RunningDaemon::start(
+        DaemonConfig {
+            endpoint: "127.0.0.1:0".to_string(),
+            auto_save_delta: Some(delta_path.clone()),
+        },
+        base_engine,
+        model_path.to_string_lossy().into_owned(),
+    )
+    .expect("RunningDaemon::start should succeed");
+
+    let mut client = IpcClient::connect(&daemon.bound_endpoint).expect("connect");
+
+    // 1. TeachCommit immediately persists both `user_lexicon.tsv` and `user_zbt.hczbt`
+    assert_eq!(
+        client
+            .call(&IpcRequest::TeachCommit {
+                raw_keys: "garoa".to_string(),
+                committed_text: "Galois".to_string(),
+            })
+            .unwrap(),
+        IpcResponse::Ack
+    );
+    assert!(
+        delta_path.is_file(),
+        "user_zbt.hczbt must be saved on TeachCommit"
+    );
+    assert!(
+        lex_path.is_file(),
+        "user_lexicon.tsv must be saved on TeachCommit"
+    );
+
+    let IpcResponse::Candidates(cands) = client
+        .call(&IpcRequest::ConvertOnce {
+            raw_keys: "garoa".to_string(),
+            top_k: 4,
+        })
+        .unwrap()
+    else {
+        panic!("expected Candidates");
+    };
+    assert_eq!(cands.first().map(String::as_str), Some("Galois"));
+
+    // 2. Live model hot-reload preserves the taught UserLexicon entry!
+    let reload_resp = client
+        .call(&IpcRequest::ReloadModel {
+            model_path: Some(model_path.to_string_lossy().into_owned()),
+        })
+        .unwrap();
+    assert!(matches!(reload_resp, IpcResponse::DaemonInfo { .. }));
+
+    // 3. RestorePreedit recovers active composition with the taught conversion!
+    let IpcResponse::KeyOutcome { view, .. } = client
+        .call(&IpcRequest::RestorePreedit {
+            client_id: 1,
+            raw_keys: "garoa".to_string(),
+        })
+        .unwrap()
+    else {
+        panic!("expected KeyOutcome from RestorePreedit");
+    };
+    assert!(view.composing);
+    assert_eq!(view.display_preedit, "Galois");
+
+    let _ = client.call(&IpcRequest::Shutdown).unwrap();
+    daemon.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
