@@ -30,7 +30,7 @@ pub struct DaemonConfig {
 }
 
 /// Discovers the default `.hcpt` checkpoint across `HALFCUT_MODEL`, CWD `models/`,
-/// executable ancestor directories, `%LOCALAPPDATA%\Halfcut\models`, and `%ProgramFiles%\Halfcut\models`.
+/// executable ancestor directories, `%LOCALAPPDATA%\halfcut\models`, and `%ProgramFiles%\halfcut\models`.
 pub fn discover_default_model_path() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("HALFCUT_MODEL")
         && !env_path.trim().is_empty()
@@ -65,7 +65,7 @@ pub fn discover_default_model_path() -> Option<PathBuf> {
         if let Some(base) = std::env::var_os(env_key)
             && !base.is_empty()
         {
-            let models_dir = PathBuf::from(base).join("Halfcut").join("models");
+            let models_dir = PathBuf::from(base).join("halfcut").join("models");
             for name in model_names {
                 let p = models_dir.join(name);
                 if p.is_file() {
@@ -85,7 +85,7 @@ pub fn default_user_delta_path() -> Option<PathBuf> {
     {
         return Some(
             PathBuf::from(local_app)
-                .join("Halfcut")
+                .join("halfcut")
                 .join("user_zbt.hczbt"),
         );
     }

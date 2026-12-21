@@ -1133,7 +1133,7 @@ mod win_loader {
                         parent.parent().map(Path::to_path_buf)
                     }
                 })
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Halfcut"));
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\halfcut"));
             Self { root }
         }
     }

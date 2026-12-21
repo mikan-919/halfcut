@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$InstallRoot = "$env:ProgramFiles\Halfcut",
+    [string]$InstallRoot = "$env:ProgramFiles\halfcut",
     [string]$SourceDir = $PSScriptRoot,
     [switch]$NoAutoStart,
     [switch]$SelfElevate,
@@ -96,7 +96,35 @@ public static extern bool SetDefaultLayoutOrTip(string psz, uint dwFlags);
     } catch {}
 }
 
+function Repair-HalfcutDirectoryCase([string]$TargetPath) {
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return }
+    try {
+        $Full = [IO.Path]::GetFullPath($TargetPath).TrimEnd('\', '/')
+        $Parent = Split-Path -Parent $Full
+        $DesiredLeaf = Split-Path -Leaf $Full
+        if ([string]::IsNullOrWhiteSpace($Parent) -or [string]::IsNullOrWhiteSpace($DesiredLeaf)) { return }
+        if (-not (Test-Path -LiteralPath $Parent)) { return }
+        $ParentInfo = New-Object System.IO.DirectoryInfo($Parent)
+        $Matches = @($ParentInfo.GetDirectories($DesiredLeaf))
+        if ($Matches.Count -eq 1 -and $Matches[0].Name -cne $DesiredLeaf) {
+            $ActualName = $Matches[0].Name
+            $ActualPath = $Matches[0].FullName
+            $TmpPath = Join-Path $Parent ($DesiredLeaf + ".__case_tmp_" + [Guid]::NewGuid().ToString("N").Substring(0, 6))
+            [System.IO.Directory]::Move($ActualPath, $TmpPath)
+            try {
+                [System.IO.Directory]::Move($TmpPath, $Full)
+                Write-Host "[Halfcut] Normalized directory case: $ActualName -> $DesiredLeaf"
+            } catch {
+                try { [System.IO.Directory]::Move($TmpPath, $ActualPath) } catch {}
+            }
+        }
+    } catch {}
+}
+
 function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
+    if ($env:LOCALAPPDATA) {
+        Repair-HalfcutDirectoryCase -TargetPath (Join-Path $env:LOCALAPPDATA "halfcut")
+    }
     $DaemonExe = Join-Path $Root "bin\halfcutd.exe"
     $CliExe = Join-Path $Root "bin\halfcut.exe"
     if ($ConfigureAutoStart) {
@@ -252,7 +280,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.10"
+$Version = "0.1.11"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -278,6 +306,16 @@ if (Test-Path $ExistingCli) {
 }
 Start-Sleep -Milliseconds 150
 Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+for ($WaitIdx = 0; $WaitIdx -lt 10; $WaitIdx++) {
+    if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 50
+}
+
+# Normalize legacy uppercase install/data directories (`Halfcut` -> `halfcut`) on NTFS when unlocked.
+Repair-HalfcutDirectoryCase -TargetPath $InstallRoot
+if ($env:LOCALAPPDATA) {
+    Repair-HalfcutDirectoryCase -TargetPath (Join-Path $env:LOCALAPPDATA "halfcut")
+}
 
 # 2. Deploy executables, models, and side-by-side immutable TSF DLL slot.
 New-Item -ItemType Directory -Force -Path $DestBin | Out-Null

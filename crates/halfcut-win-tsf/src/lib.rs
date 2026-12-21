@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn test_reg_script_generation_contains_clsid_and_all_win11_categories() {
         let script =
-            generate_registration_reg_script(r"C:\Program Files\Halfcut\halfcut_win_tsf.dll");
+            generate_registration_reg_script(r"C:\Program Files\halfcut\halfcut_win_tsf.dll");
         assert!(script.starts_with("Windows Registry Editor Version 5.00\r\n"));
         let clsid = CLSID_HALFCUT_TIP.to_windows_guid_string();
         let profile = GUID_HALFCUT_PROFILE.to_windows_guid_string();
@@ -499,7 +499,7 @@ mod tests {
         assert!(script.contains(&format!(
             r"[HKEY_CURRENT_USER\Software\Classes\CLSID\{clsid}\InprocServer32]"
         )));
-        assert!(script.contains(r#"@="C:\\Program Files\\Halfcut\\halfcut_win_tsf.dll""#));
+        assert!(script.contains(r#"@="C:\\Program Files\\halfcut\\halfcut_win_tsf.dll""#));
         assert!(script.contains(r#""ThreadingModel"="Apartment""#));
         assert!(script.contains(&format!(
             r"[HKEY_CURRENT_USER\Software\Microsoft\CTF\TIP\{clsid}\LanguageProfile\0x00000411\{profile}]"
@@ -509,7 +509,7 @@ mod tests {
         }
 
         let hklm = generate_hklm_registration_reg_script(
-            r"C:\Program Files\Halfcut\tsf\0.1.0-a1b2c3d4\halfcut_win_tsf.dll",
+            r"C:\Program Files\halfcut\tsf\0.1.0-a1b2c3d4\halfcut_win_tsf.dll",
         );
         assert!(hklm.contains("HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID"));
         assert!(hklm.contains(&GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT.to_windows_guid_string()));
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn test_daemon_launcher_discovers_side_by_side_tsf_slot_layout() {
-        let dll = Path::new("/opt/Halfcut/tsf/0.1.0-deadbeef/halfcut_win_tsf.dll");
+        let dll = Path::new("/opt/halfcut/tsf/0.1.0-deadbeef/halfcut_win_tsf.dll");
         let cands = candidate_daemon_paths(
             Some(dll),
             None,
@@ -569,7 +569,7 @@ mod tests {
         assert!(
             cands
                 .iter()
-                .any(|p| p == &Path::new("/opt/Halfcut/bin").join(exe_name)),
+                .any(|p| p == &Path::new("/opt/halfcut/bin").join(exe_name)),
             "expected grandparent bin/<exe> for side-by-side tsf/<slot>/ layout, got: {cands:?}"
         );
     }

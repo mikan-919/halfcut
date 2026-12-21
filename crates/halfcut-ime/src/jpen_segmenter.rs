@@ -2903,10 +2903,10 @@ mod tests {
         assert!(s6.is_all_english);
         assert!(s6.ends_with_english);
 
-        let s7 = segment_mixed_input("https://github.com/mikan-919/Halfcut", None, true, |_| None);
+        let s7 = segment_mixed_input("https://github.com/mikan-919/halfcut", None, true, |_| None);
         assert_eq!(
             s7.mixed_yomi_convert,
-            "https://github.com/mikan-919/Halfcut"
+            "https://github.com/mikan-919/halfcut"
         );
         assert!(s7.is_all_english);
     }
@@ -3030,7 +3030,7 @@ mod tests {
             "ls -la ../dist",
             "git add .",
             ".\\packaging\\windows\\update.cmd -FromDir .\\dist\\halfcut-windows-x86_64 -SelfElevate",
-            "C:\\Program Files\\Halfcut",
+            "C:\\Program Files\\halfcut",
             "\\\\wsl.localhost\\nix_0\\home\\nixos",
             "crates/halfcut-ime/src/lib.rs",
             "packaging/windows/update.cmd",

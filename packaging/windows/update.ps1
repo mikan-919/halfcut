@@ -1,11 +1,11 @@
 [CmdletBinding()]
 param(
-    [string]$InstallRoot = "$env:ProgramFiles\Halfcut",
+    [string]$InstallRoot = "$env:ProgramFiles\halfcut",
     [switch]$ModelOnly,
     [string]$ModelPath = "",
     [string]$FromDir = "",
     [switch]$FromGitHub,
-    [string]$Repo = "mikan-919/Halfcut",
+    [string]$Repo = "mikan-919/halfcut",
     [string]$Tag = "latest",
     [switch]$SelfElevate
 )
@@ -33,7 +33,7 @@ if ($ModelOnly) {
         New-Item -ItemType Directory -Force -Path $DestModelsDir | Out-Null
         Copy-Item -Force $ResolvedModel $TargetModelPath
     } else {
-        $UserModelsDir = Join-Path $env:LOCALAPPDATA "Halfcut\models"
+        $UserModelsDir = Join-Path $env:LOCALAPPDATA "halfcut\models"
         New-Item -ItemType Directory -Force -Path $UserModelsDir | Out-Null
         $TargetModelPath = Join-Path $UserModelsDir $ModelFileName
         Copy-Item -Force $ResolvedModel $TargetModelPath

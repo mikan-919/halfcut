@@ -228,7 +228,7 @@ mod tests {
         let summary = TrayStatusSummary {
             version: "0.1.0".to_string(),
             preset: "mini-8m+mozc-lattice".to_string(),
-            model_path: "C:\\Program Files\\Halfcut\\models\\galois_03a_mini8m_i8.hcpt".to_string(),
+            model_path: "C:\\Program Files\\halfcut\\models\\galois_03a_mini8m_i8.hcpt".to_string(),
             endpoint: "127.0.0.1:41919".to_string(),
             committed_clauses: 128,
             zbt_updates: 42,

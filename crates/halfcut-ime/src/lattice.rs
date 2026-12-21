@@ -81,7 +81,7 @@ fn fnv1a64_update(mut state: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Discovers `halfcut_mozc.hcdict` across `HALFCUT_DICT`, `./models/`, executable ancestors,
-/// `%LOCALAPPDATA%\Halfcut\models`, and `%ProgramFiles%\Halfcut\models`.
+/// `%LOCALAPPDATA%\halfcut\models`, and `%ProgramFiles%\halfcut\models`.
 pub fn discover_default_dict_path() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("HALFCUT_DICT")
         && !env_path.trim().is_empty()
@@ -112,7 +112,7 @@ pub fn discover_default_dict_path() -> Option<PathBuf> {
             && !base.is_empty()
         {
             let p = PathBuf::from(base)
-                .join("Halfcut")
+                .join("halfcut")
                 .join("models")
                 .join(name);
             if p.is_file() {

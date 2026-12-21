@@ -58,13 +58,13 @@ pub fn candidate_daemon_paths(
     if let Some(lad) = local_app_data
         && !lad.as_os_str().is_empty()
     {
-        out.push(lad.join("Halfcut").join("bin").join(exe_name));
+        out.push(lad.join("halfcut").join("bin").join(exe_name));
     }
 
     if let Some(pf) = program_files
         && !pf.as_os_str().is_empty()
     {
-        out.push(pf.join("Halfcut").join("bin").join(exe_name));
+        out.push(pf.join("halfcut").join("bin").join(exe_name));
     }
 
     out

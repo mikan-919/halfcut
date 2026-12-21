@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$InstallRoot = "$env:ProgramFiles\Halfcut",
+    [string]$InstallRoot = "$env:ProgramFiles\halfcut",
     [switch]$PurgeUserData,
     [switch]$SelfElevate
 )
@@ -125,7 +125,7 @@ public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFil
 }
 
 if ($PurgeUserData) {
-    $UserDataDir = Join-Path $env:LOCALAPPDATA "Halfcut"
+    $UserDataDir = Join-Path $env:LOCALAPPDATA "halfcut"
     if (Test-Path $UserDataDir) {
         Remove-Item -Recurse -Force $UserDataDir -ErrorAction SilentlyContinue
         Write-Host "[Halfcut] Removed user ZBT data under $UserDataDir."

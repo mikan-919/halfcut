@@ -33,7 +33,7 @@ Place trained `.hcpt` checkpoints (e.g. `galois_03a_mini8m_i8.hcpt`) under `mode
 # Build release DLL + daemon + CLI and create dist\halfcut-windows-x86_64.zip
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build-package.ps1
 
-# Install into C:\Program Files\Halfcut, grant AppContainer ACLs, register TSF & start halfcutd.exe
+# Install into C:\Program Files\halfcut, grant AppContainer ACLs, register TSF & start halfcutd.exe
 .\packaging\windows\install.cmd -SelfElevate
 ```
 
@@ -41,7 +41,7 @@ Once installed, press **`Win + Space`** to switch to **Halfcut Japanese IME** (t
 
 ### 2. Three Ways to Update Without Rebooting
 
-Because Windows locks active in-process TSF DLLs (`halfcut_win_tsf.dll`) inside open GUI applications, Halfcut uses **immutable side-by-side TSF slots (`C:\Program Files\Halfcut\tsf\<version>-<sha8>\halfcut_win_tsf.dll`)** combined with **live IPC model hot-reload**:
+Because Windows locks active in-process TSF DLLs (`halfcut_win_tsf.dll`) inside open GUI applications, Halfcut uses a **two-tier hot-swapping proxy loader (`C:\Program Files\halfcut\tsf\halfcut_tsf_loader.dll`) + immutable side-by-side TSF slots (`C:\Program Files\halfcut\tsf\<version>-<sha8>\halfcut_win_tsf.dll`)** combined with **live IPC model hot-reload**:
 
 ```powershell
 # A. Zero-downtime .hcpt model hot-reload (< 50 ms across all open apps, preserves ZBT user vocabulary!)
@@ -57,7 +57,7 @@ Because Windows locks active in-process TSF DLLs (`halfcut_win_tsf.dll`) inside 
 ### 3. Uninstall
 
 ```powershell
-# Unregister TSF, stop halfcutd.exe, and remove C:\Program Files\Halfcut (add -PurgeUserData to also delete user_zbt.hczbt)
+# Unregister TSF, stop halfcutd.exe, and remove C:\Program Files\halfcut (add -PurgeUserData to also delete user_zbt.hczbt)
 .\packaging\windows\uninstall.cmd -SelfElevate
 ```
 
@@ -80,7 +80,7 @@ cargo run --release -p halfcut-cli -- daemon-stop
 ## Repository Layout
 
 ```text
-Halfcut/
+halfcut/
 ├── Cargo.toml                  # Zero-dep Rust 2024 workspace
 ├── README.md
 ├── SPEC.md                     # Architecture, byte protocol, and .hcpt spec
@@ -100,6 +100,7 @@ Halfcut/
 │   ├── halfcut-ipc/            # Cross-platform low-latency framed binary IPC protocol
 │   ├── halfcutd/               # Per-user resident session daemon with live .hcpt hot-reload
 │   ├── halfcut-win-tsf/        # Zero-dep Windows 10/11 TSF COM TIP, GDI candidate popup & launcher
+│   ├── halfcut-win-tsf-loader/ # Permanent-CLSID hot-swapping Windows TSF proxy loader shim
 │   ├── halfcut-linux-bridge/   # Linux Fcitx5 / IBus / line-RPC bridge client
 │   └── halfcut-cli/            # `halfcut` CLI (`convert`, `bench`, `verify`, `reload-model`, ...)
 └── tools/

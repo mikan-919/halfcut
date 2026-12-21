@@ -18,10 +18,10 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/mikan-919/Halfcut"
+repository = "https://github.com/mikan-919/halfcut"
 
 [profile.release]
 opt-level = 3

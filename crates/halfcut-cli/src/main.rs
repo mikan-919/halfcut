@@ -347,7 +347,7 @@ fn discover_default_model_path() -> Option<PathBuf> {
         if let Some(base) = env::var_os(env_key)
             && !base.is_empty()
         {
-            let root = PathBuf::from(base).join("Halfcut");
+            let root = PathBuf::from(base).join("halfcut");
             for rel in rel_candidates {
                 let p = root.join(rel);
                 if p.is_file() {
