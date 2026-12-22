@@ -141,7 +141,11 @@ impl UserLexicon {
     }
 
     pub fn encode_tsv(&self) -> String {
-        let mut out = String::from("# halfcut-user-lexicon v1\n");
+        let mut out = String::from(
+            "# halfcut-user-lexicon v1\n\
+             # 書式: <ローマ字><TAB><よみ(ひらがな)><TAB><変換後表記><TAB><学習回数>\n\
+             # 手動追記は 2列 (<よみ または ローマ字><TAB><変換後表記>) でも認識されます。\n",
+        );
         for e in &self.entries {
             out.push_str(&escape_field(&e.raw_key));
             out.push('\t');
@@ -158,29 +162,44 @@ impl UserLexicon {
     pub fn decode_tsv(content: &str) -> Self {
         let mut entries = Vec::new();
         for line in content.lines() {
-            let trimmed = line.trim_end_matches('\r');
+            let trimmed = line.trim_end_matches('\r').trim_start_matches('\u{FEFF}');
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let mut parts = trimmed.splitn(4, '\t');
-            let Some(raw_esc) = parts.next() else {
-                continue;
+            let cols: Vec<&str> = trimmed.splitn(4, '\t').collect();
+            let (raw_key, reading_hira, surface, hits) = match cols.as_slice() {
+                [key_or_reading, surf] => {
+                    let k = unescape_field(key_or_reading.trim());
+                    let s = unescape_field(surf.trim());
+                    if k.is_ascii() {
+                        let raw_lower = k.to_ascii_lowercase();
+                        let hira = romaji_fallback::romaji_to_hiragana_for_convert(&raw_lower);
+                        let reading =
+                            if !hira.is_empty() && hira.chars().all(|c| !c.is_ascii_alphabetic()) {
+                                hira
+                            } else {
+                                String::new()
+                            };
+                        (raw_lower, reading, s, 1)
+                    } else {
+                        (String::new(), k, s, 1)
+                    }
+                }
+                [raw_esc, hira_esc, surf_esc] => (
+                    unescape_field(raw_esc),
+                    unescape_field(hira_esc),
+                    unescape_field(surf_esc),
+                    1,
+                ),
+                [raw_esc, hira_esc, surf_esc, hits_str] => (
+                    unescape_field(raw_esc),
+                    unescape_field(hira_esc),
+                    unescape_field(surf_esc),
+                    hits_str.trim().parse::<u32>().ok().unwrap_or(1).max(1),
+                ),
+                _ => continue,
             };
-            let Some(hira_esc) = parts.next() else {
-                continue;
-            };
-            let Some(surf_esc) = parts.next() else {
-                continue;
-            };
-            let hits = parts
-                .next()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(1)
-                .max(1);
 
-            let raw_key = unescape_field(raw_esc);
-            let reading_hira = unescape_field(hira_esc);
-            let surface = unescape_field(surf_esc);
             if (raw_key.is_empty() && reading_hira.is_empty()) || surface.is_empty() {
                 continue;
             }
@@ -275,5 +294,11 @@ mod tests {
         let tsv = lex.encode_tsv();
         let decoded = UserLexicon::decode_tsv(&tsv);
         assert_eq!(lex, decoded);
+
+        // Manual 2-column user edits (with optional UTF-8 BOM from Windows Notepad) also parse cleanly!
+        let manual = "\u{FEFF}# manual entries\nよこはま\t横浜\nhalfcut\tHalfcut\n";
+        let manual_lex = UserLexicon::decode_tsv(manual);
+        assert_eq!(manual_lex.lookup_by_reading("よこはま"), vec!["横浜"]);
+        assert_eq!(manual_lex.lookup_by_raw("halfcut"), vec!["Halfcut"]);
     }
 }

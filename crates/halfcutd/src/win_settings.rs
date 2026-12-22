@@ -9,11 +9,13 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use halfcut_ipc::{ForcedInputMode, IpcRequest};
 use halfcutd::RunningDaemon;
@@ -849,7 +851,11 @@ impl SettingsWindowController {
     }
 
     pub fn destroy_if_open(&self) {
-        let hwnd = self.inner.borrow().hwnd;
+        let hwnd = self
+            .inner
+            .try_borrow()
+            .map(|b| b.hwnd)
+            .unwrap_or(ptr::null_mut());
         if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -858,7 +864,11 @@ impl SettingsWindowController {
     }
 
     pub fn open_or_focus(&self, hicon: HICON) {
-        let existing_hwnd = self.inner.borrow().hwnd;
+        let existing_hwnd = self
+            .inner
+            .try_borrow()
+            .map(|b| b.hwnd)
+            .unwrap_or(ptr::null_mut());
         if !existing_hwnd.is_null() && unsafe { IsWindow(existing_hwnd) } != 0 {
             unsafe {
                 if IsIconic(existing_hwnd) != 0 {
@@ -914,8 +924,7 @@ impl SettingsWindowController {
         let pos_y = work.top + ((work.bottom - work.top) - outer_h) / 2;
 
         let palette = active_palette();
-        {
-            let mut inner = self.inner.borrow_mut();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
             inner.dpi = target_dpi;
             inner.palette = palette;
             inner.hovered_action = None;
@@ -947,8 +956,7 @@ impl SettingsWindowController {
         let boxed_rc: Box<Rc<RefCell<SettingsWindowInner>>> = Box::new(Rc::clone(&self.inner));
         let raw_ptr = Box::into_raw(boxed_rc) as isize;
         let actual_dpi = query_window_dpi(hwnd, target_dpi);
-        {
-            let mut inner = self.inner.borrow_mut();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
             inner.hwnd = hwnd;
             inner.dpi = actual_dpi;
         }
@@ -981,202 +989,15 @@ impl SettingsWindowInner {
         }
     }
 
-    fn current_layout(&self) -> SettingsLayout {
-        let mut rc = RECT::default();
-        if !self.hwnd.is_null() {
-            unsafe {
-                let _ = GetClientRect(self.hwnd, &mut rc);
-            }
-        }
-        let cw = (rc.right - rc.left).max(1);
-        let ch = (rc.bottom - rc.top).max(1);
+    fn layout_for_size(&self, cw: i32, ch: i32) -> SettingsLayout {
         SettingsLayout::compute(
-            cw,
-            ch,
+            cw.max(1),
+            ch.max(1),
             self.dpi,
             self.page,
             self.scroll_y,
             self.banner.is_some(),
         )
-    }
-
-    fn set_banner(&mut self, text: impl Into<String>, is_error: bool) {
-        self.banner = Some(InfoBanner {
-            text: text.into(),
-            is_error,
-        });
-        if !self.hwnd.is_null() {
-            unsafe {
-                let _ = SetTimer(
-                    self.hwnd,
-                    TIMER_ID_BANNER_DISMISS,
-                    BANNER_DISMISS_MS,
-                    ptr::null(),
-                );
-            }
-        }
-        self.invalidate();
-    }
-
-    fn invalidate(&self) {
-        if !self.hwnd.is_null() {
-            unsafe {
-                let _ = InvalidateRect(self.hwnd, ptr::null(), 0);
-            }
-        }
-    }
-
-    fn execute_action(&mut self, action: SettingsAction) {
-        match action {
-            SettingsAction::SelectPage(next_page) => {
-                if self.page != next_page {
-                    self.page = next_page;
-                    self.scroll_y = 0;
-                    self.hovered_action = None;
-                    self.invalidate();
-                }
-            }
-            SettingsAction::ToggleLiveConversion => {
-                if let Ok(mut guard) = self.daemon_core.lock() {
-                    let next = !guard.is_live_conversion();
-                    guard.set_live_conversion(next);
-                }
-                (self.tray_cb)(SettingsTrayEvent::RefreshTooltip);
-                self.invalidate();
-            }
-            SettingsAction::ToggleAutoJpEn => {
-                if let Ok(mut guard) = self.daemon_core.lock() {
-                    let next = !guard.is_auto_jpen();
-                    guard.set_auto_jpen(next);
-                }
-                (self.tray_cb)(SettingsTrayEvent::RefreshTooltip);
-                self.invalidate();
-            }
-            SettingsAction::SetForcedMode(mode) => {
-                if let Ok(mut guard) = self.daemon_core.lock() {
-                    guard.set_forced_input_mode(mode);
-                }
-                (self.tray_cb)(SettingsTrayEvent::RefreshTooltip);
-                self.invalidate();
-            }
-            SettingsAction::ResetSession => {
-                if let Ok(mut guard) = self.daemon_core.lock() {
-                    let _ = guard.handle_request(IpcRequest::ResetSession);
-                }
-                (self.tray_cb)(SettingsTrayEvent::RefreshTooltip);
-                self.set_banner(
-                    "変換セッションの入力文脈キャッシュをリセットしました",
-                    false,
-                );
-            }
-            SettingsAction::SaveZbtDelta => {
-                let res = match self.daemon_core.lock() {
-                    Ok(guard) => guard.flush_user_delta(),
-                    Err(poisoned) => poisoned.into_inner().flush_user_delta(),
-                };
-                match res {
-                    Ok(path) => {
-                        self.set_banner(
-                            format!("ZBT 学習データを保存しました ({})", path.display()),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_banner(format!("ZBT 保存エラー: {err}"), true);
-                    }
-                }
-            }
-            SettingsAction::ReloadUserLexicon => {
-                let res = match self.daemon_core.lock() {
-                    Ok(mut guard) => guard.reload_user_lexicon_from_disk(),
-                    Err(poisoned) => poisoned.into_inner().reload_user_lexicon_from_disk(),
-                };
-                match res {
-                    Ok(count) => {
-                        self.set_banner(
-                            format!("ユーザー学習辞書を再読み込みしました（登録 {count} 語）"),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_banner(format!("辞書の再読み込みに失敗しました: {err}"), true);
-                    }
-                }
-            }
-            SettingsAction::OpenDataFolder => {
-                let dir_opt = match self.daemon_core.lock() {
-                    Ok(guard) => guard.user_data_dir(),
-                    Err(poisoned) => poisoned.into_inner().user_data_dir(),
-                };
-                if let Some(dir) = dir_opt {
-                    let _ = std::fs::create_dir_all(&dir);
-                    shell_open_folder(self.hwnd, &dir);
-                } else {
-                    self.set_banner("ユーザーデータフォルダを特定できませんでした", true);
-                }
-            }
-            SettingsAction::OpenUserLexicon => {
-                let lex_res = match self.daemon_core.lock() {
-                    Ok(guard) => guard.ensure_user_lexicon_file(),
-                    Err(poisoned) => poisoned.into_inner().ensure_user_lexicon_file(),
-                };
-                match lex_res {
-                    Ok(path) => {
-                        shell_open_text_file(self.hwnd, &path);
-                        self.set_banner(
-                            "辞書を開きました。編集・保存後は「再読込」を押すと即座に反映されます",
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_banner(err, true);
-                    }
-                }
-            }
-            SettingsAction::ReloadModel => {
-                let res = match self.daemon_core.lock() {
-                    Ok(mut guard) => {
-                        let _ = guard.reload_user_lexicon_from_disk();
-                        guard.reload_default_or_current()
-                    }
-                    Err(poisoned) => {
-                        let mut g = poisoned.into_inner();
-                        let _ = g.reload_user_lexicon_from_disk();
-                        g.reload_default_or_current()
-                    }
-                };
-                (self.tray_cb)(SettingsTrayEvent::RefreshTooltip);
-                match res {
-                    Ok(preset) => {
-                        self.set_banner(
-                            format!("モデルと辞書を再読み込みしました ({preset})"),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_banner(format!("再読み込み失敗: {err}"), true);
-                    }
-                }
-            }
-            SettingsAction::ExitDaemon => {
-                let hwnd = self.hwnd;
-                if !hwnd.is_null() {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                }
-                (self.tray_cb)(SettingsTrayEvent::RequestDaemonExit);
-            }
-            SettingsAction::DismissBanner => {
-                self.banner = None;
-                if !self.hwnd.is_null() {
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_ID_BANNER_DISMISS);
-                    }
-                }
-                self.invalidate();
-            }
-        }
     }
 
     fn ensure_badge_dib(&mut self, size: usize, bg_color: COLORREF) {
@@ -1204,13 +1025,7 @@ impl SettingsWindowInner {
         self.cached_badge_dib = out;
     }
 
-    fn paint(&mut self, target_hdc: HDC) {
-        let mut client_rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut client_rc);
-        }
-        let width = client_rc.right - client_rc.left;
-        let height = client_rc.bottom - client_rc.top;
+    fn paint(&mut self, target_hdc: HDC, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
             return;
         }
@@ -2126,48 +1941,304 @@ fn measure_text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
     (wrc.right - wrc.left).max(0)
 }
 
-fn shell_open_folder(hwnd: HWND, dir: &Path) {
-    let op = to_wide_z("open");
-    let target = to_wide_z(&dir.to_string_lossy());
-    unsafe {
-        let _ = ShellExecuteW(
-            hwnd,
-            op.as_ptr(),
-            target.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        );
+fn client_dimensions(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    if !hwnd.is_null() {
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
     }
+    ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
 }
 
-fn shell_open_text_file(hwnd: HWND, file: &Path) {
-    let op = to_wide_z("open");
-    let target = to_wide_z(&file.to_string_lossy());
-    let rc = unsafe {
-        ShellExecuteW(
-            hwnd,
-            op.as_ptr(),
-            target.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    // SE_ERR_NOASSOC (31) or <= 32 fallback: open `.tsv` directly in Notepad so users never hit an unassociated extension prompt.
-    if rc <= 32 {
-        let notepad = to_wide_z("notepad.exe");
-        let quoted_arg = to_wide_z(&format!("\"{}\"", file.display()));
+/// Launches File Explorer on a detached background thread with a `NULL` parent `HWND` so Windows
+/// Shell never pumps re-entrant Win32 messages onto `halfcutd`'s UI thread.
+fn spawn_open_folder_detached(dir: PathBuf) {
+    let _ = thread::Builder::new()
+        .name("halfcut-open-dir".to_string())
+        .spawn(move || {
+            if Command::new("explorer.exe").arg(&dir).spawn().is_err() {
+                let op = to_wide_z("open");
+                let target = to_wide_z(&dir.to_string_lossy());
+                unsafe {
+                    let _ = ShellExecuteW(
+                        ptr::null_mut(),
+                        op.as_ptr(),
+                        target.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            }
+        });
+}
+
+/// Launches Notepad (or default editor fallback) on a detached background thread so `.tsv`
+/// user lexicon files open immediately without `OpenWith.exe` unassociated-extension prompts
+/// or re-entrant `ShellExecuteW(hwnd, ...)` UI message-pump crashes.
+fn spawn_open_lexicon_detached(file: PathBuf) {
+    let _ = thread::Builder::new()
+        .name("halfcut-open-lexicon".to_string())
+        .spawn(move || {
+            if Command::new("notepad.exe").arg(&file).spawn().is_err() {
+                let op = to_wide_z("open");
+                let target = to_wide_z(&file.to_string_lossy());
+                unsafe {
+                    let _ = ShellExecuteW(
+                        ptr::null_mut(),
+                        op.as_ptr(),
+                        target.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            }
+        });
+}
+
+/// Re-entrancy-safe action dispatcher: mutates in-memory `SettingsWindowInner` fields inside a
+/// short `try_borrow_mut()` block and drops the borrow guard **before** invoking any Win32 APIs,
+/// tray notifications, or external process spawns.
+fn dispatch_action(
+    rc_handle: &Rc<RefCell<SettingsWindowInner>>,
+    hwnd: HWND,
+    action: SettingsAction,
+) {
+    let mut need_invalidate = false;
+    let mut start_banner_timer = false;
+    let mut stop_banner_timer = false;
+    let mut tray_event: Option<(TrayCallbackFn, SettingsTrayEvent)> = None;
+    let mut destroy_window = false;
+    let mut open_folder: Option<PathBuf> = None;
+    let mut open_lexicon: Option<PathBuf> = None;
+
+    {
+        let Ok(mut inner) = rc_handle.try_borrow_mut() else {
+            return;
+        };
+        let put_banner = |inner: &mut SettingsWindowInner,
+                          text: String,
+                          is_error: bool,
+                          start_timer: &mut bool,
+                          inv: &mut bool| {
+            inner.banner = Some(InfoBanner { text, is_error });
+            *start_timer = true;
+            *inv = true;
+        };
+
+        match action {
+            SettingsAction::SelectPage(next_page) => {
+                if inner.page != next_page {
+                    inner.page = next_page;
+                    inner.scroll_y = 0;
+                    inner.hovered_action = None;
+                    need_invalidate = true;
+                }
+            }
+            SettingsAction::ToggleLiveConversion => {
+                if let Ok(mut guard) = inner.daemon_core.lock() {
+                    let next = !guard.is_live_conversion();
+                    guard.set_live_conversion(next);
+                }
+                tray_event = Some((Rc::clone(&inner.tray_cb), SettingsTrayEvent::RefreshTooltip));
+                need_invalidate = true;
+            }
+            SettingsAction::ToggleAutoJpEn => {
+                if let Ok(mut guard) = inner.daemon_core.lock() {
+                    let next = !guard.is_auto_jpen();
+                    guard.set_auto_jpen(next);
+                }
+                tray_event = Some((Rc::clone(&inner.tray_cb), SettingsTrayEvent::RefreshTooltip));
+                need_invalidate = true;
+            }
+            SettingsAction::SetForcedMode(mode) => {
+                if let Ok(mut guard) = inner.daemon_core.lock() {
+                    guard.set_forced_input_mode(mode);
+                }
+                tray_event = Some((Rc::clone(&inner.tray_cb), SettingsTrayEvent::RefreshTooltip));
+                need_invalidate = true;
+            }
+            SettingsAction::ResetSession => {
+                if let Ok(mut guard) = inner.daemon_core.lock() {
+                    let _ = guard.handle_request(IpcRequest::ResetSession);
+                }
+                tray_event = Some((Rc::clone(&inner.tray_cb), SettingsTrayEvent::RefreshTooltip));
+                put_banner(
+                    &mut inner,
+                    "変換セッションの入力文脈キャッシュをリセットしました".to_string(),
+                    false,
+                    &mut start_banner_timer,
+                    &mut need_invalidate,
+                );
+            }
+            SettingsAction::SaveZbtDelta => {
+                let res = match inner.daemon_core.lock() {
+                    Ok(guard) => guard.flush_user_delta(),
+                    Err(poisoned) => poisoned.into_inner().flush_user_delta(),
+                };
+                match res {
+                    Ok(path) => put_banner(
+                        &mut inner,
+                        format!("ZBT 学習データを保存しました ({})", path.display()),
+                        false,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                    Err(err) => put_banner(
+                        &mut inner,
+                        format!("ZBT 保存エラー: {err}"),
+                        true,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                }
+            }
+            SettingsAction::ReloadUserLexicon => {
+                let res = match inner.daemon_core.lock() {
+                    Ok(mut guard) => guard.reload_user_lexicon_from_disk(),
+                    Err(poisoned) => poisoned.into_inner().reload_user_lexicon_from_disk(),
+                };
+                match res {
+                    Ok(count) => put_banner(
+                        &mut inner,
+                        format!("ユーザー学習辞書を再読み込みしました（登録 {count} 語）"),
+                        false,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                    Err(err) => put_banner(
+                        &mut inner,
+                        format!("辞書の再読み込みに失敗しました: {err}"),
+                        true,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                }
+            }
+            SettingsAction::OpenDataFolder => {
+                let dir_opt = match inner.daemon_core.lock() {
+                    Ok(guard) => guard.user_data_dir(),
+                    Err(poisoned) => poisoned.into_inner().user_data_dir(),
+                };
+                if let Some(dir) = dir_opt {
+                    let _ = std::fs::create_dir_all(&dir);
+                    open_folder = Some(dir);
+                } else {
+                    put_banner(
+                        &mut inner,
+                        "ユーザーデータフォルダを特定できませんでした".to_string(),
+                        true,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    );
+                }
+            }
+            SettingsAction::OpenUserLexicon => {
+                let lex_res = match inner.daemon_core.lock() {
+                    Ok(guard) => guard.ensure_user_lexicon_file(),
+                    Err(poisoned) => poisoned.into_inner().ensure_user_lexicon_file(),
+                };
+                match lex_res {
+                    Ok(path) => {
+                        open_lexicon = Some(path);
+                        put_banner(
+                            &mut inner,
+                            "メモ帳で辞書を開きました。保存後に「再読込」を押すと即時反映されます"
+                                .to_string(),
+                            false,
+                            &mut start_banner_timer,
+                            &mut need_invalidate,
+                        );
+                    }
+                    Err(err) => put_banner(
+                        &mut inner,
+                        err,
+                        true,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                }
+            }
+            SettingsAction::ReloadModel => {
+                let res = match inner.daemon_core.lock() {
+                    Ok(mut guard) => {
+                        let _ = guard.reload_user_lexicon_from_disk();
+                        guard.reload_default_or_current()
+                    }
+                    Err(poisoned) => {
+                        let mut g = poisoned.into_inner();
+                        let _ = g.reload_user_lexicon_from_disk();
+                        g.reload_default_or_current()
+                    }
+                };
+                tray_event = Some((Rc::clone(&inner.tray_cb), SettingsTrayEvent::RefreshTooltip));
+                match res {
+                    Ok(preset) => put_banner(
+                        &mut inner,
+                        format!("モデルと辞書を再読み込みしました ({preset})"),
+                        false,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                    Err(err) => put_banner(
+                        &mut inner,
+                        format!("再読み込み失敗: {err}"),
+                        true,
+                        &mut start_banner_timer,
+                        &mut need_invalidate,
+                    ),
+                }
+            }
+            SettingsAction::ExitDaemon => {
+                destroy_window = true;
+                tray_event = Some((
+                    Rc::clone(&inner.tray_cb),
+                    SettingsTrayEvent::RequestDaemonExit,
+                ));
+            }
+            SettingsAction::DismissBanner => {
+                inner.banner = None;
+                stop_banner_timer = true;
+                need_invalidate = true;
+            }
+        }
+    } // <-- `inner` borrow guard dropped here BEFORE any Win32 / tray / process side effects!
+
+    if let Some(dir) = open_folder {
+        spawn_open_folder_detached(dir);
+    }
+    if let Some(file) = open_lexicon {
+        spawn_open_lexicon_detached(file);
+    }
+    if start_banner_timer && !hwnd.is_null() {
         unsafe {
-            let _ = ShellExecuteW(
+            let _ = SetTimer(
                 hwnd,
-                op.as_ptr(),
-                notepad.as_ptr(),
-                quoted_arg.as_ptr(),
+                TIMER_ID_BANNER_DISMISS,
+                BANNER_DISMISS_MS,
                 ptr::null(),
-                SW_SHOWNORMAL,
             );
         }
+    }
+    if stop_banner_timer && !hwnd.is_null() {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_ID_BANNER_DISMISS);
+        }
+    }
+    if need_invalidate && !hwnd.is_null() {
+        unsafe {
+            let _ = InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+    if destroy_window && !hwnd.is_null() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    if let Some((cb, ev)) = tray_event {
+        cb(ev);
     }
 }
 
@@ -2195,7 +2266,7 @@ unsafe extern "system" fn settings_wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_GETMINMAXINFO => {
-            let dpi = rc_handle.borrow().dpi;
+            let dpi = rc_handle.try_borrow().map(|b| b.dpi).unwrap_or(BASE_DPI);
             let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
             let mut min_rc = RECT {
                 left: 0,
@@ -2215,8 +2286,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = ((w_param as u32) & 0xFFFF).clamp(72, 480);
-            {
-                let mut inner = rc_handle.borrow_mut();
+            if let Ok(mut inner) = rc_handle.try_borrow_mut() {
                 inner.dpi = new_dpi;
                 inner.fonts = None;
                 inner.cached_badge_key = None;
@@ -2243,13 +2313,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_SETTINGCHANGE => {
             let next_pal = active_palette();
             let mut changed = false;
+            if let Ok(mut inner) = rc_handle.try_borrow_mut()
+                && inner.palette != next_pal
             {
-                let mut inner = rc_handle.borrow_mut();
-                if inner.palette != next_pal {
-                    inner.palette = next_pal;
-                    inner.cached_badge_key = None;
-                    changed = true;
-                }
+                inner.palette = next_pal;
+                inner.cached_badge_key = None;
+                changed = true;
             }
             if changed {
                 apply_win11_fluent_window_chrome(hwnd, &next_pal);
@@ -2266,6 +2335,7 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_PAINT => {
+            let (cw, ch) = client_dimensions(hwnd);
             let mut ps = PAINTSTRUCT {
                 hdc: ptr::null_mut(),
                 f_erase: 0,
@@ -2275,8 +2345,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 rgb_reserved: [0u8; 32],
             };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            if !hdc.is_null() {
-                rc_handle.borrow_mut().paint(hdc);
+            if !hdc.is_null()
+                && let Ok(mut inner) = rc_handle.try_borrow_mut()
+            {
+                inner.paint(hdc, cw, ch);
             }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
@@ -2286,7 +2358,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_SETCURSOR => {
             let hit_area = (l_param & 0xFFFF) as i16;
             if hit_area == HTCLIENT {
-                let is_interactive = rc_handle.borrow().hovered_action.is_some();
+                let is_interactive = rc_handle
+                    .try_borrow()
+                    .map(|b| b.hovered_action.is_some())
+                    .unwrap_or(false);
                 let cursor_res = if is_interactive {
                     IDC_HAND_RES
                 } else {
@@ -2302,25 +2377,29 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = decode_mouse_xy(l_param);
+            let (cw, ch) = client_dimensions(hwnd);
+            let mut need_track_leave = false;
             let mut need_repaint = false;
-            {
-                let mut inner = rc_handle.borrow_mut();
+            if let Ok(mut inner) = rc_handle.try_borrow_mut() {
                 if !inner.tracking_mouse_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
-                        dw_flags: TME_LEAVE,
-                        hwnd_track: hwnd,
-                        dw_hover_time: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
                     inner.tracking_mouse_leave = true;
+                    need_track_leave = true;
                 }
-                let hit = inner.current_layout().hit_test(x, y);
+                let hit = inner.layout_for_size(cw, ch).hit_test(x, y);
                 if inner.hovered_action != hit {
                     inner.hovered_action = hit;
                     need_repaint = true;
+                }
+            }
+            if need_track_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+                    dw_flags: TME_LEAVE,
+                    hwnd_track: hwnd,
+                    dw_hover_time: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
                 }
             }
             if need_repaint {
@@ -2332,8 +2411,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_MOUSELEAVE => {
             let mut need_repaint = false;
-            {
-                let mut inner = rc_handle.borrow_mut();
+            if let Ok(mut inner) = rc_handle.try_borrow_mut() {
                 inner.tracking_mouse_leave = false;
                 if inner.hovered_action.is_some() {
                     inner.hovered_action = None;
@@ -2349,9 +2427,14 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = decode_mouse_xy(l_param);
-            let hit = rc_handle.borrow().current_layout().hit_test(x, y);
-            rc_handle.borrow_mut().pressed_action = hit;
-            if hit.is_some() {
+            let (cw, ch) = client_dimensions(hwnd);
+            let mut capture = false;
+            if let Ok(mut inner) = rc_handle.try_borrow_mut() {
+                let hit = inner.layout_for_size(cw, ch).hit_test(x, y);
+                inner.pressed_action = hit;
+                capture = hit.is_some();
+            }
+            if capture {
                 unsafe {
                     let _ = SetCapture(hwnd);
                     let _ = InvalidateRect(hwnd, ptr::null(), 0);
@@ -2364,34 +2447,50 @@ unsafe extern "system" fn settings_wnd_proc(
             unsafe {
                 let _ = ReleaseCapture();
             }
-            let activated = {
-                let mut inner = rc_handle.borrow_mut();
-                let hit = inner.current_layout().hit_test(x, y);
+            let (cw, ch) = client_dimensions(hwnd);
+            let mut need_repaint = false;
+            let activated = if let Ok(mut inner) = rc_handle.try_borrow_mut() {
+                let hit = inner.layout_for_size(cw, ch).hit_test(x, y);
                 inner.hovered_action = hit;
                 let pressed = inner.pressed_action.take();
                 if pressed.is_some() && pressed == hit {
                     hit
                 } else {
-                    inner.invalidate();
+                    need_repaint = true;
                     None
                 }
+            } else {
+                None
             };
+            if need_repaint {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
             if let Some(action) = activated {
-                rc_handle.borrow_mut().execute_action(action);
+                dispatch_action(&rc_handle, hwnd, action);
             }
             0
         }
         WM_MOUSEWHEEL => {
             let delta = ((w_param as u32 >> 16) & 0xFFFF) as i16 as i32;
             if delta != 0 {
-                let mut inner = rc_handle.borrow_mut();
-                let step = scale_px(48, inner.dpi);
-                let next_scroll = inner.scroll_y - (delta * step) / WHEEL_DELTA;
-                let max_s = inner.current_layout().max_scroll_y;
-                let clamped = next_scroll.clamp(0, max_s);
-                if clamped != inner.scroll_y {
-                    inner.scroll_y = clamped;
-                    inner.invalidate();
+                let (cw, ch) = client_dimensions(hwnd);
+                let mut changed = false;
+                if let Ok(mut inner) = rc_handle.try_borrow_mut() {
+                    let step = scale_px(48, inner.dpi);
+                    let next_scroll = inner.scroll_y - (delta * step) / WHEEL_DELTA;
+                    let max_s = inner.layout_for_size(cw, ch).max_scroll_y;
+                    let clamped = next_scroll.clamp(0, max_s);
+                    if clamped != inner.scroll_y {
+                        inner.scroll_y = clamped;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                 }
             }
             0
@@ -2402,42 +2501,48 @@ unsafe extern "system" fn settings_wnd_proc(
                 VK_ESCAPE => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
-                VK_F5 => {
-                    rc_handle.borrow().invalidate();
-                }
+                VK_F5 => unsafe {
+                    let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                },
                 VK_UP if ctrl_down => {
-                    let cur = rc_handle.borrow().page.index();
-                    let next = SettingsPage::from_index((cur + 3) % 4);
-                    rc_handle
-                        .borrow_mut()
-                        .execute_action(SettingsAction::SelectPage(next));
+                    if let Ok(b) = rc_handle.try_borrow() {
+                        let next = SettingsPage::from_index((b.page.index() + 3) % 4);
+                        drop(b);
+                        dispatch_action(&rc_handle, hwnd, SettingsAction::SelectPage(next));
+                    }
                 }
                 VK_DOWN if ctrl_down => {
-                    let cur = rc_handle.borrow().page.index();
-                    let next = SettingsPage::from_index((cur + 1) % 4);
-                    rc_handle
-                        .borrow_mut()
-                        .execute_action(SettingsAction::SelectPage(next));
+                    if let Ok(b) = rc_handle.try_borrow() {
+                        let next = SettingsPage::from_index((b.page.index() + 1) % 4);
+                        drop(b);
+                        dispatch_action(&rc_handle, hwnd, SettingsAction::SelectPage(next));
+                    }
                 }
                 0x31..=0x34 if ctrl_down => {
                     let next = SettingsPage::from_index(w_param - 0x31);
-                    rc_handle
-                        .borrow_mut()
-                        .execute_action(SettingsAction::SelectPage(next));
+                    dispatch_action(&rc_handle, hwnd, SettingsAction::SelectPage(next));
                 }
                 VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN => {
-                    let mut inner = rc_handle.borrow_mut();
-                    let delta = match w_param {
-                        VK_PRIOR => -scale_px(180, inner.dpi),
-                        VK_NEXT => scale_px(180, inner.dpi),
-                        VK_UP => -scale_px(40, inner.dpi),
-                        _ => scale_px(40, inner.dpi),
-                    };
-                    let max_s = inner.current_layout().max_scroll_y;
-                    let clamped = (inner.scroll_y + delta).clamp(0, max_s);
-                    if clamped != inner.scroll_y {
-                        inner.scroll_y = clamped;
-                        inner.invalidate();
+                    let (cw, ch) = client_dimensions(hwnd);
+                    let mut changed = false;
+                    if let Ok(mut inner) = rc_handle.try_borrow_mut() {
+                        let delta = match w_param {
+                            VK_PRIOR => -scale_px(180, inner.dpi),
+                            VK_NEXT => scale_px(180, inner.dpi),
+                            VK_UP => -scale_px(40, inner.dpi),
+                            _ => scale_px(40, inner.dpi),
+                        };
+                        let max_s = inner.layout_for_size(cw, ch).max_scroll_y;
+                        let clamped = (inner.scroll_y + delta).clamp(0, max_s);
+                        if clamped != inner.scroll_y {
+                            inner.scroll_y = clamped;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                        }
                     }
                 }
                 _ => {}
@@ -2446,11 +2551,11 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_TIMER => {
             if w_param == TIMER_ID_LIVE_REFRESH {
-                rc_handle.borrow().invalidate();
+                unsafe {
+                    let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                }
             } else if w_param == TIMER_ID_BANNER_DISMISS {
-                rc_handle
-                    .borrow_mut()
-                    .execute_action(SettingsAction::DismissBanner);
+                dispatch_action(&rc_handle, hwnd, SettingsAction::DismissBanner);
             }
             0
         }
@@ -2467,8 +2572,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_ID_BANNER_DISMISS);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            {
-                let mut inner = rc_handle.borrow_mut();
+            if let Ok(mut inner) = rc_handle.try_borrow_mut() {
                 inner.hwnd = ptr::null_mut();
                 inner.hovered_action = None;
                 inner.pressed_action = None;
