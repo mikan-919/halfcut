@@ -54,6 +54,11 @@ enum Command {
     DaemonStop {
         daemon: Option<String>,
     },
+    SelfUpdate {
+        check_only: bool,
+        tag: String,
+        repo: String,
+    },
     Help,
 }
 
@@ -69,6 +74,7 @@ USAGE:
   halfcut daemon-status [--daemon <endpoint>]
   halfcut reload-model  [--daemon <endpoint>] [--model <path.hcpt>]
   halfcut daemon-stop   [--daemon <endpoint>]
+  halfcut self-update   [--check] [--tag <latest|vX.Y.Z>] [--repo mikan-919/halfcut]
 "
 }
 
@@ -96,6 +102,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "reload-model" => parse_reload_model(&args[1..]),
         "daemon-stop" => parse_daemon_only("daemon-stop", &args[1..])
             .map(|daemon| Command::DaemonStop { daemon }),
+        "self-update" | "update" => parse_self_update(&args[1..]),
         other => Err(format!("unknown subcommand: {other}")),
     }
 }
@@ -162,6 +169,43 @@ fn parse_daemon_only(subcmd: &str, args: &[String]) -> Result<Option<String>, St
         i += 1;
     }
     Ok(daemon)
+}
+
+fn parse_self_update(args: &[String]) -> Result<Command, String> {
+    let mut check_only = false;
+    let mut tag = "latest".to_string();
+    let mut repo = "mikan-919/halfcut".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => {
+                check_only = true;
+            }
+            "--tag" => {
+                i += 1;
+                tag = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        "--tag requires a release tag (e.g. latest or v0.1.19)".to_string()
+                    })?
+                    .clone();
+            }
+            "--repo" => {
+                i += 1;
+                repo = args
+                    .get(i)
+                    .ok_or_else(|| "--repo requires an <owner/name> argument".to_string())?
+                    .clone();
+            }
+            other => return Err(format!("unknown self-update flag: {other}")),
+        }
+        i += 1;
+    }
+    Ok(Command::SelfUpdate {
+        check_only,
+        tag,
+        repo,
+    })
 }
 
 fn parse_reload_model(args: &[String]) -> Result<Command, String> {
@@ -564,6 +608,65 @@ fn run_daemon_stop(daemon: Option<&str>) -> Result<(), String> {
     }
 }
 
+fn run_self_update(check_only: bool, tag: &str, repo: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = env::current_exe()
+            && let Some(bin_dir) = exe.parent()
+        {
+            candidates.push(bin_dir.join("update.ps1"));
+            if let Some(root_dir) = bin_dir.parent() {
+                candidates.push(root_dir.join("update.ps1"));
+                candidates.push(
+                    root_dir
+                        .join("packaging")
+                        .join("windows")
+                        .join("update.ps1"),
+                );
+            }
+        }
+        if let Some(pf) = env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("halfcut").join("update.ps1"));
+        }
+        let script = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                "update.ps1 not found under Halfcut installation directory".to_string()
+            })?;
+
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .args(["-FromGitHub", "-Repo", repo, "-Tag", tag]);
+        if check_only {
+            cmd.arg("-CheckOnly");
+        } else {
+            cmd.arg("-SelfElevate");
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to launch powershell.exe update.ps1: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "self-update exited with status {}",
+                status.code().unwrap_or(1)
+            ))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (check_only, tag, repo);
+        Err(
+            "self-update is supported on Windows installations; on Linux rebuild from git or your package manager"
+                .to_string(),
+        )
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let cmd = match parse_args(&raw_args) {
@@ -601,6 +704,11 @@ fn main() -> ExitCode {
             run_reload_model(daemon.as_deref(), model.as_deref()).map(|()| true)
         }
         Command::DaemonStop { daemon } => run_daemon_stop(daemon.as_deref()).map(|()| true),
+        Command::SelfUpdate {
+            check_only,
+            tag,
+            repo,
+        } => run_self_update(check_only, &tag, &repo).map(|()| true),
     };
 
     match res {
@@ -675,6 +783,14 @@ mod tests {
         assert_eq!(
             parse_args(&vec_str(&["daemon-stop"])),
             Ok(Command::DaemonStop { daemon: None })
+        );
+        assert_eq!(
+            parse_args(&vec_str(&["self-update", "--check", "--tag", "v0.1.19"])),
+            Ok(Command::SelfUpdate {
+                check_only: true,
+                tag: "v0.1.19".to_string(),
+                repo: "mikan-919/halfcut".to_string(),
+            })
         );
         assert!(parse_args(&vec_str(&["convert"])).is_err());
         assert!(parse_args(&vec_str(&["unknown"])).is_err());

@@ -7,6 +7,9 @@ param(
     [switch]$FromGitHub,
     [string]$Repo = "mikan-919/halfcut",
     [string]$Tag = "latest",
+    [switch]$CheckOnly,
+    [switch]$ReopenSettings,
+    [switch]$Silent,
     [switch]$SelfElevate
 )
 
@@ -19,6 +22,40 @@ function Test-IsAdmin {
     return $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Get-InstalledHalfcutVersion([string]$Root) {
+    $ManifestPath = Join-Path $Root "manifest.json"
+    if (Test-Path -LiteralPath $ManifestPath) {
+        try {
+            $M = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
+            if ($M.version) { return ([string]$M.version).TrimStart('v', 'V') }
+        } catch {}
+    }
+    $SlotPath = Join-Path $Root "current_slot.txt"
+    if (Test-Path -LiteralPath $SlotPath) {
+        try {
+            $RawSlot = (Get-Content -Raw -LiteralPath $SlotPath).Trim()
+            if ($RawSlot -match '^([0-9]+\.[0-9]+\.[0-9]+)') {
+                return $Matches[1]
+            }
+        } catch {}
+    }
+    return "0.0.0"
+}
+
+function Compare-SemVer([string]$Left, [string]$Right) {
+    $NormL = $Left.Trim().TrimStart('v', 'V').Split('-')[0]
+    $NormR = $Right.Trim().TrimStart('v', 'V').Split('-')[0]
+    $PartsL = @($NormL.Split('.') | ForEach-Object { $n = 0; [void][int]::TryParse($_, [ref]$n); $n })
+    $PartsR = @($NormR.Split('.') | ForEach-Object { $n = 0; [void][int]::TryParse($_, [ref]$n); $n })
+    for ($i = 0; $i -lt 3; $i++) {
+        $vl = if ($i -lt $PartsL.Count) { $PartsL[$i] } else { 0 }
+        $vr = if ($i -lt $PartsR.Count) { $PartsR[$i] } else { 0 }
+        if ($vl -lt $vr) { return -1 }
+        if ($vl -gt $vr) { return 1 }
+    }
+    return 0
+}
+
 # Mode 1: Zero-downtime live .hcpt model hot-reload (no app restarts, no TSF DLL lock issues!)
 if ($ModelOnly) {
     if ([string]::IsNullOrWhiteSpace($ModelPath) -or -not (Test-Path $ModelPath)) {
@@ -29,10 +66,15 @@ if ($ModelOnly) {
 
     $DestModelsDir = Join-Path $InstallRoot "models"
     $TargetModelPath = Join-Path $DestModelsDir $ModelFileName
-    if (Test-IsAdmin) {
-        New-Item -ItemType Directory -Force -Path $DestModelsDir | Out-Null
-        Copy-Item -Force $ResolvedModel $TargetModelPath
-    } else {
+    $CopiedToInstallRoot = $false
+    if (Test-Path -LiteralPath $InstallRoot) {
+        try {
+            New-Item -ItemType Directory -Force -Path $DestModelsDir | Out-Null
+            Copy-Item -Force $ResolvedModel $TargetModelPath
+            $CopiedToInstallRoot = $true
+        } catch {}
+    }
+    if (-not $CopiedToInstallRoot) {
         $UserModelsDir = Join-Path $env:LOCALAPPDATA "halfcut\models"
         New-Item -ItemType Directory -Force -Path $UserModelsDir | Out-Null
         $TargetModelPath = Join-Path $UserModelsDir $ModelFileName
@@ -53,8 +95,8 @@ if ($ModelOnly) {
 }
 
 # Mode 2: Local directory / developer build update
-# Note: Delegate directly to install.ps1 (forwarding -SelfElevate if not admin) so UNC staging
-# for \\wsl.localhost works transparently before elevation!
+# Delegates directly to install.ps1, which automatically uses the Zero-UAC fast-path when
+# halfcut_tsf_loader.dll is registered and $InstallRoot has user Modify ACL!
 if (-not [string]::IsNullOrWhiteSpace($FromDir)) {
     $ResolvedSource = (Resolve-Path $FromDir).ProviderPath
     $InstallerScript = Join-Path $ResolvedSource "install.ps1"
@@ -62,37 +104,22 @@ if (-not [string]::IsNullOrWhiteSpace($FromDir)) {
         $InstallerScript = Join-Path ((Resolve-Path $PSScriptRoot).ProviderPath) "install.ps1"
     }
     Write-Host "[Halfcut] Running lock-free side-by-side update from '$ResolvedSource'..."
-    if (-not (Test-IsAdmin) -and $SelfElevate) {
-        & $InstallerScript -InstallRoot $InstallRoot -SourceDir $ResolvedSource -SelfElevate
-    } else {
-        & $InstallerScript -InstallRoot $InstallRoot -SourceDir $ResolvedSource
+    $ForwardArgs = @{
+        InstallRoot = $InstallRoot
+        SourceDir   = $ResolvedSource
     }
+    if (-not (Test-IsAdmin) -and $SelfElevate) { $ForwardArgs["SelfElevate"] = $true }
+    if ($ReopenSettings) { $ForwardArgs["ReopenSettings"] = $true }
+    if ($Silent) { $ForwardArgs["Silent"] = $true }
+    & $InstallerScript @ForwardArgs
     exit $LASTEXITCODE
 }
 
-# Mode 3: Online update from GitHub Releases (requires elevation for HKLM / Program Files)
-if (-not (Test-IsAdmin)) {
-    if ($SelfElevate) {
-        $SelfPath = (Resolve-Path $PSCommandPath).ProviderPath
-        if ($SelfPath.StartsWith("\\")) {
-            $TempCopy = Join-Path ([IO.Path]::GetTempPath()) ("halfcut-updater-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".ps1")
-            Copy-Item -Force $SelfPath $TempCopy
-            $SelfPath = $TempCopy
-        }
-        $ArgList = @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", "`"$SelfPath`"",
-            "-InstallRoot", "`"$InstallRoot`"",
-            "-Repo", "`"$Repo`"",
-            "-Tag", "`"$Tag`"",
-            "-FromGitHub"
-        )
-        $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait -PassThru
-        exit $ElevatedProc.ExitCode
-    }
-    Write-Error "Administrator privileges are required for full TSF + binary updates. Re-run elevated, pass -SelfElevate, or use -ModelOnly -ModelPath <new.hcpt> for non-admin live model hot-reload."
-    exit 1
+# Mode 3: Online check / update from GitHub Releases
+# Downloads & verifies SHA-256 as the normal non-elevated user first, then invokes install.ps1
+# so updates run with ZERO UAC whenever $InstallRoot already has the user Modify ACL!
+if (-not $FromGitHub -and -not $CheckOnly) {
+    throw "Specify -FromGitHub, -CheckOnly, -FromDir <dir>, or -ModelOnly -ModelPath <file.hcpt>."
 }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -102,9 +129,22 @@ $ApiUrl = if ($Tag -eq "latest") {
     "https://api.github.com/repos/$Repo/releases/tags/$Tag"
 }
 
+$CurrentVer = Get-InstalledHalfcutVersion -Root $InstallRoot
 Write-Host "[Halfcut] Checking GitHub Release ($ApiUrl)..."
 $Headers = @{ "User-Agent" = "Halfcut-Windows-Updater" }
 $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -Method Get
+$RemoteTag = [string]$Release.tag_name
+$RemoteVer = $RemoteTag.TrimStart('v', 'V')
+
+if ($CheckOnly) {
+    $Cmp = Compare-SemVer -Left $CurrentVer -Right $RemoteVer
+    if ($Cmp -lt 0) {
+        Write-Host "[Halfcut] Update available: v$CurrentVer -> v$RemoteVer ($($Release.html_url))"
+    } else {
+        Write-Host "[Halfcut] Up to date: installed v$CurrentVer (latest release: $RemoteTag)"
+    }
+    exit 0
+}
 
 $ZipAsset = $null
 $SumsAsset = $null
@@ -116,7 +156,7 @@ foreach ($Asset in $Release.assets) {
     }
 }
 if (-not $ZipAsset) {
-    throw "Release '$($Release.tag_name)' does not contain halfcut-windows-x86_64.zip."
+    throw "Release '$RemoteTag' does not contain halfcut-windows-x86_64.zip."
 }
 
 $TempDir = Join-Path ([IO.Path]::GetTempPath()) ("halfcut-update-" + [Guid]::NewGuid().ToString("N"))
@@ -147,14 +187,27 @@ try {
     }
 
     $ExtractDir = Join-Path $TempDir "extracted"
-    Expand-Archive -Path $ZipFile -DestinationPath $ExtractDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipFile, $ExtractDir)
 
     $BundledInstall = Join-Path $ExtractDir "install.ps1"
     if (-not (Test-Path $BundledInstall)) {
         $BundledInstall = Join-Path ((Resolve-Path $PSScriptRoot).ProviderPath) "install.ps1"
     }
-    & $BundledInstall -InstallRoot $InstallRoot -SourceDir $ExtractDir
-    Write-Host "[Halfcut] Updated to release $($Release.tag_name) cleanly without reboot."
+
+    $InstallArgs = @{
+        InstallRoot = $InstallRoot
+        SourceDir   = $ExtractDir
+    }
+    if (-not (Test-IsAdmin) -and $SelfElevate) { $InstallArgs["SelfElevate"] = $true }
+    if ($ReopenSettings) { $InstallArgs["ReopenSettings"] = $true }
+    if ($Silent) { $InstallArgs["Silent"] = $true }
+
+    & $BundledInstall @InstallArgs
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    Write-Host "[Halfcut] Updated to release $RemoteTag cleanly without reboot."
 } finally {
     Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
 }

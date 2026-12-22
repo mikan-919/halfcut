@@ -4,7 +4,11 @@ param(
     [string]$SourceDir = $PSScriptRoot,
     [switch]$NoAutoStart,
     [switch]$SelfElevate,
-    [switch]$DeferUserStartup
+    [switch]$DeferUserStartup,
+    [string]$GrantUserSid = "",
+    [switch]$ReopenSettings,
+    [switch]$Silent,
+    [switch]$SkipRuntimeBootstrap
 )
 
 Set-StrictMode -Version Latest
@@ -38,6 +42,197 @@ function Resolve-ModelDir([string]$Base) {
         }
     }
     return $null
+}
+
+function Test-CanZeroUacUpdate([string]$Root) {
+    if ([string]::IsNullOrWhiteSpace($Root) -or -not (Test-Path -LiteralPath $Root)) {
+        return $false
+    }
+    $ExpectedLoader = [IO.Path]::GetFullPath((Join-Path $Root "tsf\halfcut_tsf_loader.dll"))
+    if (-not (Test-Path -LiteralPath $ExpectedLoader)) {
+        return $false
+    }
+
+    $InprocKey = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{7A4C5E10-9B31-4F2D-A862-1148616C6601}\InprocServer32"
+    $TipProfileKey = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\CTF\TIP\{7A4C5E10-9B31-4F2D-A862-1148616C6601}\LanguageProfile\0x00000411\{7A4C5E10-9B31-4F2D-A862-1148616C6602}"
+    if (-not (Test-Path -LiteralPath $InprocKey) -or -not (Test-Path -LiteralPath $TipProfileKey)) {
+        return $false
+    }
+    try {
+        $RegLoader = (Get-Item -LiteralPath $InprocKey).GetValue("")
+        if ([string]::IsNullOrWhiteSpace($RegLoader)) {
+            return $false
+        }
+        if ([IO.Path]::GetFullPath([string]$RegLoader) -ine $ExpectedLoader) {
+            return $false
+        }
+    } catch {
+        return $false
+    }
+
+    $ProbeFile = Join-Path $Root (".halfcut_write_probe_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+        [System.IO.File]::WriteAllText($ProbeFile, "ok", [System.Text.Encoding]::ASCII)
+        Remove-Item -LiteralPath $ProbeFile -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Copy-HalfcutFileLockSafe([string]$Src, [string]$Dst) {
+    $Parent = Split-Path -Parent $Dst
+    $Leaf = Split-Path -Leaf $Dst
+    if (Test-Path -LiteralPath $Parent) {
+        foreach ($Stale in Get-ChildItem -LiteralPath $Parent -Filter ($Leaf + ".old-*") -File -ErrorAction SilentlyContinue) {
+            Remove-Item -LiteralPath $Stale.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (Test-Path -LiteralPath $Dst) {
+        try {
+            $SrcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Src).Hash
+            $DstHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Dst).Hash
+            if ($SrcHash -ieq $DstHash) {
+                return
+            }
+        } catch {}
+    }
+    try {
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    } catch {
+        $Retired = $Dst + ".old-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+        Move-Item -LiteralPath $Dst -Destination $Retired -Force
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    }
+}
+
+function Ensure-HalfcutWindowsAppRuntime([string]$BinDir, [bool]$AllowDownload) {
+    $SettingsExe = Join-Path $BinDir "halfcut_settings.exe"
+    if (-not (Test-Path -LiteralPath $SettingsExe)) {
+        return
+    }
+    $SmokeOk = $false
+    try {
+        $Out = (& $SettingsExe --smoke-test 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0 -and ($Out -like "*HALFCUT_WINUI3_XAML_VERIFIED*" -or $Out -like "*HALFCUT_WINUI3_SMOKE_OK*")) {
+            $SmokeOk = $true
+        }
+    } catch {}
+    if ($SmokeOk -or -not $AllowDownload) {
+        return
+    }
+
+    Write-Host "[Halfcut] Installing Microsoft Windows App Runtime 1.8 (required for WinUI 3 Settings & Input Overlay)..."
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $InstallerPath = Join-Path ([IO.Path]::GetTempPath()) ("WindowsAppRuntimeInstall-1.8-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".exe")
+    try {
+        Invoke-WebRequest -Uri "https://aka.ms/windowsappsdk/1.8/latest/windowsappruntimeinstall-x64.exe" -OutFile $InstallerPath
+        $Proc = Start-Process -FilePath $InstallerPath -ArgumentList @("--quiet") -Wait -PassThru
+        if ($Proc.ExitCode -ne 0) {
+            Write-Warning "[Halfcut] WindowsAppRuntimeInstall-x64.exe exited with code $($Proc.ExitCode)."
+        }
+    } catch {
+        Write-Warning "[Halfcut] Could not auto-install Windows App Runtime 1.8: $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Register-HalfcutDesktopEntries([string]$Root, [string]$AppVersion, [string]$UserSid) {
+    $SettingsExe = Join-Path $Root "bin\halfcut_settings.exe"
+    $IconFile = Join-Path $Root "halfcut.ico"
+    $IconSpec = if (Test-Path -LiteralPath $IconFile) { $IconFile } else { "$SettingsExe,0" }
+
+    # 1. Start Menu shortcut (`Halfcut Settings.lnk` localized as `Halfcut \u306E\u8A2D\u5B9A.lnk`)
+    #    Keep .ps1 files 100% 7-bit ASCII so CP932 Windows PowerShell 5.1 never misparses UTF-8 without BOM.
+    $ShortcutLeaf = [regex]::Unescape('Halfcut \u306E\u8A2D\u5B9A.lnk')
+    $ShortcutDesc = [regex]::Unescape('Halfcut Japanese IME \u306E\u8A2D\u5B9A')
+    if (Test-Path -LiteralPath $SettingsExe) {
+        $CommonStartMenu = Join-Path $env:ProgramData ("Microsoft\Windows\Start Menu\Programs\" + $ShortcutLeaf)
+        $UserStartMenu = if ($env:APPDATA) { Join-Path $env:APPDATA ("Microsoft\Windows\Start Menu\Programs\" + $ShortcutLeaf) } else { $null }
+        $ShortcutTarget = if (Test-IsAdmin) { $CommonStartMenu } elseif (Test-Path -LiteralPath $CommonStartMenu) { $null } else { $UserStartMenu }
+        if ($ShortcutTarget) {
+            try {
+                $Wsh = New-Object -ComObject WScript.Shell
+                $Lnk = $Wsh.CreateShortcut($ShortcutTarget)
+                $Lnk.TargetPath = $SettingsExe
+                $Lnk.WorkingDirectory = $Root
+                $Lnk.Description = $ShortcutDesc
+                $Lnk.IconLocation = $IconSpec
+                $Lnk.Save()
+            } catch {}
+        }
+    }
+
+    # 2. Windows 11 Installed Apps (`Uninstall\Halfcut`)
+    $TotalBytes = 0L
+    try {
+        foreach ($F in Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue) {
+            $TotalBytes += [int64]$F.Length
+        }
+    } catch {}
+    $EstimatedSizeKb = [int][Math]::Max(1L, [Math]::Round($TotalBytes / 1024.0))
+    $InstallDate = (Get-Date).ToString("yyyyMMdd")
+    $UninstallPs1 = Join-Path $Root "uninstall.ps1"
+    $UninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$UninstallPs1`" -InstallRoot `"$Root`" -SelfElevate -Interactive"
+    $QuietUninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$UninstallPs1`" -InstallRoot `"$Root`" -SelfElevate -Silent"
+
+    $WriteUninstallValues = {
+        param([string]$RegPath)
+        if (-not (Test-Path -LiteralPath $RegPath)) {
+            New-Item -Path $RegPath -Force | Out-Null
+        }
+        Set-ItemProperty -LiteralPath $RegPath -Name "DisplayName" -Value "Halfcut Japanese IME"
+        Set-ItemProperty -LiteralPath $RegPath -Name "DisplayVersion" -Value $AppVersion
+        Set-ItemProperty -LiteralPath $RegPath -Name "Publisher" -Value "mikan-919"
+        Set-ItemProperty -LiteralPath $RegPath -Name "DisplayIcon" -Value "$SettingsExe,0"
+        Set-ItemProperty -LiteralPath $RegPath -Name "InstallLocation" -Value $Root
+        Set-ItemProperty -LiteralPath $RegPath -Name "InstallDate" -Value $InstallDate
+        Set-ItemProperty -LiteralPath $RegPath -Name "UninstallString" -Value $UninstallCmd
+        Set-ItemProperty -LiteralPath $RegPath -Name "QuietUninstallString" -Value $QuietUninstallCmd
+        Set-ItemProperty -LiteralPath $RegPath -Name "URLInfoAbout" -Value "https://github.com/mikan-919/halfcut"
+        Set-ItemProperty -LiteralPath $RegPath -Name "NoModify" -Type DWord -Value 1
+        Set-ItemProperty -LiteralPath $RegPath -Name "NoRepair" -Type DWord -Value 1
+        Set-ItemProperty -LiteralPath $RegPath -Name "EstimatedSize" -Type DWord -Value $EstimatedSizeKb
+    }
+
+    $HklmUninstall = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Halfcut"
+    $HkcuUninstall = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Halfcut"
+    $WroteHklm = $false
+    try {
+        & $WriteUninstallValues $HklmUninstall
+        $WroteHklm = $true
+        if ((Test-IsAdmin) -and ($UserSid -match '^S-1-5-21-')) {
+            $SubKeyPath = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Halfcut"
+            $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                $SubKeyPath,
+                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor [System.Security.AccessControl.RegistryRights]::ReadPermissions)
+            if ($RegKey) {
+                try {
+                    $Acl = $RegKey.GetAccessControl()
+                    $Rule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                        (New-Object System.Security.Principal.SecurityIdentifier($UserSid)),
+                        [System.Security.AccessControl.RegistryRights]::FullControl,
+                        [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
+                        [System.Security.AccessControl.PropagationFlags]::None,
+                        [System.Security.AccessControl.AccessControlType]::Allow)
+                    $Acl.SetAccessRule($Rule)
+                    $RegKey.SetAccessControl($Acl)
+                } finally {
+                    $RegKey.Dispose()
+                }
+            }
+        }
+    } catch {}
+
+    if ($WroteHklm) {
+        if (Test-Path -LiteralPath $HkcuUninstall) {
+            Remove-Item -LiteralPath $HkcuUninstall -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        try { & $WriteUninstallValues $HkcuUninstall } catch {}
+    }
 }
 
 function Sync-HalfcutWinUserLanguageList {
@@ -121,7 +316,7 @@ function Repair-HalfcutDirectoryCase([string]$TargetPath) {
     } catch {}
 }
 
-function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
+function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart, [bool]$OpenSettingsAfter) {
     if ($env:LOCALAPPDATA) {
         Repair-HalfcutDirectoryCase -TargetPath (Join-Path $env:LOCALAPPDATA "halfcut")
     }
@@ -171,33 +366,42 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
                 Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/n", "/i:refresh", "`"$RegTargetDll`"") -Wait | Out-Null
             } catch {}
         }
-        $LegacyMonolithicApps = @()
-        $HotLoaderApps = @()
-        foreach ($P in Get-Process -ErrorAction SilentlyContinue) {
-            try {
-                $HasLoader = $false
-                $HasLegacyOld = $false
-                foreach ($Mod in $P.Modules) {
-                    if ($Mod.ModuleName -ieq "halfcut_tsf_loader.dll") {
-                        $HasLoader = $true
-                    } elseif ($Mod.ModuleName -ieq "halfcut_win_tsf.dll" -and $Mod.FileName -notlike "*\$ActiveSlot\*") {
-                        $HasLegacyOld = $true
+        if (-not $Silent) {
+            $LegacyMonolithicApps = @()
+            $HotLoaderApps = @()
+            foreach ($P in Get-Process -ErrorAction SilentlyContinue) {
+                try {
+                    $HasLoader = $false
+                    $HasLegacyOld = $false
+                    foreach ($Mod in $P.Modules) {
+                        if ($Mod.ModuleName -ieq "halfcut_tsf_loader.dll") {
+                            $HasLoader = $true
+                        } elseif ($Mod.ModuleName -ieq "halfcut_win_tsf.dll" -and $Mod.FileName -notlike "*\$ActiveSlot\*") {
+                            $HasLegacyOld = $true
+                        }
                     }
-                }
-                if ($HasLoader) {
-                    $HotLoaderApps += $P.ProcessName
-                } elseif ($HasLegacyOld) {
-                    $LegacyMonolithicApps += $P.ProcessName
-                }
-            } catch {}
+                    if ($HasLoader) {
+                        $HotLoaderApps += $P.ProcessName
+                    } elseif ($HasLegacyOld) {
+                        $LegacyMonolithicApps += $P.ProcessName
+                    }
+                } catch {}
+            }
+            $UniqueLoader = @($HotLoaderApps | Sort-Object -Unique)
+            if ($UniqueLoader.Count -gt 0) {
+                Write-Host "[Halfcut] Hot-reload loader active in: $($UniqueLoader -join ', ') (auto-switches to $ActiveSlot on focus)"
+            }
+            $UniqueLegacy = @($LegacyMonolithicApps | Where-Object { $_ -notin @("explorer", "SearchHost") } | Sort-Object -Unique)
+            if ($UniqueLegacy.Count -gt 0) {
+                Write-Host "[Halfcut] One-time restart needed for apps still holding pre-0.1.10 monolithic TSF DLL: $($UniqueLegacy -join ', ')"
+            }
         }
-        $UniqueLoader = @($HotLoaderApps | Sort-Object -Unique)
-        if ($UniqueLoader.Count -gt 0) {
-            Write-Host "[Halfcut] Hot-reload loader active in: $($UniqueLoader -join ', ') (auto-switches to $ActiveSlot on focus)"
-        }
-        $UniqueLegacy = @($LegacyMonolithicApps | Where-Object { $_ -notin @("explorer", "SearchHost") } | Sort-Object -Unique)
-        if ($UniqueLegacy.Count -gt 0) {
-            Write-Host "[Halfcut] One-time restart needed for apps still holding pre-0.1.10 monolithic TSF DLL: $($UniqueLegacy -join ', ')"
+    }
+
+    if ($OpenSettingsAfter) {
+        $SettingsExe = Join-Path $Root "bin\halfcut_settings.exe"
+        if (Test-Path -LiteralPath $SettingsExe) {
+            Start-Process -FilePath $SettingsExe -WorkingDirectory $Root | Out-Null
         }
     }
 
@@ -205,9 +409,12 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart) {
 }
 
 $ResolvedSourceDir = (Resolve-Path $SourceDir).ProviderPath
+$IsAdminNow = Test-IsAdmin
+$ZeroUacFastPath = (-not $IsAdminNow) -and (Test-CanZeroUacUpdate -Root $InstallRoot)
 
-if (-not (Test-IsAdmin)) {
+if (-not $IsAdminNow -and -not $ZeroUacFastPath) {
     if ($SelfElevate) {
+        $CallerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $SelfPath = (Resolve-Path $PSCommandPath).ProviderPath
         $TempStage = $null
         try {
@@ -245,8 +452,11 @@ if (-not (Test-IsAdmin)) {
                     }
                 }
                 $ScriptDir = (Resolve-Path $PSScriptRoot).ProviderPath
-                foreach ($S in @("install.ps1", "update.ps1", "uninstall.ps1")) {
+                foreach ($S in @("install.ps1", "update.ps1", "uninstall.ps1", "get-halfcut.ps1", "install.cmd", "update.cmd", "uninstall.cmd", "halfcut.ico")) {
                     $SP = Join-Path $ScriptDir $S
+                    if (-not (Test-Path $SP)) {
+                        $SP = Join-Path $ResolvedSourceDir $S
+                    }
                     if (Test-Path $SP) {
                         Copy-Item -Force $SP (Join-Path $TempStage $S)
                     }
@@ -265,15 +475,23 @@ if (-not (Test-IsAdmin)) {
                 "-File", "`"$SelfPath`"",
                 "-InstallRoot", "`"$InstallRoot`"",
                 "-SourceDir", "`"$ResolvedSourceDir`"",
+                "-GrantUserSid", "`"$CallerSid`"",
                 "-DeferUserStartup"
             )
             if ($NoAutoStart) {
                 $ArgList += "-NoAutoStart"
             }
-            $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $ArgList -Wait -PassThru
+            if ($Silent) {
+                $ArgList += "-Silent"
+            }
+            if ($SkipRuntimeBootstrap) {
+                $ArgList += "-SkipRuntimeBootstrap"
+            }
+            $WinStyle = if ($Silent) { "Hidden" } else { "Normal" }
+            $ElevatedProc = Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle $WinStyle -ArgumentList $ArgList -Wait -PassThru
             if ($ElevatedProc.ExitCode -eq 0) {
                 Write-Host "[Halfcut] Installed Halfcut Japanese IME under $InstallRoot"
-                Start-HalfcutUserSession -Root $InstallRoot -ConfigureAutoStart (-not $NoAutoStart)
+                Start-HalfcutUserSession -Root $InstallRoot -ConfigureAutoStart (-not $NoAutoStart) -OpenSettingsAfter ([bool]$ReopenSettings)
             }
             exit $ElevatedProc.ExitCode
         } finally {
@@ -282,14 +500,18 @@ if (-not (Test-IsAdmin)) {
             }
         }
     }
-    Write-Error "Administrator privileges are required to register Halfcut TSF under HKLM and Program Files. Re-run in an elevated PowerShell or pass -SelfElevate."
+    Write-Error "Administrator privileges are required for initial Halfcut TSF registration under HKLM and Program Files. Re-run in an elevated PowerShell or pass -SelfElevate."
     exit 1
+}
+
+if ($ZeroUacFastPath) {
+    Write-Host "[Halfcut] Zero-UAC fast-path update active (permanent TSF loader registered & $InstallRoot writable)."
 }
 
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.18"
+$Version = "0.1.19"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -330,51 +552,49 @@ if ($env:LOCALAPPDATA) {
     Repair-HalfcutDirectoryCase -TargetPath (Join-Path $env:LOCALAPPDATA "halfcut")
 }
 
-# 2. Deploy executables, models, and side-by-side immutable TSF DLL slot.
+# 2. Deploy executables, models, and side-by-side immutable TSF DLL slot (lock-safe for self-update).
 New-Item -ItemType Directory -Force -Path $DestBin | Out-Null
 New-Item -ItemType Directory -Force -Path $DestModels | Out-Null
 New-Item -ItemType Directory -Force -Path $DestSlotDir | Out-Null
 
-Copy-Item -Force (Join-Path $BinSrc "halfcutd.exe") (Join-Path $DestBin "halfcutd.exe")
-Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.exe")
+Copy-HalfcutFileLockSafe -Src (Join-Path $BinSrc "halfcutd.exe") -Dst (Join-Path $DestBin "halfcutd.exe")
+Copy-HalfcutFileLockSafe -Src (Join-Path $BinSrc "halfcut.exe") -Dst (Join-Path $DestBin "halfcut.exe")
 foreach ($WinUiAsset in @("halfcut_settings.exe", "halfcut_ui_host.exe", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "resources.pri")) {
     $AssetSrc = Join-Path $BinSrc $WinUiAsset
     if (Test-Path $AssetSrc) {
-        Copy-Item -Force $AssetSrc (Join-Path $DestBin $WinUiAsset)
+        Copy-HalfcutFileLockSafe -Src $AssetSrc -Dst (Join-Path $DestBin $WinUiAsset)
     }
 }
-Copy-Item -Force $DllSrc $DestDll
+Copy-HalfcutFileLockSafe -Src $DllSrc -Dst $DestDll
 
 $LoaderSrc = Join-Path $BinSrc "halfcut_tsf_loader.dll"
 $DestLoaderDll = Join-Path $DestTsfRoot "halfcut_tsf_loader.dll"
 $RegTargetDll = $DestDll
 if (Test-Path $LoaderSrc) {
-    $NeedLoaderCopy = $true
-    if (Test-Path $DestLoaderDll) {
-        $SrcLoaderHash = (Get-FileHash -Algorithm SHA256 -Path $LoaderSrc).Hash
-        $DstLoaderHash = (Get-FileHash -Algorithm SHA256 -Path $DestLoaderDll).Hash
-        if ($SrcLoaderHash -ieq $DstLoaderHash) {
-            $NeedLoaderCopy = $false
-        }
-    }
-    if ($NeedLoaderCopy) {
-        try {
-            Copy-Item -Force $LoaderSrc $DestLoaderDll
-        } catch {
-            # NTFS permits renaming an in-use mapped DLL so the updated shim can be placed immediately.
-            $RetiredLoader = Join-Path $DestTsfRoot ("halfcut_tsf_loader.old-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".dll")
-            Move-Item -Force $DestLoaderDll $RetiredLoader
-            Copy-Item -Force $LoaderSrc $DestLoaderDll
-        }
-    }
+    Copy-HalfcutFileLockSafe -Src $LoaderSrc -Dst $DestLoaderDll
     $RegTargetDll = $DestLoaderDll
 }
 
 $ScriptRootPath = (Resolve-Path $PSScriptRoot).ProviderPath
-foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1", "install.cmd", "update.cmd", "uninstall.cmd")) {
-    $HSrc = Join-Path $ScriptRootPath $Helper
+foreach ($Helper in @("install.ps1", "update.ps1", "uninstall.ps1", "get-halfcut.ps1", "install.cmd", "update.cmd", "uninstall.cmd", "halfcut.ico")) {
+    $HSrc = Join-Path $ResolvedSourceDir $Helper
+    if (-not (Test-Path $HSrc)) {
+        $HSrc = Join-Path $ScriptRootPath $Helper
+    }
+    if (-not (Test-Path $HSrc) -and $Helper -eq "halfcut.ico") {
+        $HSrc = Join-Path $ScriptRootPath "winui3-settings\halfcut.ico"
+    }
     if (Test-Path $HSrc) {
-        Copy-Item -Force $HSrc (Join-Path $InstallRoot $Helper)
+        $HDst = Join-Path $InstallRoot $Helper
+        if ($HSrc -ine $HDst) {
+            Copy-Item -Force $HSrc $HDst
+        }
+    }
+}
+if (Test-Path $ManifestFile) {
+    $ManifestDst = Join-Path $InstallRoot "manifest.json"
+    if ($ManifestFile -ine $ManifestDst) {
+        Copy-Item -Force $ManifestFile $ManifestDst
     }
 }
 
@@ -383,27 +603,52 @@ if ($ModelSrc) {
         $_.Extension -in @(".hcpt", ".hcdict") -or $_.Name -eq "MOZC_DICT_LICENSE.txt"
     })
     foreach ($H in $Assets) {
-        Copy-Item -Force $H.FullName (Join-Path $DestModels $H.Name)
+        Copy-HalfcutFileLockSafe -Src $H.FullName -Dst (Join-Path $DestModels $H.Name)
     }
 }
 
 $SlotId | Set-Content -Encoding ASCII (Join-Path $InstallRoot "current_slot.txt")
 
-# 3. Grant Read & Execute ACLs to AppContainer well-known SIDs so UWP / Edge / Windows Terminal / WinUI3
-#    can load halfcut_win_tsf.dll across all localized (including Japanese) Windows 10/11 editions.
-& icacls.exe $InstallRoot /grant "*S-1-15-2-1:(OI)(CI)(RX)" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /Q | Out-Null
+# 3. Ensure Windows App Runtime 1.8 is present so WinUI 3 Settings & Input Overlay launch cleanly on fresh PCs.
+Ensure-HalfcutWindowsAppRuntime -BinDir $DestBin -AllowDownload (-not $SkipRuntimeBootstrap)
 
-# 4. Register the permanent Halfcut TSF proxy loader (`halfcut_tsf_loader.dll`) in-place without
-#    unregistering Halfcut's permanent CLSID (preserving Windows 10/11 WinUserLanguageList and
-#    sweeping any transient 0.1.7..0.1.9 CLSIDs cleanly).
-$RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$RegTargetDll`"") -Wait -PassThru
-if ($RegProc.ExitCode -ne 0) {
-    throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $RegTargetDll"
+# 4. When elevated (first install or migration), grant AppContainer Read+Execute ACLs AND grant the desktop
+#    user Modify ACL on $InstallRoot so all subsequent updates execute with ZERO UAC prompts.
+$EffectiveUserSid = if ($GrantUserSid -match '^S-1-5-21-') {
+    $GrantUserSid
+} else {
+    $CurrentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($CurrentSid -match '^S-1-5-21-') { $CurrentSid } else { "" }
 }
 
-# 5. Opportunistically clean up unlocked older tsf\* slots and retired loader backups.
-foreach ($OldLoader in Get-ChildItem -Path $DestTsfRoot -Filter "halfcut_tsf_loader.old-*.dll" -File -ErrorAction SilentlyContinue) {
+if ($IsAdminNow) {
+    $IcaclsArgs = @(
+        $InstallRoot,
+        "/grant", "*S-1-15-2-1:(OI)(CI)(RX)",
+        "/grant", "*S-1-15-2-2:(OI)(CI)(RX)"
+    )
+    if (-not [string]::IsNullOrWhiteSpace($EffectiveUserSid)) {
+        $IcaclsArgs += @("/grant", "*${EffectiveUserSid}:(OI)(CI)(M)")
+    }
+    $IcaclsArgs += @("/T", "/Q")
+    & icacls.exe @IcaclsArgs | Out-Null
+
+    # Register permanent Halfcut TSF proxy loader (`halfcut_tsf_loader.dll`) in HKLM.
+    $RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$RegTargetDll`"") -Wait -PassThru
+    if ($RegProc.ExitCode -ne 0) {
+        throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $RegTargetDll"
+    }
+}
+
+# 5. Register/update Start Menu shortcut and Windows 11 Installed Apps entry.
+Register-HalfcutDesktopEntries -Root $InstallRoot -AppVersion $Version -UserSid $EffectiveUserSid
+
+# 6. Opportunistically clean up unlocked older tsf\* slots and retired binary backups.
+foreach ($OldLoader in Get-ChildItem -Path $DestTsfRoot -Filter "*.old-*" -File -ErrorAction SilentlyContinue) {
     Remove-Item -Force $OldLoader.FullName -ErrorAction SilentlyContinue
+}
+foreach ($OldBin in Get-ChildItem -Path $DestBin -Filter "*.old-*" -File -ErrorAction SilentlyContinue) {
+    Remove-Item -Force $OldBin.FullName -ErrorAction SilentlyContinue
 }
 foreach ($Dir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction SilentlyContinue) {
     if ($Dir.Name -ne $SlotId) {
@@ -411,10 +656,8 @@ foreach ($Dir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction Silent
     }
 }
 
-# 6. Configure user logon auto-start and launch halfcutd.exe in the Windows System Tray
-#    (deferred to the outer non-elevated caller when -SelfElevate was used so HKCU and
-#    process integrity belong to the normal desktop session).
+# 7. Configure user logon auto-start and launch halfcutd.exe in the Windows System Tray.
 Write-Host "[Halfcut] Installed Halfcut Japanese IME (slot: $SlotId) under $InstallRoot"
 if (-not $DeferUserStartup) {
-    Start-HalfcutUserSession -Root $InstallRoot -ConfigureAutoStart (-not $NoAutoStart)
+    Start-HalfcutUserSession -Root $InstallRoot -ConfigureAutoStart (-not $NoAutoStart) -OpenSettingsAfter ([bool]$ReopenSettings)
 }

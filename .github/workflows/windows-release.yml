@@ -28,27 +28,48 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Ensure Windows App Runtime 1.8 for WinUI 3 smoke tests
+        shell: pwsh
+        run: |
+          $Installer = Join-Path $env:RUNNER_TEMP "WindowsAppRuntimeInstall-1.8-x64.exe"
+          Invoke-WebRequest -Uri "https://aka.ms/windowsappsdk/1.8/latest/windowsappruntimeinstall-x64.exe" -OutFile $Installer
+          Start-Process -FilePath $Installer -ArgumentList @("--quiet") -Wait | Out-Null
+
+      - name: Fetch optional release model assets (if HALFCUT_MODELS_ARCHIVE_URL is configured)
+        if: env.HALFCUT_MODELS_ARCHIVE_URL != ''
+        env:
+          HALFCUT_MODELS_ARCHIVE_URL: ${{ vars.HALFCUT_MODELS_ARCHIVE_URL }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path models | Out-Null
+          $Archive = Join-Path $env:RUNNER_TEMP "halfcut-models.zip"
+          Invoke-WebRequest -Uri $env:HALFCUT_MODELS_ARCHIVE_URL -OutFile $Archive
+          Expand-Archive -Path $Archive -DestinationPath models -Force
+
       - name: Run workspace & datagen unit tests
         run: |
           cargo test --workspace
           cargo test --manifest-path tools/halfcut-datagen/Cargo.toml
 
-      - name: Build & package Windows TSF IME bundle
+      - name: Build & package Windows TSF IME bundle + single-file Setup EXE
         shell: pwsh
         run: |
           ./packaging/windows/build-package.ps1 -Target x86_64-pc-windows-msvc -OutDir dist
 
-      - name: Verify packaged halfcut.exe gates V1..V5
+      - name: Verify packaged halfcut.exe gates V1..V5 & Setup EXE SHA-256 trailer
         shell: pwsh
         run: |
           ./dist/halfcut-windows-x86_64/bin/halfcut.exe verify
+          ./dist/halfcut-setup-x86_64.exe --verify-payload
 
-      - name: Upload Windows IME zip artifact
+      - name: Upload Windows IME release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: halfcut-windows-x86_64
           path: |
+            dist/halfcut-setup-x86_64.exe
             dist/halfcut-windows-x86_64.zip
+            dist/get-halfcut.ps1
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release assets on version tag
@@ -58,9 +79,15 @@ jobs:
         shell: pwsh
         run: |
           $Tag = "${{ github.ref_name }}"
+          $Assets = @(
+            "dist/halfcut-setup-x86_64.exe",
+            "dist/halfcut-windows-x86_64.zip",
+            "dist/get-halfcut.ps1",
+            "dist/SHA256SUMS.txt"
+          )
           gh release view $Tag 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $Tag dist/halfcut-windows-x86_64.zip dist/SHA256SUMS.txt --title "Halfcut $Tag" --generate-notes
+            gh release create $Tag @Assets --title "Halfcut $Tag" --generate-notes
           } else {
-            gh release upload $Tag dist/halfcut-windows-x86_64.zip dist/SHA256SUMS.txt --clobber
+            gh release upload $Tag @Assets --clobber
           }

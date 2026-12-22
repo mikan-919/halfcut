@@ -2,6 +2,7 @@
 /target/
 /tools/halfcut-datagen/target/
 /dist/
+/packaging/windows/**/halfcut.ico
 
 # Bazel artifacts
 /bazel-*

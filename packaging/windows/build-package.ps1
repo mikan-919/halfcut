@@ -3,6 +3,8 @@ param(
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$OutDir = "dist",
     [string]$ModelDir = "models",
+    [switch]$IncludeBf16Model,
+    [switch]$SkipSetupExe,
     [switch]$SkipBuild
 )
 
@@ -33,10 +35,19 @@ try {
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.18"
+    $Version = "0.1.19"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     }
+
+    $GenIcoScript = Join-Path $PSScriptRoot "gen-halfcut-ico.ps1"
+    $SharedIco = Join-Path $PSScriptRoot "halfcut.ico"
+    & $GenIcoScript -OutPaths @(
+        $SharedIco,
+        (Join-Path $PSScriptRoot "winui3-settings\halfcut.ico"),
+        (Join-Path $PSScriptRoot "winui3-ui-host\halfcut.ico"),
+        (Join-Path $PSScriptRoot "setup-stub\halfcut.ico")
+    )
 
     if (-not $SkipBuild) {
         $WinUiBuildScript = Join-Path $PSScriptRoot "build-winui3-settings.ps1"
@@ -106,8 +117,15 @@ try {
         Join-Path $RepoRoot $ModelDir
     }
     if (Test-Path $ModelRoot) {
-        $ModelAssets = @(Get-ChildItem -Path $ModelRoot -File -ErrorAction SilentlyContinue | Where-Object {
+        $AllModelFiles = @(Get-ChildItem -Path $ModelRoot -File -ErrorAction SilentlyContinue | Where-Object {
             $_.Extension -in @(".hcpt", ".hcdict") -or $_.Name -eq "MOZC_DICT_LICENSE.txt"
+        })
+        $HasInt8Model = @($AllModelFiles | Where-Object { $_.Name -like "*_i8.hcpt" }).Count -gt 0
+        $ModelAssets = @($AllModelFiles | Where-Object {
+            if (-not $IncludeBf16Model -and $HasInt8Model -and $_.Name -like "*_bf16.hcpt") {
+                return $false
+            }
+            return $true
         })
         foreach ($M in $ModelAssets) {
             Copy-Item -Force $M.FullName (Join-Path $StageModels $M.Name)
@@ -117,7 +135,16 @@ try {
         }
     }
 
-    foreach ($ScriptName in @("install.ps1", "update.ps1", "uninstall.ps1", "install.cmd", "update.cmd", "uninstall.cmd")) {
+    foreach ($ScriptName in @(
+        "install.ps1",
+        "update.ps1",
+        "uninstall.ps1",
+        "get-halfcut.ps1",
+        "install.cmd",
+        "update.cmd",
+        "uninstall.cmd",
+        "halfcut.ico"
+    )) {
         $Sp = Join-Path $PSScriptRoot $ScriptName
         if (Test-Path $Sp) {
             Copy-Item -Force $Sp (Join-Path $StageDir $ScriptName)
@@ -155,13 +182,33 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory($StageDirNorm, $ZipPath)
 
-    $ZipHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
-    $SumsPath = Join-Path $OutRootNorm "SHA256SUMS.txt"
-    "$ZipHash  halfcut-windows-x86_64.zip" | Set-Content -Encoding ASCII $SumsPath
+    $DistBootstrap = Join-Path $OutRootNorm "get-halfcut.ps1"
+    Copy-Item -Force (Join-Path $PSScriptRoot "get-halfcut.ps1") $DistBootstrap
 
-    Write-Host "[Halfcut] Staged  : $StageDirNorm"
-    Write-Host "[Halfcut] Packaged: $ZipPath"
-    Write-Host "[Halfcut] SHA256  : $ZipHash"
+    $ZipHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+    $BootstrapHash = (Get-FileHash -Algorithm SHA256 -Path $DistBootstrap).Hash.ToLowerInvariant()
+    $SumLines = New-Object System.Collections.Generic.List[string]
+
+    $SetupExePath = Join-Path $OutRootNorm "halfcut-setup-x86_64.exe"
+    if (-not $SkipSetupExe) {
+        $BuildSetupScript = Join-Path $PSScriptRoot "build-setup-exe.ps1"
+        & $BuildSetupScript -ZipPath $ZipPath -OutExe $SetupExePath -Version $Version
+        $SetupHash = (Get-FileHash -Algorithm SHA256 -Path $SetupExePath).Hash.ToLowerInvariant()
+        $SumLines.Add("$SetupHash  halfcut-setup-x86_64.exe")
+    }
+
+    $SumLines.Add("$ZipHash  halfcut-windows-x86_64.zip")
+    $SumLines.Add("$BootstrapHash  get-halfcut.ps1")
+
+    $SumsPath = Join-Path $OutRootNorm "SHA256SUMS.txt"
+    [System.IO.File]::WriteAllLines($SumsPath, $SumLines.ToArray(), [System.Text.Encoding]::ASCII)
+
+    Write-Host "[Halfcut] Staged   : $StageDirNorm"
+    Write-Host "[Halfcut] ZIP      : $ZipPath ($ZipHash)"
+    if (-not $SkipSetupExe -and (Test-Path $SetupExePath)) {
+        Write-Host "[Halfcut] SetupEXE : $SetupExePath"
+    }
+    Write-Host "[Halfcut] Sums     : $SumsPath"
 } finally {
     Pop-Location
 }

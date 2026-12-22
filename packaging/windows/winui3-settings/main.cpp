@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <MddBootstrap.h>
@@ -83,6 +84,155 @@ std::string WideToUtf8(std::wstring_view ws) {
     std::string out(static_cast<size_t>(needed), '\0');
     WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
     return out;
+}
+
+struct SemVer {
+    int major = 0;
+    int minor = 0;
+    int patch = 0;
+
+    bool operator<(SemVer const& o) const {
+        if (major != o.major) return major < o.major;
+        if (minor != o.minor) return minor < o.minor;
+        return patch < o.patch;
+    }
+};
+
+SemVer ParseSemVer(std::string s) {
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(s.begin());
+    SemVer v{};
+    sscanf_s(s.c_str(), "%d.%d.%d", &v.major, &v.minor, &v.patch);
+    return v;
+}
+
+struct UpdateCheckOutcome {
+    bool ok = false;
+    bool noReleasesYet = false;
+    std::string latestTag;
+    std::string errorMsg;
+};
+
+UpdateCheckOutcome QueryGitHubLatestReleaseTag() {
+    UpdateCheckOutcome out;
+    HINTERNET hSession = WinHttpOpen(
+        L"Halfcut-WinUI3-Settings/0.1.19",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (!hSession) {
+        out.errorMsg = "WinHTTP セッションの初期化に失敗しました";
+        return out;
+    }
+    WinHttpSetTimeouts(hSession, 4000, 4000, 6000, 6000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        out.errorMsg = "api.github.com への接続に失敗しました";
+        return out;
+    }
+
+    HINTERNET hReq = WinHttpOpenRequest(
+        hConnect,
+        L"GET",
+        L"/repos/mikan-919/halfcut/releases/latest",
+        nullptr,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        WINHTTP_FLAG_SECURE);
+    if (!hReq) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        out.errorMsg = "HTTPS リクエストの作成に失敗しました";
+        return out;
+    }
+
+    LPCWSTR hdrs = L"Accept: application/vnd.github+json\r\n";
+    BOOL sent = WinHttpSendRequest(hReq, hdrs, static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        out.errorMsg = "GitHub Releases への通信に失敗しました（ネットワークを確認してください）";
+        return out;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(
+        hReq,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        &statusCode,
+        &statusSize,
+        WINHTTP_NO_HEADER_INDEX);
+
+    if (statusCode == 404) {
+        out.ok = true;
+        out.noReleasesYet = true;
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return out;
+    }
+    if (statusCode != 200) {
+        out.errorMsg = "GitHub API がステータス " + std::to_string(statusCode) + " を返しました";
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return out;
+    }
+
+    std::string body;
+    DWORD avail = 0;
+    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+        if (body.size() + avail > 512 * 1024) break;
+        size_t oldSz = body.size();
+        body.resize(oldSz + avail);
+        DWORD read = 0;
+        if (!WinHttpReadData(hReq, body.data() + oldSz, avail, &read)) break;
+        body.resize(oldSz + read);
+    }
+
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    auto keyPos = body.find("\"tag_name\"");
+    if (keyPos == std::string::npos) {
+        out.errorMsg = "リリース情報の解析に失敗しました";
+        return out;
+    }
+    auto colonPos = body.find(':', keyPos + 10);
+    auto q1 = (colonPos != std::string::npos) ? body.find('"', colonPos + 1) : std::string::npos;
+    auto q2 = (q1 != std::string::npos) ? body.find('"', q1 + 1) : std::string::npos;
+    if (q1 == std::string::npos || q2 == std::string::npos || q2 <= q1 + 1) {
+        out.errorMsg = "リリースタグが見つかりませんでした";
+        return out;
+    }
+    out.ok = true;
+    out.latestTag = body.substr(q1 + 1, q2 - q1 - 1);
+    return out;
+}
+
+fs::path ResolveHalfcutUpdateScriptPath() {
+    wchar_t exeBuf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
+    if (n > 0 && n < std::size(exeBuf)) {
+        fs::path exeDir = fs::path(exeBuf).parent_path();
+        std::error_code ec;
+        if (fs::exists(exeDir / L"update.ps1", ec)) return exeDir / L"update.ps1";
+        if (exeDir.has_parent_path() && fs::exists(exeDir.parent_path() / L"update.ps1", ec)) {
+            return exeDir.parent_path() / L"update.ps1";
+        }
+    }
+    wchar_t pfBuf[MAX_PATH * 2]{};
+    DWORD pn = GetEnvironmentVariableW(L"ProgramFiles", pfBuf, static_cast<DWORD>(std::size(pfBuf)));
+    if (pn > 0 && pn < std::size(pfBuf)) {
+        return fs::path(pfBuf) / L"halfcut" / L"update.ps1";
+    }
+    return L"C:\\Program Files\\halfcut\\update.ps1";
 }
 
 fs::path ResolveUserDataDir() {
@@ -500,8 +650,13 @@ struct HalfcutSettingsApp : ApplicationT<HalfcutSettingsApp, IXamlMetadataProvid
     TextBlock m_sysModelPath{ nullptr };
     TextBlock m_sysMemory{ nullptr };
     TextBlock m_sysEndpoint{ nullptr };
+    TextBlock m_updateStatusText{ nullptr };
+    Button m_checkUpdateBtn{ nullptr };
+    Button m_applyUpdateBtn{ nullptr };
     Button m_reloadModelBtn{ nullptr };
     Button m_exitDaemonBtn{ nullptr };
+    std::string m_currentVersion{ "0.1.19" };
+    std::string m_pendingUpdateTag;
 
     IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type) {
         return m_provider.GetXamlType(type);
@@ -573,6 +728,9 @@ struct HalfcutSettingsApp : ApplicationT<HalfcutSettingsApp, IXamlMetadataProvid
         m_metricCommitted.Text(std::to_wstring(snap.committed_clauses));
         m_metricZbt.Text(std::to_wstring(snap.zbt_updates));
 
+        if (!snap.version.empty()) {
+            m_currentVersion = snap.version;
+        }
         m_sysVersion.Text(L"v" + Utf8ToWide(snap.version));
         m_sysPreset.Text(Utf8ToWide(snap.preset) + L" (step " + std::to_wstring(snap.step) + L")");
         m_sysModelPath.Text(Utf8ToWide(snap.model_path));
@@ -885,6 +1043,78 @@ struct HalfcutSettingsApp : ApplicationT<HalfcutSettingsApp, IXamlMetadataProvid
             }).detach();
         });
 
+        m_checkUpdateBtn.Click([this](IInspectable const&, RoutedEventArgs const&) {
+            m_checkUpdateBtn.IsEnabled(false);
+            m_updateStatusText.Text(L"GitHub Releases に問い合わせています...");
+            std::string curVer = m_currentVersion;
+            auto disp = m_dispatcher;
+            std::thread([this, disp, curVer]() {
+                auto res = QueryGitHubLatestReleaseTag();
+                disp.TryEnqueue([this, res, curVer]() {
+                    m_checkUpdateBtn.IsEnabled(true);
+                    if (!res.ok) {
+                        m_updateStatusText.Text(Utf8ToWide(res.errorMsg));
+                        ShowBanner(Utf8ToWide(res.errorMsg), true);
+                        return;
+                    }
+                    if (res.noReleasesYet) {
+                        m_applyUpdateBtn.Visibility(Visibility::Collapsed);
+                        std::wstring msg = L"公開リリースはまだありません（現在のバージョン: v" + Utf8ToWide(curVer) + L"）。";
+                        m_updateStatusText.Text(msg);
+                        ShowBanner(msg, false);
+                        return;
+                    }
+                    SemVer cur = ParseSemVer(curVer);
+                    SemVer rem = ParseSemVer(res.latestTag);
+                    if (cur < rem) {
+                        m_pendingUpdateTag = res.latestTag;
+                        std::wstring tagW = Utf8ToWide(res.latestTag);
+                        m_applyUpdateBtn.Content(box_value(tagW + L" に更新"));
+                        m_applyUpdateBtn.Visibility(Visibility::Visible);
+                        std::wstring msg = L"新しいバージョン " + tagW + L" が利用可能です（現在 v" + Utf8ToWide(curVer) + L"）。";
+                        m_updateStatusText.Text(msg);
+                        ShowBanner(msg + L"「" + tagW + L" に更新」を押すと無再起動で適用されます。", false);
+                    } else {
+                        m_applyUpdateBtn.Visibility(Visibility::Collapsed);
+                        std::wstring msg = L"お使いの Halfcut (v" + Utf8ToWide(curVer) + L") は最新バージョンです。";
+                        m_updateStatusText.Text(msg);
+                        ShowBanner(msg, false);
+                    }
+                });
+            }).detach();
+        });
+
+        m_applyUpdateBtn.Click([this](IInspectable const&, RoutedEventArgs const&) {
+            fs::path script = ResolveHalfcutUpdateScriptPath();
+            std::error_code ec;
+            if (!fs::exists(script, ec)) {
+                ShowBanner(L"update.ps1 が見つかりません (" + script.wstring() + L")。", true);
+                return;
+            }
+            m_applyUpdateBtn.IsEnabled(false);
+            m_checkUpdateBtn.IsEnabled(false);
+            std::wstring tagW = m_pendingUpdateTag.empty() ? L"latest" : Utf8ToWide(m_pendingUpdateTag);
+            std::wstring cmdLine =
+                L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                script.wstring() + L"\" -FromGitHub -Tag \"" + tagW + L"\" -SelfElevate -ReopenSettings";
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+            mutableCmd.push_back(L'\0');
+            if (CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                if (pi.hThread) CloseHandle(pi.hThread);
+                if (pi.hProcess) CloseHandle(pi.hProcess);
+                if (m_window) m_window.Close();
+            } else {
+                m_applyUpdateBtn.IsEnabled(true);
+                m_checkUpdateBtn.IsEnabled(true);
+                ShowBanner(L"アップデーターの起動に失敗しました。", true);
+            }
+        });
+
         m_exitDaemonBtn.Click([this](IInspectable const&, RoutedEventArgs const&) {
             m_exitDaemonBtn.IsEnabled(false);
             auto disp = m_dispatcher;
@@ -956,6 +1186,9 @@ struct HalfcutSettingsApp : ApplicationT<HalfcutSettingsApp, IXamlMetadataProvid
         m_sysModelPath = Find<TextBlock>(L"SysModelPathText");
         m_sysMemory = Find<TextBlock>(L"SysMemoryText");
         m_sysEndpoint = Find<TextBlock>(L"SysEndpointText");
+        m_updateStatusText = Find<TextBlock>(L"UpdateStatusText");
+        m_checkUpdateBtn = Find<Button>(L"CheckUpdateBtn");
+        m_applyUpdateBtn = Find<Button>(L"ApplyUpdateBtn");
         m_reloadModelBtn = Find<Button>(L"ReloadModelBtn");
         m_exitDaemonBtn = Find<Button>(L"ExitDaemonBtn");
 

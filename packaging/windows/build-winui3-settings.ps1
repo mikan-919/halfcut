@@ -84,6 +84,12 @@ if (-not (Test-Path $VcVars)) {
     throw "MSVC vcvars64.bat not found at '$VcVars'."
 }
 
+$IcoGenScript = Join-Path $PSScriptRoot "gen-halfcut-ico.ps1"
+$CachedIco = Join-Path $CacheRoot "halfcut.ico"
+if (-not (Test-Path $CachedIco)) {
+    & $IcoGenScript -OutPath $CachedIco
+}
+
 # Compile in a local Windows %TEMP% directory (avoiding cmd.exe UNC working-directory warnings)
 $BuildTmp = Join-Path ([IO.Path]::GetTempPath()) "halfcut-winui3-build"
 New-Item -ItemType Directory -Force -Path $BuildTmp | Out-Null
@@ -91,6 +97,7 @@ Copy-Item -Force $MainCpp (Join-Path $BuildTmp "main.cpp")
 Copy-Item -Force $MainXaml (Join-Path $BuildTmp "MainWindow.xaml")
 Copy-Item -Force $ResourceRc (Join-Path $BuildTmp "resource.rc")
 Copy-Item -Force $ManifestPath (Join-Path $BuildTmp "app.manifest")
+Copy-Item -Force $CachedIco (Join-Path $BuildTmp "halfcut.ico")
 
 $BuiltExe = Join-Path $BuildTmp "halfcut_settings.exe"
 $BootstrapDll = Join-Path $CacheRoot "microsoft.windowsappsdk.foundation\runtimes\win-x64\native\Microsoft.WindowsAppRuntime.Bootstrap.dll"
@@ -112,7 +119,7 @@ cl.exe /nologo /std:c++20 /EHsc /utf-8 /O2 /W3 /bigobj ^
   /Fe:"$BuiltExe" ^
   /Fo:"$BuildTmp\main.obj" ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$BuildTmp\app.manifest" ^
-  "$BuildTmp\resource.res" "$BootstrapLib" WindowsApp.lib ws2_32.lib user32.lib gdi32.lib shell32.lib
+  "$BuildTmp\resource.res" "$BootstrapLib" WindowsApp.lib ws2_32.lib winhttp.lib user32.lib gdi32.lib shell32.lib
 "@
 $BatPath = Join-Path $BuildTmp "compile_winui3.bat"
 Set-Content -Encoding ASCII -Path $BatPath -Value $BatContent
@@ -140,5 +147,6 @@ try {
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item -Force $BuiltExe (Join-Path $OutDir "halfcut_settings.exe")
+Copy-Item -Force $CachedIco (Join-Path $OutDir "halfcut.ico")
 Copy-Item -Force $BootstrapDll (Join-Path $OutDir "Microsoft.WindowsAppRuntime.Bootstrap.dll")
 Copy-Item -Force $ControlsPri (Join-Path $OutDir "resources.pri")
