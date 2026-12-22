@@ -3,6 +3,8 @@
 //! Platform-independent system tray status formatting, safe UTF-16 fixed-buffer encoding,
 //! and 4x4-supersampled 32-bpp BGRA + WORD-aligned 1-bpp AND-mask Halfcut tray icon rasterizer.
 
+use std::path::PathBuf;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayStatusSummary {
     pub version: String,
@@ -15,6 +17,8 @@ pub struct TrayStatusSummary {
     pub live_conversion: bool,
     pub auto_jpen: bool,
     pub forced_input_mode: halfcut_ipc::ForcedInputMode,
+    pub user_lexicon_entries: usize,
+    pub user_data_dir: Option<PathBuf>,
 }
 
 impl TrayStatusSummary {
@@ -242,6 +246,8 @@ mod tests {
             live_conversion: true,
             auto_jpen: true,
             forced_input_mode: halfcut_ipc::ForcedInputMode::Auto,
+            user_lexicon_entries: 7,
+            user_data_dir: None,
         };
         let tip = summary.tooltip_text();
         assert!(tip.encode_utf16().count() < 128);

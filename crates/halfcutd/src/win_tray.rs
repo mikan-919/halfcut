@@ -3,18 +3,22 @@
 //! Zero-dependency Win32 System Tray (`Shell_NotifyIconW`) controller for `halfcutd.exe`.
 //!
 //! Runs a hidden top-level `WS_POPUP | WS_EX_TOOLWINDOW` message window so `halfcutd.exe` runs
-//! silently without any console or taskbar entry while still receiving `TaskbarCreated`
-//! (automatic icon recovery on `explorer.exe` restart) and `WM_ENDSESSION` (graceful ZBT flush
-//! on Windows logoff/shutdown).
+//! silently without any console or taskbar entry while receiving `TaskbarCreated` (automatic icon
+//! recovery on `explorer.exe` restart) and `WM_ENDSESSION` (graceful ZBT flush on logoff).
+//! Left-clicking OR right-clicking the tray icon opens/focuses the native Windows 11 Fluent
+//! Settings window (`win_settings.rs`) instead of a legacy Win32 popup context menu.
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use halfcut_ipc::{ForcedInputMode, IpcRequest};
 use halfcutd::RunningDaemon;
 use halfcutd::tray_assets::{encode_utf16_fixed, render_halfcut_icon_bgra};
+
+use crate::win_settings::{
+    SettingsTrayEvent, SettingsWindowController, enable_per_monitor_dpi_awareness,
+};
 
 type BOOL = i32;
 type UINT = u32;
@@ -42,7 +46,6 @@ const INVALID_HANDLE_VALUE_ISIZE: isize = -1;
 const WS_POPUP: DWORD = 0x8000_0000;
 const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 
-const WM_NULL: UINT = 0x0000;
 const WM_DESTROY: UINT = 0x0002;
 const WM_CLOSE: UINT = 0x0010;
 const WM_QUERYENDSESSION: UINT = 0x0011;
@@ -51,14 +54,18 @@ const WM_CONTEXTMENU: UINT = 0x007B;
 const WM_TIMER: UINT = 0x0113;
 const WM_LBUTTONUP: UINT = 0x0202;
 const WM_RBUTTONUP: UINT = 0x0205;
+const WM_USER: UINT = 0x0400;
+const NIN_SELECT: UINT = WM_USER;
+const NIN_KEYSELECT: UINT = WM_USER + 1;
 const WM_APP: UINT = 0x8000;
 const WM_TRAY_CALLBACK: UINT = WM_APP + 0x19;
 const WM_TRAY_WAKE_SHUTDOWN: UINT = WM_APP + 0x1A;
+pub const WM_TRAY_OPEN_SETTINGS: UINT = WM_APP + 0x1B;
 
 const GWLP_USERDATA: i32 = -21;
 const MSGFLT_ALLOW: DWORD = 1;
 
-const SM_CXSMICON: i32 = 49;
+const SM_CXICON: i32 = 11;
 const BI_RGB: DWORD = 0;
 const DIB_RGB_COLORS: UINT = 0;
 const IDI_APPLICATION_MAKEINTRESOURCE: *const u16 = 32512usize as *const u16;
@@ -70,37 +77,10 @@ const NIM_DELETE: DWORD = 0x0000_0002;
 const NIF_MESSAGE: UINT = 0x0000_0001;
 const NIF_ICON: UINT = 0x0000_0002;
 const NIF_TIP: UINT = 0x0000_0004;
-const NIF_INFO: UINT = 0x0000_0010;
-
-const NIIF_INFO: DWORD = 0x0000_0001;
-const NIIF_WARNING: DWORD = 0x0000_0002;
-const NIIF_NOSOUND: DWORD = 0x0000_0010;
-
-const MF_STRING: UINT = 0x0000_0000;
-const MF_GRAYED: UINT = 0x0000_0001;
-const MF_DISABLED: UINT = 0x0000_0002;
-const MF_CHECKED: UINT = 0x0000_0008;
-const MF_SEPARATOR: UINT = 0x0000_0800;
-
-const TPM_RIGHTBUTTON: UINT = 0x0002;
-const TPM_BOTTOMALIGN: UINT = 0x0020;
-const TPM_NONOTIFY: UINT = 0x0080;
-const TPM_RETURNCMD: UINT = 0x0100;
 
 const TRAY_ICON_UID: UINT = 1;
 const TIMER_ID_SHUTDOWN_POLL: usize = 1;
 const SHUTDOWN_POLL_INTERVAL_MS: UINT = 150;
-
-const IDM_RELOAD_MODEL: i32 = 1001;
-const IDM_SAVE_DELTA: i32 = 1002;
-const IDM_RESET_SESSION: i32 = 1003;
-const IDM_TOGGLE_LIVE_CONV: i32 = 1004;
-const IDM_TOGGLE_AUTO_JPEN: i32 = 1005;
-const IDM_MODE_AUTO: i32 = 1010;
-const IDM_MODE_HIRAGANA: i32 = 1011;
-const IDM_MODE_KATAKANA: i32 = 1012;
-const IDM_MODE_HALF_KATAKANA: i32 = 1013;
-const IDM_EXIT: i32 = 1009;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -204,8 +184,6 @@ const _: () = {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HMODULE;
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> HMODULE;
-    fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const u8) -> *const c_void;
     fn GetStdHandle(n_std_handle: DWORD) -> HANDLE;
     fn AttachConsole(dw_process_id: DWORD) -> BOOL;
 }
@@ -227,6 +205,7 @@ unsafe extern "system" {
         h_instance: HINSTANCE,
         lp_param: *mut c_void,
     ) -> HWND;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
     fn DestroyWindow(h_wnd: HWND) -> BOOL;
     fn DefWindowProcW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn GetMessageW(
@@ -255,25 +234,6 @@ unsafe extern "system" {
         lp_timer_func: *const c_void,
     ) -> usize;
     fn KillTimer(h_wnd: HWND, u_id_event: usize) -> BOOL;
-    fn CreatePopupMenu() -> HMENU;
-    fn AppendMenuW(
-        h_menu: HMENU,
-        u_flags: UINT,
-        u_id_new_item: usize,
-        lp_new_item: *const u16,
-    ) -> BOOL;
-    fn DestroyMenu(h_menu: HMENU) -> BOOL;
-    fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
-    fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
-    fn TrackPopupMenu(
-        h_menu: HMENU,
-        u_flags: UINT,
-        x: i32,
-        y: i32,
-        n_reserved: i32,
-        h_wnd: HWND,
-        prc_rect: *const c_void,
-    ) -> BOOL;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
     fn DestroyIcon(h_icon: HICON) -> BOOL;
@@ -316,14 +276,25 @@ pub fn attach_parent_console_for_cli_output() {
     }
 }
 
+/// Signals an already-running `halfcutd.exe` tray instance to open and focus the Fluent Settings window.
+pub fn notify_existing_tray_open_settings() -> bool {
+    unsafe {
+        let existing = FindWindowW(tray_class_name().as_ptr(), ptr::null());
+        if !existing.is_null() {
+            return PostMessageW(existing, WM_TRAY_OPEN_SETTINGS, 0, 0) != 0;
+        }
+    }
+    false
+}
+
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn create_halfcut_tray_hicon() -> (HICON, bool) {
-    let raw_metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let raw_metric = unsafe { GetSystemMetrics(SM_CXICON) };
     let size = if raw_metric > 0 {
-        (raw_metric as usize).clamp(16, 64)
+        (raw_metric as usize).clamp(32, 64)
     } else {
         32
     };
@@ -416,6 +387,7 @@ struct TrayWindowState {
     owns_hicon: bool,
     icon_added: bool,
     taskbar_created_msg: UINT,
+    settings_ui: SettingsWindowController,
 }
 
 impl TrayWindowState {
@@ -478,22 +450,9 @@ impl TrayWindowState {
         }
     }
 
-    fn show_balloon(&self, title: &str, body: &str, warning: bool) {
-        if !self.icon_added || self.hwnd.is_null() {
-            return;
-        }
-        let mut nid = self.base_nid();
-        nid.u_flags |= NIF_INFO;
-        nid.sz_info_title = encode_utf16_fixed(title);
-        nid.sz_info = encode_utf16_fixed(body);
-        nid.dw_info_flags = if warning {
-            NIIF_WARNING | NIIF_NOSOUND
-        } else {
-            NIIF_INFO | NIIF_NOSOUND
-        };
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-        }
+    fn open_settings_window(&mut self) {
+        self.refresh_tooltip();
+        self.settings_ui.open_or_focus(self.hicon);
     }
 
     fn remove_tray_icon(&mut self) {
@@ -521,255 +480,11 @@ impl TrayWindowState {
             self.icon_added = false;
         }
     }
-
-    fn show_context_menu(&mut self) {
-        self.refresh_tooltip();
-        let summary = match self.daemon.core.lock() {
-            Ok(guard) => guard.tray_summary(&self.daemon.bound_endpoint),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .tray_summary(&self.daemon.bound_endpoint),
-        };
-
-        let hmenu = unsafe { CreatePopupMenu() };
-        if hmenu.is_null() {
-            return;
-        }
-
-        let title_line = to_wide_z(&format!("Halfcut Japanese IME v{}", summary.version));
-        let model_line = to_wide_z(&summary.menu_model_line());
-        let endpoint_line = to_wide_z(&format!("待機: {}", summary.endpoint));
-        let shortcut_line = to_wide_z("操作: F6〜F10 強制かな/カナ/英数 · Ctrl×2 訂正学習");
-        let mode_auto_line = to_wide_z("入力モード: 自動変換 (漢字・日英) (&A)");
-        let mode_hira_line = to_wide_z("入力モード: 強制ひらがな固定 (&H)");
-        let mode_kata_line = to_wide_z("入力モード: 強制カタカナ固定 (&K)");
-        let mode_hkata_line = to_wide_z("入力モード: 強制半角ｶﾀｶﾅ固定 (&W)");
-        let live_conv_line = to_wide_z("ライブ漢字変換 (自動漢字変換) (&L)");
-        let auto_jpen_line = to_wide_z("自動日英認識 (モードレス英語) (&E)");
-        let reload_line = to_wide_z("モデル・辞書を再読み込み (&R)");
-        let save_line = to_wide_z("ZBT 学習データを保存 (&S)");
-        let reset_line = to_wide_z("変換セッション文脈をリセット (&C)");
-        let exit_line = to_wide_z("Halfcut デーモンを終了 (&X)");
-
-        let live_flags = MF_STRING
-            | if summary.live_conversion {
-                MF_CHECKED
-            } else {
-                0
-            };
-        let jpen_flags = MF_STRING | if summary.auto_jpen { MF_CHECKED } else { 0 };
-        let mode_flag = |m: ForcedInputMode| -> UINT {
-            MF_STRING
-                | if summary.forced_input_mode == m {
-                    MF_CHECKED
-                } else {
-                    0
-                }
-        };
-
-        unsafe {
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | MF_GRAYED | MF_DISABLED,
-                0,
-                title_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | MF_GRAYED | MF_DISABLED,
-                0,
-                model_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | MF_GRAYED | MF_DISABLED,
-                0,
-                endpoint_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | MF_GRAYED | MF_DISABLED,
-                0,
-                shortcut_line.as_ptr(),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-            let _ = AppendMenuW(
-                hmenu,
-                mode_flag(ForcedInputMode::Auto),
-                IDM_MODE_AUTO as usize,
-                mode_auto_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                mode_flag(ForcedInputMode::Hiragana),
-                IDM_MODE_HIRAGANA as usize,
-                mode_hira_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                mode_flag(ForcedInputMode::Katakana),
-                IDM_MODE_KATAKANA as usize,
-                mode_kata_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                mode_flag(ForcedInputMode::HalfKatakana),
-                IDM_MODE_HALF_KATAKANA as usize,
-                mode_hkata_line.as_ptr(),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-            let _ = AppendMenuW(
-                hmenu,
-                live_flags,
-                IDM_TOGGLE_LIVE_CONV as usize,
-                live_conv_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                jpen_flags,
-                IDM_TOGGLE_AUTO_JPEN as usize,
-                auto_jpen_line.as_ptr(),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                IDM_RELOAD_MODEL as usize,
-                reload_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                IDM_SAVE_DELTA as usize,
-                save_line.as_ptr(),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                IDM_RESET_SESSION as usize,
-                reset_line.as_ptr(),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-            let _ = AppendMenuW(hmenu, MF_STRING, IDM_EXIT as usize, exit_line.as_ptr());
-        }
-
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        let selected_cmd = unsafe {
-            TrackPopupMenu(
-                hmenu,
-                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                ptr::null(),
-            )
-        };
-        unsafe {
-            let _ = PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            let _ = DestroyMenu(hmenu);
-        }
-
-        match selected_cmd {
-            IDM_MODE_AUTO => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    guard.set_forced_input_mode(ForcedInputMode::Auto);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_MODE_HIRAGANA => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    guard.set_forced_input_mode(ForcedInputMode::Hiragana);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_MODE_KATAKANA => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    guard.set_forced_input_mode(ForcedInputMode::Katakana);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_MODE_HALF_KATAKANA => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    guard.set_forced_input_mode(ForcedInputMode::HalfKatakana);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_TOGGLE_LIVE_CONV => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    let next = !guard.is_live_conversion();
-                    guard.set_live_conversion(next);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_TOGGLE_AUTO_JPEN => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    let next = !guard.is_auto_jpen();
-                    guard.set_auto_jpen(next);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_RELOAD_MODEL => {
-                let res = match self.daemon.core.lock() {
-                    Ok(mut guard) => guard.reload_default_or_current(),
-                    Err(poisoned) => poisoned.into_inner().reload_default_or_current(),
-                };
-                self.refresh_tooltip();
-                match res {
-                    Ok(preset) => {
-                        self.show_balloon(
-                            "Halfcut Japanese IME",
-                            &format!("モデル・辞書を再読み込みしました ({preset})"),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.show_balloon("Halfcut モデル再読み込み失敗", &err, true);
-                    }
-                }
-            }
-            IDM_SAVE_DELTA => {
-                let res = match self.daemon.core.lock() {
-                    Ok(guard) => guard.flush_user_delta(),
-                    Err(poisoned) => poisoned.into_inner().flush_user_delta(),
-                };
-                match res {
-                    Ok(saved_path) => {
-                        self.show_balloon(
-                            "Halfcut Japanese IME",
-                            &format!("ZBT 学習データを保存しました: {}", saved_path.display()),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.show_balloon("Halfcut ZBT 保存失敗", &err, true);
-                    }
-                }
-            }
-            IDM_RESET_SESSION => {
-                if let Ok(mut guard) = self.daemon.core.lock() {
-                    let _ = guard.handle_request(IpcRequest::ResetSession);
-                }
-                self.refresh_tooltip();
-            }
-            IDM_EXIT => {
-                self.daemon.request_shutdown_and_save();
-                self.remove_tray_icon();
-                unsafe {
-                    let _ = DestroyWindow(self.hwnd);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 impl Drop for TrayWindowState {
     fn drop(&mut self) {
+        self.settings_ui.destroy_if_open();
         self.remove_tray_icon();
         if self.owns_hicon && !self.hicon.is_null() {
             unsafe {
@@ -782,6 +497,8 @@ impl Drop for TrayWindowState {
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+const WM_TRAY_REFRESH_TOOLTIP: UINT = WM_APP + 0x1C;
+const WM_TRAY_EXIT_FROM_SETTINGS: UINT = WM_APP + 0x1D;
 
 fn tray_class_name() -> &'static [u16] {
     static NAME: OnceLock<Vec<u16>> = OnceLock::new();
@@ -806,12 +523,37 @@ unsafe extern "system" fn tray_wnd_proc(
         match msg {
             WM_TRAY_CALLBACK => {
                 let event = (l_param as u32) & 0xFFFF;
-                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP {
-                    state.show_context_menu();
+                // Both left-click and right-click open the Windows 11 Fluent Settings window
+                // (no legacy right-click popup context menu).
+                if event == WM_LBUTTONUP
+                    || event == WM_RBUTTONUP
+                    || event == WM_CONTEXTMENU
+                    || event == NIN_SELECT
+                    || event == NIN_KEYSELECT
+                {
+                    state.open_settings_window();
+                }
+                return 0;
+            }
+            WM_TRAY_OPEN_SETTINGS => {
+                state.open_settings_window();
+                return 0;
+            }
+            WM_TRAY_REFRESH_TOOLTIP => {
+                state.refresh_tooltip();
+                return 0;
+            }
+            WM_TRAY_EXIT_FROM_SETTINGS => {
+                state.settings_ui.destroy_if_open();
+                state.daemon.request_shutdown_and_save();
+                state.remove_tray_icon();
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
                 }
                 return 0;
             }
             WM_TRAY_WAKE_SHUTDOWN => {
+                state.settings_ui.destroy_if_open();
                 state.remove_tray_icon();
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -822,6 +564,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 if w_param == TIMER_ID_SHUTDOWN_POLL
                     && state.daemon.shutdown.load(Ordering::Acquire)
                 {
+                    state.settings_ui.destroy_if_open();
                     state.remove_tray_icon();
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -834,12 +577,14 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_ENDSESSION => {
                 if w_param != 0 {
+                    state.settings_ui.destroy_if_open();
                     state.daemon.request_shutdown_and_save();
                     state.remove_tray_icon();
                 }
                 return 0;
             }
             WM_CLOSE => {
+                state.settings_ui.destroy_if_open();
                 state.daemon.request_shutdown_and_save();
                 state.remove_tray_icon();
                 unsafe {
@@ -851,6 +596,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_ID_SHUTDOWN_POLL);
                 }
+                state.settings_ui.destroy_if_open();
                 state.remove_tray_icon();
                 ACTIVE_TRAY_HWND.store(0, Ordering::Release);
                 unsafe {
@@ -870,53 +616,13 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }
 
-fn enable_win11_dark_tray_theme(hwnd: HWND) {
-    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
-    type FlushMenuThemesFn = unsafe extern "system" fn();
-    type DwmSetWindowAttributeFn =
-        unsafe extern "system" fn(HWND, DWORD, *const c_void, DWORD) -> i32;
-
-    unsafe {
-        let uxtheme = to_wide_z("uxtheme.dll");
-        let h_ux = LoadLibraryW(uxtheme.as_ptr());
-        if !h_ux.is_null() {
-            // Ordinal 135: SetPreferredAppMode(AllowDark = 1) on Win10 1903+ / Win11
-            // (and AllowDarkModeForApp(TRUE = 1) on Win10 1809).
-            let raw_135 = GetProcAddress(h_ux, 135usize as *const u8);
-            if !raw_135.is_null() {
-                let set_mode: SetPreferredAppModeFn = std::mem::transmute(raw_135);
-                let _ = set_mode(1);
-            }
-            let raw_136 = GetProcAddress(h_ux, 136usize as *const u8);
-            if !raw_136.is_null() {
-                let flush_themes: FlushMenuThemesFn = std::mem::transmute(raw_136);
-                flush_themes();
-            }
-        }
-        if !hwnd.is_null() {
-            let dwmapi = to_wide_z("dwmapi.dll");
-            let h_dwm = LoadLibraryW(dwmapi.as_ptr());
-            if !h_dwm.is_null() {
-                let raw_dwm = GetProcAddress(h_dwm, c"DwmSetWindowAttribute".as_ptr().cast());
-                if !raw_dwm.is_null() {
-                    let dwm_set: DwmSetWindowAttributeFn = std::mem::transmute(raw_dwm);
-                    let dark: BOOL = 1;
-                    let _ = dwm_set(
-                        hwnd,
-                        20, // DWMWA_USE_IMMERSIVE_DARK_MODE
-                        (&dark as *const BOOL) as *const c_void,
-                        std::mem::size_of::<BOOL>() as DWORD,
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Runs `halfcutd` silently in the Windows System Tray until exited from the tray menu,
+/// Runs `halfcutd` silently in the Windows System Tray until exited from the Settings window,
 /// stopped via `halfcut daemon-stop` IPC, or logged off by Windows.
-pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
-    enable_win11_dark_tray_theme(ptr::null_mut());
+pub fn run_with_system_tray(
+    mut daemon: RunningDaemon,
+    open_settings_on_start: bool,
+) -> Result<(), String> {
+    enable_per_monitor_dpi_awareness();
     daemon.set_on_shutdown_hook(Box::new(|| {
         let raw_hwnd = ACTIVE_TRAY_HWND.load(Ordering::Acquire);
         if raw_hwnd != 0 {
@@ -969,17 +675,20 @@ pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
         daemon.join();
         return Err("CreateWindowExW failed for Halfcut system tray window".to_string());
     }
-    enable_win11_dark_tray_theme(hwnd);
 
     let taskbar_created_name = to_wide_z("TaskbarCreated");
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_created_name.as_ptr()) };
 
-    // Allow explorer.exe (Medium Integrity) to deliver tray mouse callbacks and TaskbarCreated
-    // notifications even if halfcutd.exe was launched from an elevated installer prompt (UIPI).
+    // Allow explorer.exe / non-elevated callers (Medium Integrity) to deliver tray clicks,
+    // --settings open requests, and TaskbarCreated notifications even across UIPI boundaries.
     unsafe {
-        let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_CALLBACK, MSGFLT_ALLOW, ptr::null_mut());
-        let _ =
-            ChangeWindowMessageFilterEx(hwnd, WM_TRAY_WAKE_SHUTDOWN, MSGFLT_ALLOW, ptr::null_mut());
+        for allowed_msg in [
+            WM_TRAY_CALLBACK,
+            WM_TRAY_WAKE_SHUTDOWN,
+            WM_TRAY_OPEN_SETTINGS,
+        ] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, allowed_msg, MSGFLT_ALLOW, ptr::null_mut());
+        }
         if taskbar_created_msg != 0 {
             let _ = ChangeWindowMessageFilterEx(
                 hwnd,
@@ -991,6 +700,16 @@ pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
     }
 
     let (hicon, owns_hicon) = create_halfcut_tray_hicon();
+    let tray_hwnd_num = hwnd as isize;
+    let settings_ui = SettingsWindowController::new(&daemon, move |ev| match ev {
+        SettingsTrayEvent::RefreshTooltip => unsafe {
+            let _ = PostMessageW(tray_hwnd_num as HWND, WM_TRAY_REFRESH_TOOLTIP, 0, 0);
+        },
+        SettingsTrayEvent::RequestDaemonExit => unsafe {
+            let _ = PostMessageW(tray_hwnd_num as HWND, WM_TRAY_EXIT_FROM_SETTINGS, 0, 0);
+        },
+    });
+
     let mut state = Box::new(TrayWindowState {
         daemon,
         hwnd,
@@ -998,6 +717,7 @@ pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
         owns_hicon,
         icon_added: false,
         taskbar_created_msg,
+        settings_ui,
     });
 
     let state_ptr = (&mut *state as *mut TrayWindowState) as isize;
@@ -1013,6 +733,9 @@ pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
     }
 
     state.add_or_restore_tray_icon();
+    if open_settings_on_start {
+        state.open_settings_window();
+    }
 
     if state.daemon.shutdown.load(Ordering::Acquire) {
         state.remove_tray_icon();
@@ -1044,6 +767,7 @@ pub fn run_with_system_tray(mut daemon: RunningDaemon) -> Result<(), String> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
+    state.settings_ui.destroy_if_open();
     state.remove_tray_icon();
     state.daemon.shutdown.store(true, Ordering::Release);
     state.daemon.join_in_place();

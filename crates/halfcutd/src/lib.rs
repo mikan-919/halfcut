@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod settings_ui;
 pub mod tray_assets;
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -204,7 +205,51 @@ impl DaemonCore {
             live_conversion: self.session.is_live_conversion(),
             auto_jpen: self.session.is_auto_jpen(),
             forced_input_mode: to_wire_forced_mode(self.session.forced_input_mode()),
+            user_lexicon_entries: self.session.user_lexicon().len(),
+            user_data_dir: self.user_data_dir(),
         }
+    }
+
+    /// Resolves the active per-user data directory (`%LOCALAPPDATA%\halfcut` or configured delta parent).
+    pub fn user_data_dir(&self) -> Option<PathBuf> {
+        self.auto_save_delta
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                default_user_delta_path()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .filter(|p| !p.as_os_str().is_empty())
+            })
+    }
+
+    /// Ensures `user_lexicon.tsv` exists on disk inside `user_data_dir` and returns its path.
+    pub fn ensure_user_lexicon_file(&self) -> Result<PathBuf, String> {
+        let dir = self
+            .user_data_dir()
+            .ok_or_else(|| "ユーザーデータディレクトリを特定できません".to_string())?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("フォルダ作成に失敗しました ({}): {e}", dir.display()))?;
+        let lex_path = dir.join("user_lexicon.tsv");
+        if !lex_path.is_file() {
+            self.session.user_lexicon().save_to_file(&lex_path)?;
+        }
+        Ok(lex_path)
+    }
+
+    /// Reloads `user_lexicon.tsv` from `user_data_dir` into the live `ImeSession` without overwriting disk edits.
+    pub fn reload_user_lexicon_from_disk(&mut self) -> Result<usize, String> {
+        let dir = self
+            .user_data_dir()
+            .ok_or_else(|| "ユーザーデータディレクトリを特定できません".to_string())?;
+        let lex_path = dir.join("user_lexicon.tsv");
+        if !lex_path.is_file() {
+            return Ok(self.session.user_lexicon().len());
+        }
+        let lex = UserLexicon::load_from_file(&lex_path)?;
+        let count = lex.len();
+        self.session.set_user_lexicon(lex);
+        Ok(count)
     }
 
     pub fn forced_input_mode(&self) -> WireForcedInputMode {

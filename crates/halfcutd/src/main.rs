@@ -2,6 +2,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(target_os = "windows")]
+mod win_settings;
+#[cfg(target_os = "windows")]
 mod win_tray;
 
 use std::path::PathBuf;
@@ -27,6 +29,7 @@ struct CliArgs {
     load_delta: Option<PathBuf>,
     auto_save_delta: Option<PathBuf>,
     no_tray: bool,
+    open_settings: bool,
     help: bool,
 }
 
@@ -39,6 +42,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         load_delta: None,
         auto_save_delta: None,
         no_tray: false,
+        open_settings: false,
         help: false,
     };
 
@@ -78,6 +82,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
             "--no-tray" => {
                 cli.no_tray = true;
             }
+            "--settings" => {
+                cli.open_settings = true;
+            }
             "--help" | "-h" => {
                 cli.help = true;
             }
@@ -106,6 +113,7 @@ fn print_usage() {
            --default-user-delta       Load & auto-save per-user ZBT delta in LOCALAPPDATA / XDG_DATA_HOME\n\
            --load-delta <path.hczbt>  Load ZBT delta state on startup\n\
            --auto-save-delta <path>   Save ZBT delta state on graceful shutdown\n\
+           --settings                 Open Windows 11 Fluent Settings window immediately\n\
            --no-tray                  Disable Windows system tray icon (headless server mode)\n\
            -h, --help                 Show this help message"
     );
@@ -139,8 +147,13 @@ fn run() -> Result<(), String> {
     }
 
     // Idempotent single-instance guard: if halfcutd is already active on this endpoint,
-    // exit cleanly without loading another 67 MiB dictionary or creating a duplicate tray icon.
+    // exit cleanly without loading another 67 MiB dictionary or creating a duplicate tray icon
+    // (forwarding `--settings` to open/focus the active Fluent Settings window if requested).
     if is_already_serving(&cli.endpoint) {
+        #[cfg(target_os = "windows")]
+        if cli.open_settings {
+            let _ = win_tray::notify_existing_tray_open_settings();
+        }
         return Ok(());
     }
 
@@ -195,7 +208,7 @@ fn run() -> Result<(), String> {
     if !cli.no_tray {
         let daemon = RunningDaemon::start(config, engine, model_label)
             .map_err(|e| format!("halfcutd failed: {e}"))?;
-        return win_tray::run_with_system_tray(daemon);
+        return win_tray::run_with_system_tray(daemon, cli.open_settings);
     }
 
     run_server_with_model_path(config, engine, model_label)
@@ -222,12 +235,14 @@ mod tests {
         let parsed = parse_args([
             "--default-user-delta".to_string(),
             "--no-tray".to_string(),
+            "--settings".to_string(),
             "--endpoint".to_string(),
             "127.0.0.1:41920".to_string(),
         ])
         .expect("valid args");
         assert!(parsed.default_user_delta);
         assert!(parsed.no_tray);
+        assert!(parsed.open_settings);
         assert_eq!(parsed.endpoint, "127.0.0.1:41920");
         assert!(!parsed.help);
     }
