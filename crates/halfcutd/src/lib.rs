@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-pub mod settings_ui;
 pub mod tray_assets;
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -334,6 +333,8 @@ impl DaemonCore {
         };
 
         let mut new_engine = HalfcutEngine::load_hcpt_file(&target_path)?;
+        // Pick up any external manual edits made to `user_lexicon.tsv` before flushing delta.
+        let _ = self.reload_user_lexicon_from_disk();
         let saved_delta = self.session.engine().export_zbt_delta();
         if let Some(ref auto_path) = self.auto_save_delta {
             let _ = self.save_delta(auto_path);

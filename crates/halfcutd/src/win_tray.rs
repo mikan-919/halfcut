@@ -5,20 +5,18 @@
 //! Runs a hidden top-level `WS_POPUP | WS_EX_TOOLWINDOW` message window so `halfcutd.exe` runs
 //! silently without any console or taskbar entry while receiving `TaskbarCreated` (automatic icon
 //! recovery on `explorer.exe` restart) and `WM_ENDSESSION` (graceful ZBT flush on logoff).
-//! Left-clicking OR right-clicking the tray icon opens/focuses the native Windows 11 Fluent
-//! Settings window (`win_settings.rs`) instead of a legacy Win32 popup context menu.
+//! Left-clicking OR right-clicking the tray icon launches or activates the genuine Microsoft
+//! WinUI 3 / Windows App SDK Settings application (`halfcut_settings.exe`).
 
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::process::Command;
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use halfcutd::RunningDaemon;
 use halfcutd::tray_assets::{encode_utf16_fixed, render_halfcut_icon_bgra};
-
-use crate::win_settings::{
-    SettingsTrayEvent, SettingsWindowController, enable_per_monitor_dpi_awareness,
-};
 
 type BOOL = i32;
 type UINT = u32;
@@ -40,6 +38,7 @@ type HBITMAP = *mut c_void;
 type HGDIOBJ = *mut c_void;
 
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
+const ASFW_ANY: DWORD = 0xFFFF_FFFF;
 const STD_ERROR_HANDLE: DWORD = 0xFFFF_FFF4; // (DWORD)-12
 const INVALID_HANDLE_VALUE_ISIZE: isize = -1;
 
@@ -61,11 +60,12 @@ const WM_APP: UINT = 0x8000;
 const WM_TRAY_CALLBACK: UINT = WM_APP + 0x19;
 const WM_TRAY_WAKE_SHUTDOWN: UINT = WM_APP + 0x1A;
 pub const WM_TRAY_OPEN_SETTINGS: UINT = WM_APP + 0x1B;
+const WM_WINUI_ACTIVATE: UINT = WM_APP + 1;
 
 const GWLP_USERDATA: i32 = -21;
 const MSGFLT_ALLOW: DWORD = 1;
 
-const SM_CXICON: i32 = 11;
+const SM_CXSMICON: i32 = 49;
 const BI_RGB: DWORD = 0;
 const DIB_RGB_COLORS: UINT = 0;
 const IDI_APPLICATION_MAKEINTRESOURCE: *const u16 = 32512usize as *const u16;
@@ -80,7 +80,7 @@ const NIF_TIP: UINT = 0x0000_0004;
 
 const TRAY_ICON_UID: UINT = 1;
 const TIMER_ID_SHUTDOWN_POLL: usize = 1;
-const SHUTDOWN_POLL_INTERVAL_MS: UINT = 150;
+const SHUTDOWN_POLL_INTERVAL_MS: UINT = 200;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -206,6 +206,7 @@ unsafe extern "system" {
         lp_param: *mut c_void,
     ) -> HWND;
     fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
+    fn AllowSetForegroundWindow(dw_process_id: DWORD) -> BOOL;
     fn DestroyWindow(h_wnd: HWND) -> BOOL;
     fn DefWindowProcW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn GetMessageW(
@@ -276,11 +277,12 @@ pub fn attach_parent_console_for_cli_output() {
     }
 }
 
-/// Signals an already-running `halfcutd.exe` tray instance to open and focus the Fluent Settings window.
+/// Signals an already-running `halfcutd.exe` tray instance to open/focus `halfcut_settings.exe`.
 pub fn notify_existing_tray_open_settings() -> bool {
     unsafe {
         let existing = FindWindowW(tray_class_name().as_ptr(), ptr::null());
         if !existing.is_null() {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             return PostMessageW(existing, WM_TRAY_OPEN_SETTINGS, 0, 0) != 0;
         }
     }
@@ -291,10 +293,54 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn winui_activator_class_name() -> &'static [u16] {
+    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
+    NAME.get_or_init(|| to_wide_z("HalfcutWinUI3SettingsActivator"))
+}
+
+fn discover_winui_settings_exe() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("halfcut_settings.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let candidate = PathBuf::from(pf)
+            .join("halfcut")
+            .join("bin")
+            .join("halfcut_settings.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn launch_or_focus_winui_settings(endpoint: &str) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let activator = FindWindowW(winui_activator_class_name().as_ptr(), ptr::null());
+        if !activator.is_null() && PostMessageW(activator, WM_WINUI_ACTIVATE, 0, 0) != 0 {
+            return;
+        }
+    }
+    if let Some(exe_path) = discover_winui_settings_exe() {
+        let mut cmd = Command::new(&exe_path);
+        if let Some(parent) = exe_path.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.arg("--endpoint").arg(endpoint);
+        let _ = cmd.spawn();
+    }
+}
+
 fn create_halfcut_tray_hicon() -> (HICON, bool) {
-    let raw_metric = unsafe { GetSystemMetrics(SM_CXICON) };
+    let raw_metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
     let size = if raw_metric > 0 {
-        (raw_metric as usize).clamp(32, 64)
+        (raw_metric as usize).clamp(16, 64)
     } else {
         32
     };
@@ -387,12 +433,12 @@ struct TrayWindowState {
     owns_hicon: bool,
     icon_added: bool,
     taskbar_created_msg: UINT,
-    settings_ui: SettingsWindowController,
+    last_tooltip: String,
+    poll_tick: u32,
 }
 
 impl TrayWindowState {
-    fn base_nid(&self) -> NOTIFYICONDATAW {
-        let tip = self.current_tooltip();
+    fn base_nid(&self, tip: &str) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as DWORD,
             h_wnd: self.hwnd,
@@ -400,7 +446,7 @@ impl TrayWindowState {
             u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             u_callback_message: WM_TRAY_CALLBACK,
             h_icon: self.hicon,
-            sz_tip: encode_utf16_fixed(&tip),
+            sz_tip: encode_utf16_fixed(tip),
             dw_state: 0,
             dw_state_mask: 0,
             sz_info: [0u16; 256],
@@ -428,31 +474,38 @@ impl TrayWindowState {
         if self.hwnd.is_null() {
             return;
         }
-        let nid = self.base_nid();
+        let tip = self.current_tooltip();
+        let nid = self.base_nid(&tip);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if ok != 0 {
             self.icon_added = true;
+            self.last_tooltip = tip;
         } else {
             let mod_ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             if mod_ok != 0 {
                 self.icon_added = true;
+                self.last_tooltip = tip;
             }
         }
     }
 
-    fn refresh_tooltip(&self) {
+    fn sync_tooltip_if_changed(&mut self) {
         if !self.icon_added || self.hwnd.is_null() {
             return;
         }
-        let nid = self.base_nid();
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let tip = self.current_tooltip();
+        if tip != self.last_tooltip {
+            let nid = self.base_nid(&tip);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+            self.last_tooltip = tip;
         }
     }
 
-    fn open_settings_window(&mut self) {
-        self.refresh_tooltip();
-        self.settings_ui.open_or_focus(self.hicon);
+    fn open_settings_app(&mut self) {
+        self.sync_tooltip_if_changed();
+        launch_or_focus_winui_settings(&self.daemon.bound_endpoint);
     }
 
     fn remove_tray_icon(&mut self) {
@@ -484,7 +537,6 @@ impl TrayWindowState {
 
 impl Drop for TrayWindowState {
     fn drop(&mut self) {
-        self.settings_ui.destroy_if_open();
         self.remove_tray_icon();
         if self.owns_hicon && !self.hicon.is_null() {
             unsafe {
@@ -497,8 +549,6 @@ impl Drop for TrayWindowState {
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-const WM_TRAY_REFRESH_TOOLTIP: UINT = WM_APP + 0x1C;
-const WM_TRAY_EXIT_FROM_SETTINGS: UINT = WM_APP + 0x1D;
 
 fn tray_class_name() -> &'static [u16] {
     static NAME: OnceLock<Vec<u16>> = OnceLock::new();
@@ -523,37 +573,22 @@ unsafe extern "system" fn tray_wnd_proc(
         match msg {
             WM_TRAY_CALLBACK => {
                 let event = (l_param as u32) & 0xFFFF;
-                // Both left-click and right-click open the Windows 11 Fluent Settings window
-                // (no legacy right-click popup context menu).
+                // Both left-click and right-click launch/focus the genuine WinUI 3 Settings app.
                 if event == WM_LBUTTONUP
                     || event == WM_RBUTTONUP
                     || event == WM_CONTEXTMENU
                     || event == NIN_SELECT
                     || event == NIN_KEYSELECT
                 {
-                    state.open_settings_window();
+                    state.open_settings_app();
                 }
                 return 0;
             }
             WM_TRAY_OPEN_SETTINGS => {
-                state.open_settings_window();
-                return 0;
-            }
-            WM_TRAY_REFRESH_TOOLTIP => {
-                state.refresh_tooltip();
-                return 0;
-            }
-            WM_TRAY_EXIT_FROM_SETTINGS => {
-                state.settings_ui.destroy_if_open();
-                state.daemon.request_shutdown_and_save();
-                state.remove_tray_icon();
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                state.open_settings_app();
                 return 0;
             }
             WM_TRAY_WAKE_SHUTDOWN => {
-                state.settings_ui.destroy_if_open();
                 state.remove_tray_icon();
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -561,13 +596,17 @@ unsafe extern "system" fn tray_wnd_proc(
                 return 0;
             }
             WM_TIMER => {
-                if w_param == TIMER_ID_SHUTDOWN_POLL
-                    && state.daemon.shutdown.load(Ordering::Acquire)
-                {
-                    state.settings_ui.destroy_if_open();
-                    state.remove_tray_icon();
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
+                if w_param == TIMER_ID_SHUTDOWN_POLL {
+                    if state.daemon.shutdown.load(Ordering::Acquire) {
+                        state.remove_tray_icon();
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    } else {
+                        state.poll_tick = state.poll_tick.wrapping_add(1);
+                        if state.poll_tick.is_multiple_of(5) {
+                            state.sync_tooltip_if_changed();
+                        }
                     }
                 }
                 return 0;
@@ -577,14 +616,12 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_ENDSESSION => {
                 if w_param != 0 {
-                    state.settings_ui.destroy_if_open();
                     state.daemon.request_shutdown_and_save();
                     state.remove_tray_icon();
                 }
                 return 0;
             }
             WM_CLOSE => {
-                state.settings_ui.destroy_if_open();
                 state.daemon.request_shutdown_and_save();
                 state.remove_tray_icon();
                 unsafe {
@@ -596,7 +633,6 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_ID_SHUTDOWN_POLL);
                 }
-                state.settings_ui.destroy_if_open();
                 state.remove_tray_icon();
                 ACTIVE_TRAY_HWND.store(0, Ordering::Release);
                 unsafe {
@@ -616,13 +652,12 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }
 
-/// Runs `halfcutd` silently in the Windows System Tray until exited from the Settings window,
+/// Runs `halfcutd` silently in the Windows System Tray until exited from `halfcut_settings.exe`,
 /// stopped via `halfcut daemon-stop` IPC, or logged off by Windows.
 pub fn run_with_system_tray(
     mut daemon: RunningDaemon,
     open_settings_on_start: bool,
 ) -> Result<(), String> {
-    enable_per_monitor_dpi_awareness();
     daemon.set_on_shutdown_hook(Box::new(|| {
         let raw_hwnd = ACTIVE_TRAY_HWND.load(Ordering::Acquire);
         if raw_hwnd != 0 {
@@ -679,8 +714,6 @@ pub fn run_with_system_tray(
     let taskbar_created_name = to_wide_z("TaskbarCreated");
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_created_name.as_ptr()) };
 
-    // Allow explorer.exe / non-elevated callers (Medium Integrity) to deliver tray clicks,
-    // --settings open requests, and TaskbarCreated notifications even across UIPI boundaries.
     unsafe {
         for allowed_msg in [
             WM_TRAY_CALLBACK,
@@ -700,16 +733,6 @@ pub fn run_with_system_tray(
     }
 
     let (hicon, owns_hicon) = create_halfcut_tray_hicon();
-    let tray_hwnd_num = hwnd as isize;
-    let settings_ui = SettingsWindowController::new(&daemon, move |ev| match ev {
-        SettingsTrayEvent::RefreshTooltip => unsafe {
-            let _ = PostMessageW(tray_hwnd_num as HWND, WM_TRAY_REFRESH_TOOLTIP, 0, 0);
-        },
-        SettingsTrayEvent::RequestDaemonExit => unsafe {
-            let _ = PostMessageW(tray_hwnd_num as HWND, WM_TRAY_EXIT_FROM_SETTINGS, 0, 0);
-        },
-    });
-
     let mut state = Box::new(TrayWindowState {
         daemon,
         hwnd,
@@ -717,7 +740,8 @@ pub fn run_with_system_tray(
         owns_hicon,
         icon_added: false,
         taskbar_created_msg,
-        settings_ui,
+        last_tooltip: String::new(),
+        poll_tick: 0,
     });
 
     let state_ptr = (&mut *state as *mut TrayWindowState) as isize;
@@ -734,7 +758,7 @@ pub fn run_with_system_tray(
 
     state.add_or_restore_tray_icon();
     if open_settings_on_start {
-        state.open_settings_window();
+        state.open_settings_app();
     }
 
     if state.daemon.shutdown.load(Ordering::Acquire) {
@@ -767,7 +791,6 @@ pub fn run_with_system_tray(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
-    state.settings_ui.destroy_if_open();
     state.remove_tray_icon();
     state.daemon.shutdown.store(true, Ordering::Release);
     state.daemon.join_in_place();

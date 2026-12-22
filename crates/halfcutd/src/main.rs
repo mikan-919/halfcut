@@ -2,8 +2,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(target_os = "windows")]
-mod win_settings;
-#[cfg(target_os = "windows")]
 mod win_tray;
 
 use std::path::PathBuf;

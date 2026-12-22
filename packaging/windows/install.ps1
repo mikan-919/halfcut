@@ -221,7 +221,15 @@ if (-not (Test-IsAdmin)) {
                 New-Item -ItemType Directory -Force -Path $TempModels | Out-Null
 
                 $PreBin = Resolve-BinaryDir $ResolvedSourceDir
-                foreach ($B in @("halfcut_tsf_loader.dll", "halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
+                foreach ($B in @(
+                    "halfcut_tsf_loader.dll",
+                    "halfcut_win_tsf.dll",
+                    "halfcutd.exe",
+                    "halfcut.exe",
+                    "halfcut_settings.exe",
+                    "Microsoft.WindowsAppRuntime.Bootstrap.dll",
+                    "resources.pri"
+                )) {
                     $BSrc = Join-Path $PreBin $B
                     if (Test-Path $BSrc) {
                         Copy-Item -Force $BSrc (Join-Path $TempBin $B)
@@ -280,7 +288,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.16"
+$Version = "0.1.17"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -305,9 +313,11 @@ if (Test-Path $ExistingCli) {
     try { & $ExistingCli daemon-stop | Out-Null } catch {}
 }
 Start-Sleep -Milliseconds 150
+Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 for ($WaitIdx = 0; $WaitIdx -lt 10; $WaitIdx++) {
-    if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue)) { break }
+    if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) -and
+        -not (Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 50
 }
 
@@ -324,6 +334,12 @@ New-Item -ItemType Directory -Force -Path $DestSlotDir | Out-Null
 
 Copy-Item -Force (Join-Path $BinSrc "halfcutd.exe") (Join-Path $DestBin "halfcutd.exe")
 Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.exe")
+foreach ($WinUiAsset in @("halfcut_settings.exe", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "resources.pri")) {
+    $AssetSrc = Join-Path $BinSrc $WinUiAsset
+    if (Test-Path $AssetSrc) {
+        Copy-Item -Force $AssetSrc (Join-Path $DestBin $WinUiAsset)
+    }
+}
 Copy-Item -Force $DllSrc $DestDll
 
 $LoaderSrc = Join-Path $BinSrc "halfcut_tsf_loader.dll"

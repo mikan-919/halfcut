@@ -33,9 +33,14 @@ try {
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.16"
+    $Version = "0.1.17"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
+    }
+
+    if (-not $SkipBuild) {
+        $WinUiBuildScript = Join-Path $PSScriptRoot "build-winui3-settings.ps1"
+        & $WinUiBuildScript -OutDir $TargetRelease
     }
 
     $GitSha = "unknown"
@@ -76,7 +81,15 @@ try {
     New-Item -ItemType Directory -Force -Path $StageBin | Out-Null
     New-Item -ItemType Directory -Force -Path $StageModels | Out-Null
 
-    foreach ($BinName in @("halfcut_tsf_loader.dll", "halfcut_win_tsf.dll", "halfcutd.exe", "halfcut.exe")) {
+    foreach ($BinName in @(
+        "halfcut_tsf_loader.dll",
+        "halfcut_win_tsf.dll",
+        "halfcutd.exe",
+        "halfcut.exe",
+        "halfcut_settings.exe",
+        "Microsoft.WindowsAppRuntime.Bootstrap.dll",
+        "resources.pri"
+    )) {
         $Src = Join-Path $TargetRelease $BinName
         if (-not (Test-Path $Src)) {
             throw "Missing expected binary: $Src"
