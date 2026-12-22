@@ -227,6 +227,7 @@ if (-not (Test-IsAdmin)) {
                     "halfcutd.exe",
                     "halfcut.exe",
                     "halfcut_settings.exe",
+                    "halfcut_ui_host.exe",
                     "Microsoft.WindowsAppRuntime.Bootstrap.dll",
                     "resources.pri"
                 )) {
@@ -288,7 +289,7 @@ if (-not (Test-IsAdmin)) {
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.17"
+$Version = "0.1.18"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
@@ -314,10 +315,12 @@ if (Test-Path $ExistingCli) {
 }
 Start-Sleep -Milliseconds 150
 Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 for ($WaitIdx = 0; $WaitIdx -lt 10; $WaitIdx++) {
     if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) -and
-        -not (Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue)) { break }
+        -not (Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue) -and
+        -not (Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 50
 }
 
@@ -334,7 +337,7 @@ New-Item -ItemType Directory -Force -Path $DestSlotDir | Out-Null
 
 Copy-Item -Force (Join-Path $BinSrc "halfcutd.exe") (Join-Path $DestBin "halfcutd.exe")
 Copy-Item -Force (Join-Path $BinSrc "halfcut.exe") (Join-Path $DestBin "halfcut.exe")
-foreach ($WinUiAsset in @("halfcut_settings.exe", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "resources.pri")) {
+foreach ($WinUiAsset in @("halfcut_settings.exe", "halfcut_ui_host.exe", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "resources.pri")) {
     $AssetSrc = Join-Path $BinSrc $WinUiAsset
     if (Test-Path $AssetSrc) {
         Copy-Item -Force $AssetSrc (Join-Path $DestBin $WinUiAsset)

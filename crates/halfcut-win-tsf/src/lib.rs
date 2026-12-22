@@ -9,6 +9,7 @@ pub mod registry;
 pub mod teach_ui;
 pub mod translit;
 pub mod tsf_abi;
+pub mod ui_host_client;
 pub mod win32_theme;
 
 pub use candidate_ui::{CandidatePopupLayout, ScreenRect};

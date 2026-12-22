@@ -33,7 +33,7 @@ try {
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.17"
+    $Version = "0.1.18"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     }
@@ -41,6 +41,8 @@ try {
     if (-not $SkipBuild) {
         $WinUiBuildScript = Join-Path $PSScriptRoot "build-winui3-settings.ps1"
         & $WinUiBuildScript -OutDir $TargetRelease
+        $WinUiHostBuildScript = Join-Path $PSScriptRoot "build-winui3-ui-host.ps1"
+        & $WinUiHostBuildScript -OutDir $TargetRelease
     }
 
     $GitSha = "unknown"
@@ -87,6 +89,7 @@ try {
         "halfcutd.exe",
         "halfcut.exe",
         "halfcut_settings.exe",
+        "halfcut_ui_host.exe",
         "Microsoft.WindowsAppRuntime.Bootstrap.dll",
         "resources.pri"
     )) {

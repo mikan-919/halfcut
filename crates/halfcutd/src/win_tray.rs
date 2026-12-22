@@ -9,11 +9,14 @@
 //! WinUI 3 / Windows App SDK Settings application (`halfcut_settings.exe`).
 
 use std::ffi::c_void;
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::Duration;
 
 use halfcutd::RunningDaemon;
 use halfcutd::tray_assets::{encode_utf16_fixed, render_halfcut_icon_bgra};
@@ -39,6 +42,7 @@ type HGDIOBJ = *mut c_void;
 
 const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
 const ASFW_ANY: DWORD = 0xFFFF_FFFF;
+const SYNCHRONIZE_ACCESS: DWORD = 0x0010_0000;
 const STD_ERROR_HANDLE: DWORD = 0xFFFF_FFF4; // (DWORD)-12
 const INVALID_HANDLE_VALUE_ISIZE: isize = -1;
 
@@ -186,6 +190,8 @@ unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HMODULE;
     fn GetStdHandle(n_std_handle: DWORD) -> HANDLE;
     fn AttachConsole(dw_process_id: DWORD) -> BOOL;
+    fn OpenMutexW(dw_desired_access: DWORD, b_inherit_handle: BOOL, lp_name: *const u16) -> HANDLE;
+    fn CloseHandle(h_object: HANDLE) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -298,25 +304,71 @@ fn winui_activator_class_name() -> &'static [u16] {
     NAME.get_or_init(|| to_wide_z("HalfcutWinUI3SettingsActivator"))
 }
 
-fn discover_winui_settings_exe() -> Option<PathBuf> {
+fn discover_winui_binary(exe_name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let candidate = dir.join("halfcut_settings.exe");
+        let candidate = dir.join(exe_name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     if let Some(pf) = std::env::var_os("ProgramFiles") {
-        let candidate = PathBuf::from(pf)
-            .join("halfcut")
-            .join("bin")
-            .join("halfcut_settings.exe");
+        let candidate = PathBuf::from(pf).join("halfcut").join("bin").join(exe_name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     None
+}
+
+fn discover_winui_settings_exe() -> Option<PathBuf> {
+    discover_winui_binary("halfcut_settings.exe")
+}
+
+fn ui_host_mutex_name() -> &'static [u16] {
+    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
+    NAME.get_or_init(|| to_wide_z("Local\\HalfcutWinUI3UiHostMutex"))
+}
+
+fn is_winui_ui_host_running() -> bool {
+    let h = unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, 0, ui_host_mutex_name().as_ptr()) };
+    if !h.is_null() {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn ensure_winui_ui_host_running() {
+    if is_winui_ui_host_running() {
+        return;
+    }
+    if let Some(exe_path) = discover_winui_binary("halfcut_ui_host.exe") {
+        let mut cmd = Command::new(&exe_path);
+        if let Some(parent) = exe_path.parent() {
+            cmd.current_dir(parent);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
+fn shutdown_winui_ui_host() {
+    if !is_winui_ui_host_running() {
+        return;
+    }
+    if let Ok(addr) = "127.0.0.1:41920".parse::<SocketAddr>()
+        && let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(45))
+    {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+        // HCU1 frame with 1-byte payload CMD_SHUTDOWN_HOST (0x05)
+        let pkt: [u8; 9] = [b'H', b'C', b'U', b'1', 1, 0, 0, 0, 0x05];
+        let _ = stream.write_all(&pkt);
+    }
 }
 
 fn launch_or_focus_winui_settings(endpoint: &str) {
@@ -607,6 +659,9 @@ unsafe extern "system" fn tray_wnd_proc(
                         if state.poll_tick.is_multiple_of(5) {
                             state.sync_tooltip_if_changed();
                         }
+                        if state.poll_tick.is_multiple_of(15) {
+                            ensure_winui_ui_host_running();
+                        }
                     }
                 }
                 return 0;
@@ -757,6 +812,7 @@ pub fn run_with_system_tray(
     }
 
     state.add_or_restore_tray_icon();
+    ensure_winui_ui_host_running();
     if open_settings_on_start {
         state.open_settings_app();
     }
@@ -792,6 +848,7 @@ pub fn run_with_system_tray(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     state.remove_tray_icon();
+    shutdown_winui_ui_host();
     state.daemon.shutdown.store(true, Ordering::Release);
     state.daemon.join_in_place();
     drop(state);

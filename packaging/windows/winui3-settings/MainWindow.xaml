@@ -430,7 +430,7 @@
                                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="SysVersionText" Grid.Column="2" Text="v0.1.17"
+                                    <TextBlock x:Name="SysVersionText" Grid.Column="2" Text="v0.1.18"
                                                Style="{ThemeResource BodyTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                VerticalAlignment="Center"/>

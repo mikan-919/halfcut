@@ -83,6 +83,8 @@ if (Test-Path $CliExe) {
     try { & $CliExe daemon-stop | Out-Null } catch {}
 }
 Start-Sleep -Milliseconds 150
+Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 Remove-HalfcutWinUserLanguageList

@@ -335,9 +335,7 @@ struct TipRuntimeState {
     last_popup_layout: Option<CandidatePopupLayout>,
     pending_teach: Option<PendingTeachContext>,
     #[cfg(target_os = "windows")]
-    popup_window: Option<crate::candidate_ui::win32_popup::Win32CandidateWindow>,
-    #[cfg(target_os = "windows")]
-    teach_window: Option<crate::teach_ui::win32_teach::Win32TeachWindow>,
+    ui_bridge: Option<crate::ui_host_client::win32_bridge::WinUiOverlayBridge>,
 }
 
 // Raw COM pointers inside `TipRuntimeState` are accessed only on the apartment-threaded TSF STA
@@ -381,9 +379,7 @@ impl HalfcutTipService {
                 last_popup_layout: None,
                 pending_teach: None,
                 #[cfg(target_os = "windows")]
-                popup_window: None,
-                #[cfg(target_os = "windows")]
-                teach_window: None,
+                ui_bridge: None,
             }),
         }))
     }
@@ -608,9 +604,11 @@ unsafe extern "system" fn tip_activate_ex(
         return E_POINTER;
     }
     let outer = this as *mut HalfcutTipService;
-    // Probe / launch halfcutd.exe on a detached background worker thread so ActivateEx never
-    // blocks the host application's GUI message thread.
-    ensure_daemon_running_async(current_dll_path());
+    // Probe / launch halfcutd.exe and pre-warm halfcut_ui_host.exe on detached background worker
+    // threads so ActivateEx never blocks the host application's GUI message thread.
+    let dll_path = current_dll_path();
+    ensure_daemon_running_async(dll_path.clone());
+    crate::ui_host_client::ensure_ui_host_running_async(dll_path);
 
     let svc = unsafe { &*outer };
     let already_active = match svc.state.lock() {
@@ -709,9 +707,7 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     };
 
     #[cfg(target_os = "windows")]
-    let popup = guard.popup_window.take();
-    #[cfg(target_os = "windows")]
-    let teach_win = guard.teach_window.take();
+    let bridge = guard.ui_bridge.take();
     let pending_teach = guard.pending_teach.take();
     guard.ctrl_double_tap.reset();
     guard.last_popup_layout = None;
@@ -726,15 +722,9 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     drop(pending_teach);
 
     #[cfg(target_os = "windows")]
-    if let Some(mut twin) = teach_win {
-        twin.hide();
-        drop(twin);
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Some(mut win) = popup {
-        win.hide();
-        drop(win);
+    if let Some(b) = bridge {
+        b.hide_all();
+        drop(b);
     }
 
     if !comp.is_null() {
@@ -781,28 +771,18 @@ unsafe extern "system" fn key_sink_on_set_focus(this: *mut c_void, f_foreground:
     }
     let outer = unsafe { HalfcutTipService::from_key_sink(this) };
     let svc = unsafe { &*outer };
-    #[cfg(target_os = "windows")]
-    let mut popup = None;
     if let Ok(mut guard) = svc.state.lock() {
-        if guard.controller.is_composing() {
-            let _ = guard.controller.on_set_focus(false);
-        } else {
-            let _ = guard.controller.abort_local_only();
+        if guard.pending_teach.is_none() {
+            if guard.controller.is_composing() {
+                let _ = guard.controller.on_set_focus(false);
+            } else {
+                let _ = guard.controller.abort_local_only();
+            }
         }
         guard.last_popup_layout = None;
         #[cfg(target_os = "windows")]
-        {
-            popup = guard.popup_window.take();
-        }
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(mut win) = popup {
-        win.hide();
-        if let Ok(mut guard) = svc.state.lock()
-            && !guard.thread_mgr.is_null()
-            && guard.popup_window.is_none()
-        {
-            guard.popup_window = Some(win);
+        if let Some(ref b) = guard.ui_bridge {
+            b.hide_candidates();
         }
     }
     S_OK
@@ -824,25 +804,32 @@ unsafe extern "system" fn key_sink_on_test_key_down(
     let is_repeat = (lparam & (1 << 30)) != 0;
     let mods = query_keyboard_modifiers();
     let ch = translate_vk_to_ascii_char(vk, lparam, mods);
-    let eat = svc
-        .state
-        .lock()
-        .map(|mut g| {
-            let composing = g.controller.is_composing();
-            let teach_open = g.pending_teach.is_some();
-            if g.ctrl_double_tap.on_test_key_down(
-                vk,
-                is_repeat,
-                mods,
-                composing,
-                teach_open,
-                std::time::Instant::now(),
-            ) {
-                return true;
-            }
-            g.controller.on_test_key_down_with_char(vk, mods, ch)
-        })
-        .unwrap_or(false);
+    let mut g = match svc.state.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            unsafe { *pf_eaten = 0 };
+            return S_OK;
+        }
+    };
+    let composing = g.controller.is_composing();
+    #[cfg(target_os = "windows")]
+    let teach_blocked =
+        g.pending_teach.is_some() || crate::teach_ui::win32_focus::is_current_process_ui_host();
+    #[cfg(not(target_os = "windows"))]
+    let teach_blocked = g.pending_teach.is_some();
+    let eat = if g.ctrl_double_tap.on_test_key_down(
+        vk,
+        is_repeat,
+        mods,
+        composing,
+        teach_blocked,
+        std::time::Instant::now(),
+    ) {
+        true
+    } else {
+        g.controller.on_test_key_down_with_char(vk, mods, ch)
+    };
+    drop(g);
     unsafe {
         *pf_eaten = if eat { 1 } else { 0 };
     }
@@ -915,7 +902,13 @@ unsafe fn dispatch_key_down_with_mods(
 
     let (eat, actions, open_teach, tid, fallback_tm) = match svc.state.lock() {
         Ok(mut g) => {
-            if g.pending_teach.is_none()
+            #[cfg(target_os = "windows")]
+            let teach_allowed = !crate::teach_ui::win32_focus::is_current_process_ui_host();
+            #[cfg(not(target_os = "windows"))]
+            let teach_allowed = true;
+
+            if teach_allowed
+                && g.pending_teach.is_none()
                 && g.ctrl_double_tap
                     .consume_armed_on_key_down(vk, std::time::Instant::now())
                 && let Some((snap, act)) = g.controller.begin_teach_popup()
@@ -968,7 +961,7 @@ unsafe fn dispatch_key_down_with_mods(
             }
             #[cfg(target_os = "windows")]
             let (host_focus_hwnd, host_fg_hwnd) =
-                crate::teach_ui::win32_teach::query_focus_and_foreground_hwnds();
+                crate::teach_ui::win32_focus::query_focus_and_foreground_hwnds();
             g.pending_teach = Some(PendingTeachContext {
                 snapshot: snap.clone(),
                 host_pic: target_pic,
@@ -999,7 +992,7 @@ unsafe fn dispatch_key_down_with_mods(
         } else if open_teach.is_some() {
             #[cfg(target_os = "windows")]
             unsafe {
-                open_win32_teach_popup_now(outer);
+                open_winui_teach_popup_now(outer);
             }
         }
         if !owned_ctx.is_null() {
@@ -1129,45 +1122,22 @@ unsafe extern "system" fn focus_sink_on_set(_this: *mut c_void) -> HRESULT {
 unsafe extern "system" fn focus_sink_on_kill(this: *mut c_void) -> HRESULT {
     let outer = unsafe { HalfcutTipService::from_focus_sink(this) };
     let svc = unsafe { &*outer };
-    #[cfg(target_os = "windows")]
-    let mut popup = None;
-    #[cfg(target_os = "windows")]
-    let mut teach_win = None;
-    let mut dropped_teach = None;
     if let Ok(mut guard) = svc.state.lock() {
         guard.ctrl_double_tap.reset();
-        dropped_teach = guard.pending_teach.take();
-        if guard.controller.is_composing() {
-            let _ = guard.controller.on_set_focus(false);
-        } else {
-            let _ = guard.controller.abort_local_only();
+        // When out-of-process WinUI 3 TeachWindow (`halfcut_ui_host.exe`) takes foreground focus,
+        // MSCTF fires `OnKillThreadFocus` on the target application's STA thread; keep
+        // `pending_teach` alive until `halfcut_ui_host.exe` emits Submit / Cancel / Dismiss!
+        if guard.pending_teach.is_none() {
+            if guard.controller.is_composing() {
+                let _ = guard.controller.on_set_focus(false);
+            } else {
+                let _ = guard.controller.abort_local_only();
+            }
         }
         guard.last_popup_layout = None;
         #[cfg(target_os = "windows")]
-        {
-            popup = guard.popup_window.take();
-            teach_win = guard.teach_window.take();
-        }
-    }
-    drop(dropped_teach);
-    #[cfg(target_os = "windows")]
-    if let Some(mut twin) = teach_win {
-        twin.hide();
-        if let Ok(mut guard) = svc.state.lock()
-            && !guard.thread_mgr.is_null()
-            && guard.teach_window.is_none()
-        {
-            guard.teach_window = Some(twin);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(mut win) = popup {
-        win.hide();
-        if let Ok(mut guard) = svc.state.lock()
-            && !guard.thread_mgr.is_null()
-            && guard.popup_window.is_none()
-        {
-            guard.popup_window = Some(win);
+        if let Some(ref b) = guard.ui_bridge {
+            b.hide_candidates();
         }
     }
     S_OK
@@ -1181,34 +1151,24 @@ unsafe extern "system" fn comp_sink_on_terminated(
     let outer = unsafe { HalfcutTipService::from_comp_sink(this) };
     let svc = unsafe { &*outer };
     let mut comp_to_release: *mut ITfComposition = ptr::null_mut();
-    #[cfg(target_os = "windows")]
-    let mut popup = None;
     if let Ok(mut guard) = svc.state.lock() {
         comp_to_release = std::mem::replace(&mut guard.composition, ptr::null_mut());
-        if guard.controller.is_composing() {
-            let _ = guard.controller.on_set_focus(false);
-        } else {
-            let _ = guard.controller.abort_local_only();
+        if guard.pending_teach.is_none() {
+            if guard.controller.is_composing() {
+                let _ = guard.controller.on_set_focus(false);
+            } else {
+                let _ = guard.controller.abort_local_only();
+            }
         }
         guard.last_popup_layout = None;
         #[cfg(target_os = "windows")]
-        {
-            popup = guard.popup_window.take();
+        if let Some(ref b) = guard.ui_bridge {
+            b.hide_candidates();
         }
     }
     if !comp_to_release.is_null() {
         unsafe {
             com_release(comp_to_release as *mut c_void);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(mut win) = popup {
-        win.hide();
-        if let Ok(mut guard) = svc.state.lock()
-            && !guard.thread_mgr.is_null()
-            && guard.popup_window.is_none()
-        {
-            guard.popup_window = Some(win);
         }
     }
     S_OK
@@ -1622,7 +1582,7 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
                 if visible && !items.is_empty() {
                     #[cfg(target_os = "windows")]
                     let (work_area, dpi) =
-                        crate::win32_theme::win32_gdi::query_work_area_and_dpi_for_rect(
+                        crate::win32_theme::win32_dpi::query_work_area_and_dpi_for_rect(
                             caret_rect,
                             ptr::null_mut(),
                         );
@@ -1647,7 +1607,7 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
     #[cfg(target_os = "windows")]
     if !es.open_teach_after {
         if ctrl_composing && !ctrl_selecting && forced_mode != ForcedModeBadge::Auto {
-            let (work_area, dpi) = crate::win32_theme::win32_gdi::query_work_area_and_dpi_for_rect(
+            let (work_area, dpi) = crate::win32_theme::win32_dpi::query_work_area_and_dpi_for_rect(
                 caret_rect,
                 ptr::null_mut(),
             );
@@ -1668,9 +1628,9 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
     #[cfg(not(target_os = "windows"))]
     let _ = (ctrl_composing, ctrl_selecting, forced_mode, had_last_popup);
 
-    #[cfg(target_os = "windows")]
-    let mut popup_win = None;
     let mut still_active = false;
+    #[cfg(target_os = "windows")]
+    let mut need_bridge_init = false;
 
     if let Ok(mut guard) = svc.state.lock() {
         guard.last_caret_rect = caret_rect;
@@ -1683,8 +1643,8 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
             active_comp = ptr::null_mut();
         }
         #[cfg(target_os = "windows")]
-        if popup_change.is_some() {
-            popup_win = guard.popup_window.take();
+        if still_active && guard.ui_bridge.is_none() && matches!(popup_change, Some(Some(_))) {
+            need_bridge_init = true;
         }
     }
 
@@ -1695,42 +1655,34 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
     }
 
     #[cfg(target_os = "windows")]
-    if let Some(change) = popup_change {
+    if need_bridge_init {
+        let new_bridge = create_winui_overlay_bridge(es.tip);
+        if let Ok(mut guard) = svc.state.lock()
+            && !guard.thread_mgr.is_null()
+            && guard.ui_bridge.is_none()
+        {
+            guard.ui_bridge = Some(new_bridge);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(change) = popup_change
+        && let Ok(guard) = svc.state.lock()
+        && let Some(ref bridge) = guard.ui_bridge
+    {
         match change {
             Some(lay) if still_active => {
-                let mut win = popup_win.unwrap_or_else(|| {
-                    let hinst = win_reg::resolve_dll_hinstance();
-                    crate::candidate_ui::win32_popup::Win32CandidateWindow::with_action_callback(
-                        hinst,
-                        Some(on_win32_candidate_popup_action),
-                        es.tip as *mut c_void,
-                    )
-                });
-                win.show_layout(&lay);
-                if let Ok(mut guard) = svc.state.lock()
-                    && !guard.thread_mgr.is_null()
-                    && guard.popup_window.is_none()
-                {
-                    guard.popup_window = Some(win);
-                }
+                bridge.show_candidates(caret_rect, &lay);
             }
             _ => {
-                if let Some(mut win) = popup_win {
-                    win.hide();
-                    if let Ok(mut guard) = svc.state.lock()
-                        && !guard.thread_mgr.is_null()
-                        && guard.popup_window.is_none()
-                    {
-                        guard.popup_window = Some(win);
-                    }
-                }
+                bridge.hide_candidates();
             }
         }
     }
     #[cfg(target_os = "windows")]
     if es.open_teach_after && still_active {
         unsafe {
-            open_win32_teach_popup_now(es.tip);
+            open_winui_teach_popup_now(es.tip);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1746,7 +1698,21 @@ unsafe extern "system" fn edit_session_do(this: *mut c_void, ec: TfEditCookie) -
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn on_win32_candidate_popup_action(ctx: *mut c_void, wire_key: halfcut_ipc::WireKey) {
+fn create_winui_overlay_bridge(
+    outer: *mut HalfcutTipService,
+) -> crate::ui_host_client::win32_bridge::WinUiOverlayBridge {
+    let hinst = win_reg::resolve_dll_hinstance();
+    crate::ui_host_client::win32_bridge::WinUiOverlayBridge::new(
+        hinst,
+        current_dll_path(),
+        on_winui_candidate_popup_action,
+        on_winui_teach_popup_event,
+        outer as *mut c_void,
+    )
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn on_winui_candidate_popup_action(ctx: *mut c_void, wire_key: halfcut_ipc::WireKey) {
     if ctx.is_null() {
         return;
     }
@@ -1793,33 +1759,45 @@ unsafe fn on_win32_candidate_popup_action(ctx: *mut c_void, wire_key: halfcut_ip
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn open_win32_teach_popup_now(outer: *mut HalfcutTipService) {
+unsafe fn open_winui_teach_popup_now(outer: *mut HalfcutTipService) {
     if outer.is_null() {
         return;
     }
     let svc = unsafe { &*outer };
-    let (snap, caret_raw, prev_popup, host_hwnd, mut teach_win, active) = match svc.state.lock() {
-        Ok(mut g) => {
-            let Some(ref p) = g.pending_teach else {
-                return;
-            };
-            (
-                p.snapshot.clone(),
-                g.last_caret_rect,
-                g.last_popup_layout.clone(),
-                p.host_focus_hwnd,
-                g.teach_window.take(),
-                !g.thread_mgr.is_null(),
-            )
-        }
-        Err(_) => return,
-    };
+    let (snap, caret_raw, prev_popup, host_focus_hwnd, host_fg_hwnd, need_bridge, active) =
+        match svc.state.lock() {
+            Ok(g) => {
+                let Some(ref p) = g.pending_teach else {
+                    return;
+                };
+                (
+                    p.snapshot.clone(),
+                    g.last_caret_rect,
+                    g.last_popup_layout.clone(),
+                    p.host_focus_hwnd,
+                    p.host_fg_hwnd,
+                    g.ui_bridge.is_none(),
+                    !g.thread_mgr.is_null(),
+                )
+            }
+            Err(_) => return,
+        };
     if !active {
         return;
     }
-    let caret = crate::teach_ui::win32_teach::resolve_best_caret_rect(caret_raw, host_hwnd);
+    if need_bridge {
+        let new_bridge = create_winui_overlay_bridge(outer);
+        if let Ok(mut g) = svc.state.lock()
+            && !g.thread_mgr.is_null()
+            && g.ui_bridge.is_none()
+        {
+            g.ui_bridge = Some(new_bridge);
+        }
+    }
+
+    let caret = crate::teach_ui::win32_focus::resolve_best_caret_rect(caret_raw, host_focus_hwnd);
     let (work_area, dpi) =
-        crate::win32_theme::win32_gdi::query_work_area_and_dpi_for_rect(caret, host_hwnd);
+        crate::win32_theme::win32_dpi::query_work_area_and_dpi_for_rect(caret, host_focus_hwnd);
     let layout = TeachPopupLayout::compute_for_session(
         caret,
         prev_popup.as_ref(),
@@ -1829,38 +1807,44 @@ unsafe fn open_win32_teach_popup_now(outer: *mut HalfcutTipService) {
         dpi,
     );
 
-    let mut win = teach_win.take().unwrap_or_else(|| {
-        let hinst = win_reg::resolve_dll_hinstance();
-        crate::teach_ui::win32_teach::Win32TeachWindow::new(
-            hinst,
-            on_win32_teach_popup_event,
-            outer as *mut c_void,
-        )
-    });
-    win.show(&layout, &snap.initial_surface);
+    crate::teach_ui::win32_focus::grant_foreground_activation();
+
+    let payload = crate::ui_host_client::TeachOverlayPayload {
+        target_fg_hwnd: host_fg_hwnd as usize as u64,
+        target_focus_hwnd: host_focus_hwnd as usize as u64,
+        caret,
+        cand_anchor: prev_popup.map(|p| (p.x, p.y, p.width, p.height)),
+        raw_keys: layout.raw_keys,
+        initial_surface: snap.initial_surface,
+        context_text: layout.context_text,
+    };
 
     if let Ok(mut g) = svc.state.lock() {
-        if !g.thread_mgr.is_null() && g.teach_window.is_none() {
-            g.teach_window = Some(win);
-        } else {
-            win.hide();
+        g.last_popup_layout = None;
+        if !g.thread_mgr.is_null()
+            && let Some(ref bridge) = g.ui_bridge
+        {
+            bridge.show_teach(payload);
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn on_win32_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
+unsafe fn on_winui_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
     if ctx.is_null() {
         return;
     }
     let outer = ctx as *mut HalfcutTipService;
     let svc = unsafe { &*outer };
 
-    let (pending_opt, mut popup_win, tid, ptim) = match svc.state.lock() {
+    let (pending_opt, tid, ptim) = match svc.state.lock() {
         Ok(mut g) => {
             g.ctrl_double_tap.reset();
+            g.last_popup_layout = None;
+            if let Some(ref bridge) = g.ui_bridge {
+                bridge.hide_candidates();
+            }
             let p = g.pending_teach.take();
-            let pw = g.popup_window.take();
             let tm = if !g.thread_mgr.is_null() {
                 unsafe {
                     com_add_ref(g.thread_mgr as *mut c_void);
@@ -1869,20 +1853,10 @@ unsafe fn on_win32_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
             } else {
                 ptr::null_mut()
             };
-            (p, pw, g.tid, tm)
+            (p, g.tid, tm)
         }
         Err(_) => return,
     };
-
-    if let Some(mut pw) = popup_win.take() {
-        pw.hide();
-        if let Ok(mut g) = svc.state.lock()
-            && !g.thread_mgr.is_null()
-            && g.popup_window.is_none()
-        {
-            g.popup_window = Some(pw);
-        }
-    }
 
     let Some(mut pending) = pending_opt else {
         if !ptim.is_null() {
@@ -1900,7 +1874,7 @@ unsafe fn on_win32_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
             }
         }
         TeachPopupEvent::Cancel => {
-            crate::teach_ui::win32_teach::restore_host_window_focus(
+            crate::teach_ui::win32_focus::restore_host_window_focus(
                 pending.host_focus_hwnd,
                 pending.host_fg_hwnd,
             );
@@ -1948,7 +1922,7 @@ unsafe fn on_win32_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
                     .controller
                     .complete_teach_submit(&pending.snapshot.raw_keys, &final_text);
             }
-            crate::teach_ui::win32_teach::restore_host_window_focus(
+            crate::teach_ui::win32_focus::restore_host_window_focus(
                 pending.host_focus_hwnd,
                 pending.host_fg_hwnd,
             );
@@ -2035,7 +2009,7 @@ unsafe fn on_win32_teach_popup_event(ctx: *mut c_void, event: TeachPopupEvent) {
             }
 
             if !committed_via_tsf {
-                crate::teach_ui::win32_teach::send_unicode_text_via_sendinput(&final_text);
+                crate::teach_ui::win32_focus::send_unicode_text_via_sendinput(&final_text);
             }
         }
     }
