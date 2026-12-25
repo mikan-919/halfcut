@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 #![allow(clippy::upper_case_acronyms)]
 
 //! Zero-dependency Win32 System Tray (`Shell_NotifyIconW`) controller for `halfcutd.exe`.
@@ -10,7 +11,6 @@
 
 use std::ffi::c_void;
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
+use halfcut_ipc::{WinNamedPipeStream, default_ui_host_endpoint, load_auth_token};
 use halfcutd::RunningDaemon;
 use halfcutd::tray_assets::{encode_utf16_fixed, render_halfcut_icon_bgra};
 
@@ -54,6 +55,7 @@ const WM_CLOSE: UINT = 0x0010;
 const WM_QUERYENDSESSION: UINT = 0x0011;
 const WM_ENDSESSION: UINT = 0x0016;
 const WM_CONTEXTMENU: UINT = 0x007B;
+const WM_COMMAND: UINT = 0x0111;
 const WM_TIMER: UINT = 0x0113;
 const WM_LBUTTONUP: UINT = 0x0202;
 const WM_RBUTTONUP: UINT = 0x0205;
@@ -65,6 +67,24 @@ const WM_TRAY_CALLBACK: UINT = WM_APP + 0x19;
 const WM_TRAY_WAKE_SHUTDOWN: UINT = WM_APP + 0x1A;
 pub const WM_TRAY_OPEN_SETTINGS: UINT = WM_APP + 0x1B;
 const WM_WINUI_ACTIVATE: UINT = WM_APP + 1;
+
+const MF_STRING: UINT = 0x0000_0000;
+const MF_GRAYED: UINT = 0x0000_0001;
+const MF_DISABLED: UINT = 0x0000_0002;
+const MF_CHECKED: UINT = 0x0000_0008;
+const MF_SEPARATOR: UINT = 0x0000_0800;
+
+const TPM_RIGHTBUTTON: UINT = 0x0002;
+const TPM_BOTTOMALIGN: UINT = 0x0020;
+
+const IDM_STATUS_HEADER: usize = 1000;
+const IDM_OPEN_SETTINGS: usize = 1001;
+const IDM_TOGGLE_INCOGNITO: usize = 1002;
+const IDM_EXIT: usize = 1003;
+
+const TIME_ZONE_ID_STANDARD: DWORD = 1;
+const TIME_ZONE_ID_DAYLIGHT: DWORD = 2;
+const TIME_ZONE_ID_INVALID: DWORD = 0xFFFF_FFFF;
 
 const GWLP_USERDATA: i32 = -21;
 const MSGFLT_ALLOW: DWORD = 1;
@@ -177,6 +197,35 @@ struct BITMAPINFO {
     bmi_colors: [u32; 1],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SYSTEMTIME {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[repr(C)]
+struct TIME_ZONE_INFORMATION {
+    bias: i32,
+    standard_name: [u16; 32],
+    standard_date: SYSTEMTIME,
+    standard_bias: i32,
+    daylight_name: [u16; 32],
+    daylight_date: SYSTEMTIME,
+    daylight_bias: i32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SYSTEMTIME>() == 16);
+    assert!(std::mem::size_of::<TIME_ZONE_INFORMATION>() == 172);
+};
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<MSG>() == 48);
@@ -192,6 +241,7 @@ unsafe extern "system" {
     fn AttachConsole(dw_process_id: DWORD) -> BOOL;
     fn OpenMutexW(dw_desired_access: DWORD, b_inherit_handle: BOOL, lp_name: *const u16) -> HANDLE;
     fn CloseHandle(h_object: HANDLE) -> BOOL;
+    fn GetTimeZoneInformation(lp_time_zone_information: *mut TIME_ZONE_INFORMATION) -> DWORD;
 }
 
 #[link(name = "user32")]
@@ -245,6 +295,25 @@ unsafe extern "system" {
     fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
     fn DestroyIcon(h_icon: HICON) -> BOOL;
     fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(
+        h_menu: HMENU,
+        u_flags: UINT,
+        u_id_new_item: usize,
+        lp_new_item: *const u16,
+    ) -> BOOL;
+    fn TrackPopupMenu(
+        h_menu: HMENU,
+        u_flags: UINT,
+        x: i32,
+        y: i32,
+        n_reserved: i32,
+        h_wnd: HWND,
+        prc_rect: *const c_void,
+    ) -> BOOL;
+    fn DestroyMenu(h_menu: HMENU) -> BOOL;
+    fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
+    fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -270,6 +339,30 @@ unsafe extern "system" {
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn Shell_NotifyIconW(dw_message: DWORD, lp_data: *const NOTIFYICONDATAW) -> BOOL;
+}
+
+/// Detects the local Windows timezone UTC offset in seconds via `GetTimeZoneInformation`.
+/// Win32 defines `Bias` as `UTC = local + bias` (in minutes), so the offset is `-effective_bias * 60`.
+pub fn detect_windows_tz_offset_secs() -> Option<i32> {
+    let mut tzi = TIME_ZONE_INFORMATION {
+        bias: 0,
+        standard_name: [0u16; 32],
+        standard_date: SYSTEMTIME::default(),
+        standard_bias: 0,
+        daylight_name: [0u16; 32],
+        daylight_date: SYSTEMTIME::default(),
+        daylight_bias: 0,
+    };
+    let tz_id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if tz_id == TIME_ZONE_ID_INVALID {
+        return None;
+    }
+    let effective_bias_mins = match tz_id {
+        TIME_ZONE_ID_STANDARD => tzi.bias.saturating_add(tzi.standard_bias),
+        TIME_ZONE_ID_DAYLIGHT => tzi.bias.saturating_add(tzi.daylight_bias),
+        _ => tzi.bias,
+    };
+    Some(effective_bias_mins.saturating_mul(-60))
 }
 
 /// Attaches to an interactive parent console (`cmd.exe` / `powershell.exe`) ONLY when printing
@@ -360,15 +453,28 @@ fn shutdown_winui_ui_host() {
     if !is_winui_ui_host_running() {
         return;
     }
-    if let Ok(addr) = "127.0.0.1:41920".parse::<SocketAddr>()
-        && let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(45))
-    {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-        // HCU1 frame with 1-byte payload CMD_SHUTDOWN_HOST (0x05)
-        let pkt: [u8; 9] = [b'H', b'C', b'U', b'1', 1, 0, 0, 0, 0x05];
-        let _ = stream.write_all(&pkt);
+    let endpoint = default_ui_host_endpoint();
+    let Ok(mut stream) = WinNamedPipeStream::connect_with_timeout(
+        &endpoint,
+        Duration::from_millis(45),
+        Some(Duration::from_millis(120)),
+    ) else {
+        return;
+    };
+
+    // Authenticate first with CMD_AUTH (0x07) + 32-byte token when available.
+    if let Ok(token) = load_auth_token() {
+        let mut auth_pkt = [0u8; 8 + 1 + 32];
+        auth_pkt[0..4].copy_from_slice(b"HCU1");
+        auth_pkt[4..8].copy_from_slice(&33u32.to_le_bytes());
+        auth_pkt[8] = 0x07;
+        auth_pkt[9..41].copy_from_slice(&token);
+        let _ = stream.write_all(&auth_pkt);
     }
+
+    // HCU1 frame with 1-byte payload CMD_SHUTDOWN_HOST (0x05)
+    let pkt: [u8; 9] = [b'H', b'C', b'U', b'1', 1, 0, 0, 0, 0x05];
+    let _ = stream.write_all(&pkt);
 }
 
 fn launch_or_focus_winui_settings(endpoint: &str) {
@@ -560,6 +666,83 @@ impl TrayWindowState {
         launch_or_focus_winui_settings(&self.daemon.bound_endpoint);
     }
 
+    fn toggle_incognito_mode(&mut self) {
+        let next = match self.daemon.core.lock() {
+            Ok(mut guard) => {
+                let target = !guard.is_incognito_mode();
+                if let Err(err) = guard.set_incognito_mode(target) {
+                    eprintln!("halfcutd: warning: failed to save incognito mode: {err}");
+                }
+                target
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let target = !guard.is_incognito_mode();
+                if let Err(err) = guard.set_incognito_mode(target) {
+                    eprintln!("halfcutd: warning: failed to save incognito mode: {err}");
+                }
+                target
+            }
+        };
+        let _ = next;
+        self.sync_tooltip_if_changed();
+    }
+
+    fn show_context_menu(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let summary = match self.daemon.core.lock() {
+            Ok(guard) => guard.tray_summary(&self.daemon.bound_endpoint),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .tray_summary(&self.daemon.bound_endpoint),
+        };
+
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return;
+        }
+
+        let header_w = to_wide_z(&summary.menu_model_line());
+        let open_w = to_wide_z("設定を開く...");
+        let incognito_w = to_wide_z("シークレットモード（学習一時停止）");
+        let exit_w = to_wide_z("終了");
+        let incognito_flags = if summary.incognito_mode {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+
+        unsafe {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED | MF_DISABLED,
+                IDM_STATUS_HEADER,
+                header_w.as_ptr(),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, open_w.as_ptr());
+            let _ = AppendMenuW(menu, incognito_flags, IDM_TOGGLE_INCOGNITO, incognito_w.as_ptr());
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_w.as_ptr());
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                ptr::null(),
+            );
+            let _ = DestroyMenu(menu);
+        }
+    }
+
     fn remove_tray_icon(&mut self) {
         if self.icon_added && !self.hwnd.is_null() {
             let nid = NOTIFYICONDATAW {
@@ -625,14 +808,26 @@ unsafe extern "system" fn tray_wnd_proc(
         match msg {
             WM_TRAY_CALLBACK => {
                 let event = (l_param as u32) & 0xFFFF;
-                // Both left-click and right-click launch/focus the genuine WinUI 3 Settings app.
-                if event == WM_LBUTTONUP
-                    || event == WM_RBUTTONUP
-                    || event == WM_CONTEXTMENU
-                    || event == NIN_SELECT
-                    || event == NIN_KEYSELECT
-                {
+                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                    state.show_context_menu();
+                } else if event == WM_LBUTTONUP || event == NIN_SELECT || event == NIN_KEYSELECT {
                     state.open_settings_app();
+                }
+                return 0;
+            }
+            WM_COMMAND => {
+                let cmd_id = w_param & 0xFFFF;
+                match cmd_id {
+                    IDM_OPEN_SETTINGS => state.open_settings_app(),
+                    IDM_TOGGLE_INCOGNITO => state.toggle_incognito_mode(),
+                    IDM_EXIT => {
+                        state.daemon.request_shutdown_and_save();
+                        state.remove_tray_icon();
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                    _ => {}
                 }
                 return 0;
             }

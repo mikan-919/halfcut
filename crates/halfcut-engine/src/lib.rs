@@ -59,6 +59,21 @@ pub struct EngineStats {
     pub last_latency_us: u64,
 }
 
+const MAX_SURROUNDING_CONTEXT_BYTES: usize = 64;
+const MAX_CLAUSES_BEFORE_REPRIME: usize = 8;
+const MAX_BYTES_BEFORE_REPRIME: usize = 256;
+
+fn utf8_tail_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 #[derive(Clone, Debug)]
 pub struct HalfcutEngine {
     spec: Galois03aArchSpec,
@@ -72,6 +87,10 @@ pub struct HalfcutEngine {
     committed_clauses: u64,
     zbt_updates: u64,
     last_latency_us: u64,
+    last_surrounding_context: String,
+    recent_committed_text: String,
+    clauses_since_reprime: usize,
+    bytes_since_reprime: usize,
 }
 
 impl HalfcutEngine {
@@ -100,6 +119,10 @@ impl HalfcutEngine {
             committed_clauses: 0,
             zbt_updates: 0,
             last_latency_us: 0,
+            last_surrounding_context: String::new(),
+            recent_committed_text: String::new(),
+            clauses_since_reprime: 0,
+            bytes_since_reprime: 0,
         };
         eng.prime_initial_word();
         Ok(eng)
@@ -137,6 +160,10 @@ impl HalfcutEngine {
             committed_clauses: 0,
             zbt_updates: 0,
             last_latency_us: 0,
+            last_surrounding_context: String::new(),
+            recent_committed_text: String::new(),
+            clauses_since_reprime: 0,
+            bytes_since_reprime: 0,
         };
         eng.prime_initial_word();
         eng
@@ -205,9 +232,13 @@ impl HalfcutEngine {
         self.zbt = snap.zbt.clone();
         self.committed_clauses = snap.committed_clauses;
         self.zbt_updates = snap.zbt_updates;
+        self.last_surrounding_context.clear();
+        self.recent_committed_text.clear();
+        self.clauses_since_reprime = 0;
+        self.bytes_since_reprime = 0;
     }
 
-    pub fn reset_session(&mut self) {
+    fn reset_streaming_state(&mut self) {
         self.bw_state.reset(
             &self.byte_wing.umes_init_k,
             &self.byte_wing.umes_init_v,
@@ -216,6 +247,63 @@ impl HalfcutEngine {
         );
         self.tr_state.reset();
         self.prime_initial_word();
+        self.clauses_since_reprime = 0;
+        self.bytes_since_reprime = 0;
+    }
+
+    fn prime_utf8_bytes(&mut self, tail: &str) {
+        self.reset_streaming_state();
+        if tail.is_empty() {
+            return;
+        }
+        let mut bw = self.bw_state.clone();
+        let mut tr = self.tr_state.clone();
+        let mut count = 0usize;
+        for &b in tail.as_bytes() {
+            if !(TOK_IN..=0x1F).contains(&b) {
+                let _ = self.observe_byte(b, &mut bw, &mut tr);
+                count += 1;
+            }
+        }
+        let _ = self.observe_byte(TOK_COMMIT, &mut bw, &mut tr);
+        count += 1;
+        self.bw_state = bw;
+        self.tr_state = tr;
+        self.bytes_since_reprime = count;
+    }
+
+    /// Primes the streaming ByteWing/WordTrunk context with preceding UTF-8 text
+    /// (last 64 bytes aligned to a UTF-8 char boundary). No-op when unchanged.
+    pub fn prime_surrounding_context(&mut self, surrounding_utf8: &str) {
+        let tail = utf8_tail_slice(surrounding_utf8, MAX_SURROUNDING_CONTEXT_BYTES);
+        if tail == self.last_surrounding_context {
+            return;
+        }
+        let tail_owned = tail.to_string();
+        self.last_surrounding_context = tail_owned.clone();
+        self.recent_committed_text = tail_owned.clone();
+        self.prime_utf8_bytes(&tail_owned);
+    }
+
+    /// Resets only the streaming cursor / hidden-state context while preserving ZBT learning.
+    pub fn reset_stream_context(&mut self) {
+        self.reset_streaming_state();
+        self.last_surrounding_context.clear();
+        self.recent_committed_text.clear();
+    }
+
+    /// Clears all ZBT learned state (adapters, episodic ring, suppression list)
+    /// and resets the streaming context.
+    pub fn reset_learning(&mut self) {
+        self.zbt.clear_all();
+        self.reset_stream_context();
+        self.committed_clauses = 0;
+        self.zbt_updates = 0;
+        self.last_latency_us = 0;
+    }
+
+    pub fn reset_session(&mut self) {
+        self.reset_stream_context();
         self.committed_clauses = 0;
         self.last_latency_us = 0;
     }
@@ -395,6 +483,21 @@ impl HalfcutEngine {
     /// Looks up exact user-committed ZBT episodic entries for `raw_keys` in O(r_fast).
     pub fn lookup_episodic(&self, raw_keys: &[u8]) -> Vec<(String, u32)> {
         self.zbt.lookup_episodic(raw_keys)
+    }
+
+    /// Looks up learned episodic `(raw_key, value)` entries whose key starts with `raw_prefix`,
+    /// ordered by hit count then recency, excluding suppressed pairs.
+    pub fn lookup_episodic_prefix(
+        &self,
+        raw_prefix: &[u8],
+        max_results: usize,
+    ) -> Vec<(String, String)> {
+        self.zbt.lookup_episodic_prefix(raw_prefix, max_results)
+    }
+
+    /// Deletes matching learned entries from episodic memory and adds them to the suppression list.
+    pub fn forget_learned(&mut self, raw_keys: &[u8], surface: &str) -> bool {
+        self.zbt.forget_entry(raw_keys, surface)
     }
 
     /// Scores multiple candidate UTF-8 targets sharing the same `raw_keys` input prefix,
@@ -581,48 +684,91 @@ impl HalfcutEngine {
     }
 
     pub fn commit_clause(&mut self, raw_keys: &[u8], chosen_utf8: &str) -> EngineStats {
+        self.commit_clause_with_options(raw_keys, chosen_utf8, true)
+    }
+
+    pub fn commit_clause_with_options(
+        &mut self,
+        raw_keys: &[u8],
+        chosen_utf8: &str,
+        learn_zbt: bool,
+    ) -> EngineStats {
         let t0 = Instant::now();
         let mut bw = self.bw_state.clone();
         let mut tr = self.tr_state.clone();
 
         self.observe_preedit(raw_keys, &mut bw, &mut tr);
-        let z_trunk_for_zbt = bw.active_plan.h_plan.clone();
+        let z_trunk_for_zbt = if learn_zbt {
+            bw.active_plan.h_plan.clone()
+        } else {
+            Vec::new()
+        };
 
         let chosen_bytes = chosen_utf8.as_bytes();
-        let mut hidden_states = Vec::with_capacity(chosen_bytes.len() + 1);
-        let mut targets = Vec::with_capacity(chosen_bytes.len() + 1);
+        let mut hidden_states = if learn_zbt {
+            Vec::with_capacity(chosen_bytes.len() + 1)
+        } else {
+            Vec::new()
+        };
+        let mut targets = if learn_zbt {
+            Vec::with_capacity(chosen_bytes.len() + 1)
+        } else {
+            Vec::new()
+        };
 
         for &b in chosen_bytes {
             let s_byte = self.observe_byte(b, &mut bw, &mut tr);
-            hidden_states.push(s_byte);
-            targets.push(b);
+            if learn_zbt {
+                hidden_states.push(s_byte);
+                targets.push(b);
+            }
         }
         let s_commit = self.observe_byte(TOK_COMMIT, &mut bw, &mut tr);
-        hidden_states.push(s_commit);
-        targets.push(TOK_COMMIT);
+        if learn_zbt {
+            hidden_states.push(s_commit);
+            targets.push(TOK_COMMIT);
 
-        let zbt_lr = 0.015 * (32.0 / (self.spec.d_byte.max(32) as f32));
-        self.zbt.update_on_commit(
-            raw_keys,
-            chosen_utf8,
-            &z_trunk_for_zbt,
-            &hidden_states,
-            &targets,
-            zbt_lr,
-        );
+            let zbt_lr = 0.015 * (32.0 / (self.spec.d_byte.max(32) as f32));
+            self.zbt.update_on_commit(
+                raw_keys,
+                chosen_utf8,
+                &z_trunk_for_zbt,
+                &hidden_states,
+                &targets,
+                zbt_lr,
+            );
+            self.zbt_updates += 1;
+        }
 
-        // Reset per-clause streaming cursor to clean `<IN>` boundary while preserving
-        // session-wide O(1) ZBT fast adapters and episodic user dictionary memory.
-        self.bw_state.reset(
-            &self.byte_wing.umes_init_k,
-            &self.byte_wing.umes_init_v,
-            &self.byte_wing.byte_bos,
-            &self.byte_wing.w_bos,
-        );
-        self.tr_state.reset();
-        self.prime_initial_word();
+        // Preserve streaming context across consecutive clauses, re-priming from the
+        // tail of recent committed text once the drift threshold is reached.
+        self.recent_committed_text.push_str(chosen_utf8);
+        if self.recent_committed_text.len() > MAX_SURROUNDING_CONTEXT_BYTES {
+            let tail =
+                utf8_tail_slice(&self.recent_committed_text, MAX_SURROUNDING_CONTEXT_BYTES)
+                    .to_string();
+            self.recent_committed_text = tail;
+        }
+        self.last_surrounding_context = self.recent_committed_text.clone();
+
+        let observed_bytes = 2usize
+            .saturating_add(raw_keys.len())
+            .saturating_add(chosen_bytes.len())
+            .saturating_add(1);
+        self.clauses_since_reprime += 1;
+        self.bytes_since_reprime = self.bytes_since_reprime.saturating_add(observed_bytes);
+
+        if self.clauses_since_reprime >= MAX_CLAUSES_BEFORE_REPRIME
+            || self.bytes_since_reprime >= MAX_BYTES_BEFORE_REPRIME
+        {
+            let tail = self.recent_committed_text.clone();
+            self.prime_utf8_bytes(&tail);
+        } else {
+            self.bw_state = bw;
+            self.tr_state = tr;
+        }
+
         self.committed_clauses += 1;
-        self.zbt_updates += 1;
         self.last_latency_us = t0.elapsed().as_micros() as u64;
         self.stats()
     }
@@ -661,14 +807,15 @@ impl HalfcutEngine {
         );
         self.zbt.teach_episodic(raw_keys, chosen_utf8, 16);
 
-        self.bw_state.reset(
-            &self.byte_wing.umes_init_k,
-            &self.byte_wing.umes_init_v,
-            &self.byte_wing.byte_bos,
-            &self.byte_wing.w_bos,
-        );
-        self.tr_state.reset();
-        self.prime_initial_word();
+        self.recent_committed_text.push_str(chosen_utf8);
+        if self.recent_committed_text.len() > MAX_SURROUNDING_CONTEXT_BYTES {
+            let tail =
+                utf8_tail_slice(&self.recent_committed_text, MAX_SURROUNDING_CONTEXT_BYTES)
+                    .to_string();
+            self.recent_committed_text = tail;
+        }
+        self.last_surrounding_context = self.recent_committed_text.clone();
+        self.reset_streaming_state();
         self.committed_clauses += 1;
         self.zbt_updates += 1;
         self.last_latency_us = t0.elapsed().as_micros() as u64;
@@ -776,5 +923,187 @@ mod tests {
                 assert!(std::str::from_utf8(c.text.as_bytes()).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn zbt_episodic_ring_capacity_256_and_legacy_import() {
+        let spec = Galois03aArchSpec::micro();
+        assert_eq!(spec.r_fast, 16);
+        let mut z = ZbtState::new(&spec);
+        assert_eq!(z.episodic_ring.len(), 256);
+
+        for i in 0..256u32 {
+            let key = format!("k{i:03}");
+            let val = format!("語{i:03}");
+            z.record_episodic(key.as_bytes(), &val);
+        }
+        assert_eq!(
+            z.lookup_episodic(b"k000").first().map(|(s, _)| s.as_str()),
+            Some("語000")
+        );
+        assert_eq!(
+            z.lookup_episodic(b"k255").first().map(|(s, _)| s.as_str()),
+            Some("語255")
+        );
+
+        // 257th wraps around slot 0
+        z.record_episodic(b"k256", "語256");
+        assert!(z.lookup_episodic(b"k000").is_empty());
+        assert_eq!(
+            z.lookup_episodic(b"k256").first().map(|(s, _)| s.as_str()),
+            Some("語256")
+        );
+
+        // Import legacy 16-slot episodic_ring tensor into 256-slot ZbtState
+        let mut legacy_delta = z.export_delta();
+        let row_floats = 3 + crate::zbt::EPISODIC_KEY_CAP + crate::zbt::EPISODIC_VAL_CAP;
+        let legacy_rows = 16usize;
+        let mut legacy_buf = vec![0.0f32; legacy_rows * row_floats];
+        let key = b"tok";
+        let val = "東京".as_bytes();
+        legacy_buf[0] = key.len() as f32;
+        legacy_buf[1] = val.len() as f32;
+        legacy_buf[2] = 5.0;
+        for (i, &b) in key.iter().enumerate() {
+            legacy_buf[3 + i] = b as f32;
+        }
+        for (i, &b) in val.iter().enumerate() {
+            legacy_buf[3 + crate::zbt::EPISODIC_KEY_CAP + i] = b as f32;
+        }
+        legacy_delta.commit_count = 16;
+        if let Some(rec) = legacy_delta
+            .adapters
+            .iter_mut()
+            .find(|t| t.name == "zbt.episodic_ring")
+        {
+            *rec = halfcut_format::TensorRecord::from_f32(
+                "zbt.episodic_ring",
+                vec![legacy_rows, row_floats],
+                &legacy_buf,
+            );
+        }
+
+        let mut restored = ZbtState::new(&spec);
+        restored
+            .import_delta(&legacy_delta)
+            .expect("legacy episodic_ring import should succeed");
+        assert_eq!(restored.episodic_ring.len(), 256);
+        assert_eq!(restored.lookup_episodic(b"tok"), vec![("東京".to_string(), 5)]);
+        assert_eq!(restored.episodic_cursor, 16);
+    }
+
+    #[test]
+    fn zbt_prefix_lookup_forget_and_suppress() {
+        let mut engine = HalfcutEngine::new_random_micro(314);
+        engine.commit_clause(b"shin", "新");
+        engine.commit_clause(b"shinjuku", "新宿");
+        engine.commit_clause(b"shinjuku", "新宿");
+        engine.commit_clause(b"shinagawa", "品川");
+
+        let pref = engine.lookup_episodic_prefix(b"shin", 10);
+        assert_eq!(pref.len(), 3);
+        assert_eq!(pref[0], ("shinjuku".to_string(), "新宿".to_string()));
+        assert_eq!(pref[1], ("shinagawa".to_string(), "品川".to_string()));
+        assert_eq!(pref[2], ("shin".to_string(), "新".to_string()));
+
+        // Forget exact pair -> removed and suppressed
+        assert!(engine.forget_learned(b"shinjuku", "新宿"));
+        assert!(engine.zbt.is_suppressed(b"shinjuku", "新宿"));
+        assert!(engine.lookup_episodic(b"shinjuku").is_empty());
+        assert_eq!(engine.lookup_episodic_prefix(b"shin", 10).len(), 2);
+
+        // Normal commit does not re-learn suppressed pair
+        engine.commit_clause(b"shinjuku", "新宿");
+        assert!(engine.lookup_episodic(b"shinjuku").is_empty());
+
+        // Explicit teach lifts suppression
+        engine.teach_clause(b"shinjuku", "新宿");
+        assert!(!engine.zbt.is_suppressed(b"shinjuku", "新宿"));
+        assert!(!engine.lookup_episodic(b"shinjuku").is_empty());
+
+        // Empty raw_keys forgets by surface match
+        assert!(engine.forget_learned(b"", "品川"));
+        assert!(engine.lookup_episodic(b"shinagawa").is_empty());
+        assert!(engine.zbt.is_suppressed(b"shinagawa", "品川"));
+    }
+
+    #[test]
+    fn secret_mode_commit_does_not_learn_zbt() {
+        let mut engine = HalfcutEngine::new_random_micro(777);
+        let before_delta = engine.export_zbt_delta();
+        let st = engine.commit_clause_with_options(b"himitsu", "秘密のパスワード", false);
+        let after_delta = engine.export_zbt_delta();
+
+        assert_eq!(st.committed_clauses, 1);
+        assert_eq!(st.zbt_updates, 0);
+        assert_eq!(before_delta, after_delta);
+        assert!(engine.lookup_episodic(b"himitsu").is_empty());
+    }
+
+    #[test]
+    fn surrounding_context_and_context_retention_and_reset() {
+        let mut engine = HalfcutEngine::new_random_micro(555);
+        let base_score = engine.score_sequence(b"kyou", "今日");
+
+        // Long multibyte UTF-8 text > 64 bytes must truncate safely on char boundary
+        let long_ctx = "これは非常に長い日本語の直前テキストであり六十四バイトを確実に超える文脈文字列です。";
+        assert!(long_ctx.len() > MAX_SURROUNDING_CONTEXT_BYTES);
+        engine.prime_surrounding_context(long_ctx);
+        assert!(engine.last_surrounding_context.len() <= MAX_SURROUNDING_CONTEXT_BYTES);
+        assert!(engine.last_surrounding_context.is_char_boundary(0));
+
+        let primed_score = engine.score_sequence(b"kyou", "今日");
+        assert_ne!(base_score, primed_score);
+
+        // Repeating the same surrounding text is a no-op
+        let snap_after_prime = engine.snapshot();
+        engine.prime_surrounding_context(long_ctx);
+        assert_eq!(
+            engine.score_sequence(b"kyou", "今日"),
+            primed_score
+        );
+        assert_eq!(
+            engine.tr_state.word_pos,
+            snap_after_prime.word_trunk.word_pos
+        );
+
+        // Commit (even without ZBT learning) retains streaming context across clauses
+        engine.reset_stream_context();
+        let initial_word_pos = engine.tr_state.word_pos;
+        assert_eq!(engine.score_sequence(b"kyou", "今日"), base_score);
+        engine.commit_clause_with_options(b"ashita", "明日", false);
+        let after_secret_commit_score = engine.score_sequence(b"kyou", "今日");
+        assert_ne!(after_secret_commit_score, base_score);
+        engine.reset_stream_context();
+        assert_eq!(engine.score_sequence(b"kyou", "今日"), base_score);
+        assert_eq!(engine.tr_state.word_pos, initial_word_pos);
+
+        // Stream context reset preserves ZBT learning while resetting streaming state
+        engine.commit_clause(b"ashita", "明日");
+        assert_ne!(engine.score_sequence(b"kyou", "今日"), base_score);
+        engine.reset_stream_context();
+        assert!(!engine.lookup_episodic(b"ashita").is_empty());
+        assert_eq!(engine.tr_state.word_pos, initial_word_pos);
+
+        // Commit >= 8 clauses triggers drift re-prime without error
+        for i in 0..10u32 {
+            let k = format!("w{i}");
+            let v = format!("語{i}");
+            engine.commit_clause(k.as_bytes(), &v);
+        }
+        assert!(engine.clauses_since_reprime < MAX_CLAUSES_BEFORE_REPRIME);
+
+        // Full reset clears ZBT, episodic, suppressed, and streaming state
+        engine.forget_learned(b"w0", "語0");
+        engine.reset_learning();
+        assert!(engine.lookup_episodic(b"ashita").is_empty());
+        assert!(engine.zbt.suppressed.is_empty());
+        assert_eq!(engine.stats().zbt_updates, 0);
+        assert_eq!(engine.stats().committed_clauses, 0);
+        assert!(engine.zbt.ctx_a.iter().all(|&v| v == 0.0));
+        assert!(engine.zbt.ctx_b.iter().all(|&v| v == 0.0));
+        assert!(engine.zbt.nibble_a.iter().all(|&v| v == 0.0));
+        assert!(engine.zbt.nibble_b.iter().all(|&v| v == 0.0));
+        assert_eq!(engine.score_sequence(b"kyou", "今日"), base_score);
     }
 }

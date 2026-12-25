@@ -3,8 +3,8 @@
 102 RCDATA "TeachWindow.xaml"
 
 1 VERSIONINFO
-FILEVERSION 0,1,19,0
-PRODUCTVERSION 0,1,19,0
+FILEVERSION 0,1,20,0
+PRODUCTVERSION 0,1,20,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "mikan-919"
             VALUE "FileDescription", "Halfcut Japanese IME WinUI 3 Overlay Host"
-            VALUE "FileVersion", "0.1.19.0"
+            VALUE "FileVersion", "0.1.20.0"
             VALUE "InternalName", "halfcut_ui_host.exe"
             VALUE "OriginalFilename", "halfcut_ui_host.exe"
             VALUE "ProductName", "Halfcut Japanese IME"
-            VALUE "ProductVersion", "0.1.19"
+            VALUE "ProductVersion", "0.1.20"
         END
     END
     BLOCK "VarFileInfo"

@@ -81,18 +81,18 @@
             </Grid.RowDefinitions>
 
             <!-- Page Header & Native InfoBar -->
-            <StackPanel Grid.Row="0" MaxWidth="860" HorizontalAlignment="Stretch" Margin="0,0,0,16" Spacing="4">
+            <StackPanel Grid.Row="0" MaxWidth="900" HorizontalAlignment="Stretch" Margin="0,0,0,16" Spacing="4">
                 <TextBlock x:Name="PageTitleText" Text="入力と変換"
                            Style="{ThemeResource TitleTextBlockStyle}"/>
                 <TextBlock x:Name="PageSubtitleText"
-                           Text="リアルタイム漢字変換、モードレス日英認識、既定の入力文字種を設定します"
+                           Text="リアルタイム漢字変換、予測変換、入力方式、キーバインド、除外アプリを設定します"
                            Style="{ThemeResource CaptionTextBlockStyle}"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 <InfoBar x:Name="StatusInfoBar" IsOpen="False" IsClosable="True" Margin="0,8,0,0"/>
             </StackPanel>
 
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,28">
-                <Grid MaxWidth="860" HorizontalAlignment="Stretch">
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,32">
+                <Grid MaxWidth="900" HorizontalAlignment="Stretch">
 
                     <!-- ==================== PAGE 1: INPUT & CONVERSION ==================== -->
                     <StackPanel x:Name="PageInput" Spacing="6" Visibility="Visible">
@@ -144,7 +144,100 @@
                             </Grid>
                         </Border>
 
-                        <TextBlock Text="文字種とセッション" Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,16,0,4"/>
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE9D9;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="予測変換（サジェスト）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="入力途中の読みや履歴から、次の文節・定型語候補を自動で提示します"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="PredictionToggle" Grid.Column="2"
+                                              OnContent="オン" OffContent="オフ"
+                                              MinWidth="0" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE8EF;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="動的・特殊変換" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="日付・時刻・数式計算・郵便番号・絵文字・Unicode コードポイント変換を有効にします"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="SpecialConvertToggle" Grid.Column="2"
+                                              OnContent="オン" OffContent="オフ"
+                                              MinWidth="0" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE72E;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="シークレットモード（学習を一時停止）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="オンの間、入力内容の変換履歴保存および ZBT への個人適応学習を行いません"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="IncognitoToggle" Grid.Column="2"
+                                              OnContent="オン" OffContent="オフ"
+                                              MinWidth="0" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="入力方式とキー操作" Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,16,0,4"/>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE7B8;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="起動時・新規アプリの初期モード" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="新しくアプリを開いた際の IME 既定状態を選択します"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ComboBox x:Name="InitialImeCombo" Grid.Column="2" MinWidth="220" SelectedIndex="1" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="直接入力 (英数)"/>
+                                    <ComboBoxItem Content="日本語 ON"/>
+                                </ComboBox>
+                            </Grid>
+                        </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -158,17 +251,248 @@
                                 <FontIcon Grid.Column="0" Glyph="&#xE97E;" FontSize="20" VerticalAlignment="Center"/>
                                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="既定の入力文字種" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="通常入力時の文字種を固定します（変換中の F6〜F10 やピル HUD で一時切替可能）"
+                                    <TextBlock Text="通常入力時の文字種を固定します（変換中の F6〜F10 で一時切替可能）"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap"/>
                                 </StackPanel>
-                                <ComboBox x:Name="ForcedModeCombo" Grid.Column="2" MinWidth="200" SelectedIndex="0" VerticalAlignment="Center">
+                                <ComboBox x:Name="ForcedModeCombo" Grid.Column="2" MinWidth="220" SelectedIndex="0" VerticalAlignment="Center">
                                     <ComboBoxItem Content="自動変換（漢字・日英）"/>
                                     <ComboBoxItem Content="ひらがな固定"/>
                                     <ComboBoxItem Content="カタカナ固定"/>
                                     <ComboBoxItem Content="半角ｶﾀｶﾅ固定"/>
                                 </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE765;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="入力方式" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="ローマ字入力または JIS かな入力を切り替えます"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ComboBox x:Name="InputMethodCombo" Grid.Column="2" MinWidth="220" SelectedIndex="0" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="ローマ字入力"/>
+                                    <ComboBoxItem Content="JIS かな入力"/>
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE92E;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="キーバインドプリセット" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="変換・確定・文字種切替のキー割り当て体系を選択します"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ComboBox x:Name="KeymapPresetCombo" Grid.Column="2" MinWidth="220" SelectedIndex="0" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="Halfcut 標準"/>
+                                    <ComboBoxItem Content="MS-IME 風"/>
+                                    <ComboBoxItem Content="Google日本語入力 風"/>
+                                    <ComboBoxItem Content="ATOK 風"/>
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE70F;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="Ctrl 2回押しインライン訂正カード" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="変換中の Ctrl 2回押しで訂正＆即時学習カードを開きます（誤爆が気になる場合はオフ）"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="CtrlDoubleTapToggle" Grid.Column="2"
+                                              OnContent="オン" OffContent="オフ"
+                                              MinWidth="0" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="表記と候補表示" Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,16,0,4"/>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE8D3;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="句読点スタイル" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="日本語入力時のカンマ・ピリオドキーで出力される句読点の組み合わせを設定します"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ComboBox x:Name="PunctuationCombo" Grid.Column="2" MinWidth="220" SelectedIndex="0" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="、。"/>
+                                    <ComboBoxItem Content="，．"/>
+                                    <ComboBoxItem Content="、．"/>
+                                    <ComboBoxItem Content="，。"/>
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE75D;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="スペース幅" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="非変換時にスペースキーを押したときの半角・全角スペースの扱いを設定します"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ComboBox x:Name="SpaceWidthCombo" Grid.Column="2" MinWidth="220" SelectedIndex="0" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="文脈自動"/>
+                                    <ComboBoxItem Content="常に半角"/>
+                                    <ComboBoxItem Content="常に全角"/>
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE8EC;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="同音異義語・種別注釈を表示" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="候補ウィンドウ内に品詞や同音異義語の補足注釈を表示します"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="ShowAnnotationsToggle" Grid.Column="2"
+                                              OnContent="オン" OffContent="オフ"
+                                              MinWidth="0" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE8FD;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="1ページの候補表示件数" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="候補ウィンドウの1ページあたりに表示する候補数を設定します（5〜9件）"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <ComboBox x:Name="CandidatesPerPageCombo" Grid.Column="2" MinWidth="220" SelectedIndex="4" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="5 件"/>
+                                    <ComboBoxItem Content="6 件"/>
+                                    <ComboBoxItem Content="7 件"/>
+                                    <ComboBoxItem Content="8 件"/>
+                                    <ComboBoxItem Content="9 件"/>
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="詳細設定・メンテナンス" Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,16,0,4"/>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="16">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Grid.Column="0" Glyph="&#xE737;" FontSize="20" VerticalAlignment="Center"/>
+                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock Text="除外アプリ（常に直接入力）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                        <TextBlock Text="常に直接入力（英数透過）にする実行ファイル名をカンマ区切りで指定します（例: nvim.exe, vim.exe, blender.exe）"
+                                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Grid>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="ExcludedAppsBox" Grid.Column="0"
+                                             PlaceholderText="例: nvim.exe, vim.exe, blender.exe"/>
+                                    <Button x:Name="SaveExcludedAppsBtn" Grid.Column="1"
+                                            Content="適用" MinWidth="96"
+                                            Style="{ThemeResource AccentButtonStyle}"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE8A5;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="カスタムローマ字テーブル（romaji_table.tsv）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="AZIK 配列や独自キー割り当てを &lt;キー&gt;&lt;TAB&gt;&lt;出力&gt; 形式で編集できます"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Button x:Name="OpenRomajiTableBtn" Grid.Column="2" Content="テーブルを開く" MinWidth="136" VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
 
@@ -189,7 +513,28 @@
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap"/>
                                 </StackPanel>
-                                <Button x:Name="ResetSessionBtn" Grid.Column="2" Content="リセット" MinWidth="104" VerticalAlignment="Center"/>
+                                <Button x:Name="ResetSessionBtn" Grid.Column="2" Content="リセット" MinWidth="136" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE74D;" FontSize="20" Foreground="#F1707A" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="学習データを完全リセット" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="ZBT 個人適応差分と変換履歴をすべて消去して初期状態に戻します（この操作は取り消せません）"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Button x:Name="ResetLearningBtn" Grid.Column="2" Content="完全リセット" MinWidth="136" VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
                     </StackPanel>
@@ -243,31 +588,148 @@
                                     <FontIcon Grid.Column="0" Glyph="&#xE82E;" FontSize="20" VerticalAlignment="Center"/>
                                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                         <TextBlock Text="ユーザー辞書へ単語を追加" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                        <TextBlock Text="よみ（ひらがな または ローマ字）と表記を登録し、user_lexicon.tsv と ZBT の双方へ即時学習させます"
+                                        <TextBlock Text="よみ・表記・品詞・コメントを指定して user_lexicon.tsv へ即時登録します"
                                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                    TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </Grid>
                             </Expander.Header>
-                            <Grid ColumnSpacing="10" Padding="4,4,4,4">
+                            <StackPanel Spacing="10" Padding="4,4,4,4">
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="190"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TeachReadingBox" Grid.Column="0"
+                                             Header="よみ / ローマ字"
+                                             PlaceholderText="例: よこはま / halfcut"/>
+                                    <TextBox x:Name="TeachSurfaceBox" Grid.Column="1"
+                                             Header="変換後の表記"
+                                             PlaceholderText="例: 横浜 / Halfcut"/>
+                                    <ComboBox x:Name="TeachPosCombo" Grid.Column="2"
+                                              Header="品詞" HorizontalAlignment="Stretch" SelectedIndex="0">
+                                        <ComboBoxItem Content="名詞"/>
+                                        <ComboBoxItem Content="固有名詞"/>
+                                        <ComboBoxItem Content="サ変名詞"/>
+                                        <ComboBoxItem Content="五段カ行"/>
+                                        <ComboBoxItem Content="五段ガ行"/>
+                                        <ComboBoxItem Content="五段サ行"/>
+                                        <ComboBoxItem Content="五段タ行"/>
+                                        <ComboBoxItem Content="五段ナ行"/>
+                                        <ComboBoxItem Content="五段バ行"/>
+                                        <ComboBoxItem Content="五段マ行"/>
+                                        <ComboBoxItem Content="五段ラ行"/>
+                                        <ComboBoxItem Content="五段ワ行"/>
+                                        <ComboBoxItem Content="一段動詞"/>
+                                        <ComboBoxItem Content="イ形容詞"/>
+                                        <ComboBoxItem Content="ナ形容詞"/>
+                                        <ComboBoxItem Content="副詞"/>
+                                        <ComboBoxItem Content="抑制単語 (NGワード)"/>
+                                    </ComboBox>
+                                </Grid>
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TeachCommentBox" Grid.Column="0"
+                                             Header="コメント（注釈・任意）"
+                                             PlaceholderText="例: 製品名 / 社内用語"/>
+                                    <Button x:Name="TeachAddBtn" Grid.Column="1"
+                                            Content="辞書に追加"
+                                            Style="{ThemeResource AccentButtonStyle}"
+                                            MinWidth="128" VerticalAlignment="Bottom"/>
+                                </Grid>
+                            </StackPanel>
+                        </Expander>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Grid.Column="0" Glyph="&#xE8FD;" FontSize="20" VerticalAlignment="Center"/>
+                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock Text="登録済み単語一覧" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                        <TextBlock Text="単語を選択して「選択を削除」を押すとユーザー辞書から個別削除できます"
+                                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <Button x:Name="RefreshLexiconBtn" Content="一覧を更新"/>
+                                        <Button x:Name="RemoveLexiconBtn" Content="選択を削除" IsEnabled="False"/>
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid Padding="12,4,12,2" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="150"/>
+                                        <ColumnDefinition Width="160"/>
+                                        <ColumnDefinition Width="125"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="52"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="よみ / キー" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Grid.Column="1" Text="表記" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Grid.Column="2" Text="品詞" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Grid.Column="3" Text="コメント" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Grid.Column="4" Text="回数" HorizontalAlignment="Right" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                </Grid>
+
+                                <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                        BorderThickness="1" CornerRadius="6">
+                                    <Grid>
+                                        <ListView x:Name="LexiconListView"
+                                                  Height="240"
+                                                  SelectionMode="Single"/>
+                                        <TextBlock x:Name="LexiconEmptyText"
+                                                   Text="登録されている単語はありません"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   IsHitTestVisible="False"/>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="18,14">
+                            <Grid ColumnSpacing="16">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="TeachReadingBox" Grid.Column="0"
-                                         Header="よみ / ローマ字"
-                                         PlaceholderText="例: よこはま / halfcut"/>
-                                <TextBox x:Name="TeachSurfaceBox" Grid.Column="1"
-                                         Header="変換後の表記"
-                                         PlaceholderText="例: 横浜 / Halfcut"/>
-                                <Button x:Name="TeachAddBtn" Grid.Column="2"
-                                        Content="辞書に追加"
-                                        Style="{ThemeResource AccentButtonStyle}"
-                                        MinWidth="112" VerticalAlignment="Bottom"/>
+                                <FontIcon Grid.Column="0" Glyph="&#xE898;" FontSize="20" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="辞書ファイルのインポート / エクスポート" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="MS-IME・Google日本語入力 (Mozc)・Halfcut 形式の一括取り込みと書き出しに対応しています（UTF-16LE / UTF-8 自動判定）"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <Button x:Name="ImportLexiconBtn" Content="インポート"/>
+                                    <ComboBox x:Name="ExportFormatCombo" MinWidth="136" SelectedIndex="0">
+                                        <ComboBoxItem Content="Mozc 形式"/>
+                                        <ComboBoxItem Content="MS-IME 形式"/>
+                                        <ComboBoxItem Content="Halfcut TSV"/>
+                                    </ComboBox>
+                                    <Button x:Name="ExportLexiconBtn" Content="エクスポート"/>
+                                </StackPanel>
                             </Grid>
-                        </Expander>
+                        </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -281,7 +743,7 @@
                                 <FontIcon Grid.Column="0" Glyph="&#xE82D;" FontSize="20" VerticalAlignment="Center"/>
                                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="ユーザー学習辞書ファイル（user_lexicon.tsv）" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="Ctrl 2回押しで学習した履歴のメモ帳での直接編集・再読込・フォルダ表示を行えます"
+                                    <TextBlock Text="メモ帳での直接編集・再読込・フォルダ表示を行えます"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap"/>
@@ -319,20 +781,138 @@
 
                     <!-- ==================== PAGE 3: SHORTCUTS ==================== -->
                     <StackPanel x:Name="PageShortcuts" Spacing="6" Visibility="Collapsed">
-                        <TextBlock Text="変換中ショートカット（非変換時はすべてアプリへ透過）"
+                        <TextBlock Text="モード切替・グローバル操作"
                                    Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,4,0,4"/>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="日本語 / 直接入力（IME ON・OFF）切替" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="変換中に半角/全角または Alt + ~ を押すと入力中の文字列のみ日英フリップします" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="半角/全角" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Alt + ~" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + Space" FontFamily="Consolas" FontSize="12"/></Border>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="再変換（選択テキストの読み直し）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="確定済みの文字列を選択した状態で変換キーを押すと、候補を選び直せます" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Border Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4" VerticalAlignment="Center"><TextBlock Text="選択 + 変換" FontFamily="Consolas" FontSize="12"/></Border>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="編集・カーソル・文節操作（変換中）"
+                                   Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,16,0,4"/>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="カーソル移動・文節移動" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="未確定文字列内のカーソル移動、または変換中のフォーカス文節を切り替えます" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="← / →" FontFamily="Consolas" FontSize="12"/></Border>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="文節の伸縮" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="選択中の文節の区切り位置を1文字ずつ短く / 長く調整します" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Border Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4" VerticalAlignment="Center"><TextBlock Text="Shift + ← / →" FontFamily="Consolas" FontSize="12"/></Border>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="先頭 / 末尾移動・前方削除" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="未確定文字列の先頭・末尾へカーソル移動、およびカーソル直後の1文字を削除" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Home" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="End" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Delete" FontFamily="Consolas" FontSize="12"/></Border>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="候補ページ送り・選択移動" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="候補一覧を上下移動（Space / Tab / ↑ / ↓）、数字キー 1〜9 で直接確定します" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="PageUp / PageDown" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="1 〜 9" FontFamily="Consolas" FontSize="12"/></Border>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="部分確定（先頭文節のみ確定）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="フォーカス中の先頭文節だけを確定し、残りの文節は変換状態を維持します" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Border Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4" VerticalAlignment="Center"><TextBlock Text="Ctrl + ↓" FontFamily="Consolas" FontSize="12"/></Border>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="確定取り消し（Undo Commit）" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="直前に確定した文字列を未確定状態へ戻して再変換できます" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Border Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4" VerticalAlignment="Center"><TextBlock Text="Ctrl + Backspace" FontFamily="Consolas" FontSize="12"/></Border>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="誤学習・履歴候補の削除" Style="{ThemeResource BodyTextBlockStyle}"/>
+                                    <TextBlock Text="候補選択中に押すと、現在選択中の変換履歴を学習データから削除します" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Border Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4" VerticalAlignment="Center"><TextBlock Text="Ctrl + Delete" FontFamily="Consolas" FontSize="12"/></Border>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="文字種変換・1ストローク確定（変換中・非変換時はすべてアプリへ透過）"
+                                   Style="{ThemeResource BodyStrongTextBlockStyle}" Margin="0,16,0,4"/>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="18,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="ひらがな変換" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="Shift 併用で1ストローク即時確定（大文字入力・末尾 n も自動解決）" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Text="Shift 併用（Shift+F6 / Ctrl+Shift+J）で1ストローク即時確定" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="F6" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + J" FontFamily="Consolas" FontSize="12"/></Border>
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + U" FontFamily="Consolas" FontSize="12"/></Border>
-                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Shift + F6" FontFamily="Consolas" FontSize="12"/></Border>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -342,12 +922,12 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="全角カタカナ変換" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="Shift 併用で1ストローク即時確定（Shift + カタカナひらがなキー対応）" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Text="Shift 併用（Shift+F7 / Ctrl+Shift+K）で1ストローク即時確定" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="F7" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + K" FontFamily="Consolas" FontSize="12"/></Border>
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + I" FontFamily="Consolas" FontSize="12"/></Border>
-                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Shift + F7" FontFamily="Consolas" FontSize="12"/></Border>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -357,7 +937,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="半角ｶﾀｶﾅ変換" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="濁点・半濁点・長音・句読点を含む半角ｶﾀｶﾅへ変換（Shift 併用で即確定）" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Text="Shift 併用（Shift+F8 / Ctrl+Shift+O）で1ストローク即時確定" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="F8" FontFamily="Consolas" FontSize="12"/></Border>
@@ -372,12 +952,12 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="全角英数変換" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="押すごとに そのまま → 小文字 → 大文字 → 先頭大文字 を巡回" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Text="押すごとに 小文字 → 大文字 → 先頭大文字 を巡回（Shift+F9 / Ctrl+Shift+L で即確定）" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="F9" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + L" FontFamily="Consolas" FontSize="12"/></Border>
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + P" FontFamily="Consolas" FontSize="12"/></Border>
-                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Shift + F9" FontFamily="Consolas" FontSize="12"/></Border>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -387,12 +967,12 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="半角英数変換" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="押すごとに大文字・小文字を巡回（F11 / Shift + F10 で1ストローク確定）" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Text="無変換キーにも対応。Shift+F10 / F11 / Ctrl+Shift+; で1ストローク即時確定" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="F10" FontFamily="Consolas" FontSize="12"/></Border>
+                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Ctrl + ;" FontFamily="Consolas" FontSize="12"/></Border>
                                     <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="F11" FontFamily="Consolas" FontSize="12"/></Border>
-                                    <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="10,4"><TextBlock Text="Shift + F10" FontFamily="Consolas" FontSize="12"/></Border>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -402,7 +982,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="インライン訂正＆即時学習" Style="{ThemeResource BodyTextBlockStyle}"/>
-                                    <TextBlock Text="変換中に正しい表記を入力して確定すると同時にユーザー辞書＋ZBTへ学習" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <TextBlock Text="変換中に正しい表記を入力して確定するとユーザー辞書＋ZBTへ即時学習（「入力と変換」で ON/OFF 可）" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <Border Grid.Column="1" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlElevationBorderBrush}" BorderThickness="1,1,1,2" CornerRadius="5" Padding="12,4" VerticalAlignment="Center">
                                     <TextBlock Text="Ctrl × 2回" FontFamily="Consolas" FontSize="12"/>
@@ -430,7 +1010,7 @@
                                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="SysVersionText" Grid.Column="2" Text="v0.1.19"
+                                    <TextBlock x:Name="SysVersionText" Grid.Column="2" Text="v0.1.20"
                                                Style="{ThemeResource BodyTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                VerticalAlignment="Center"/>
@@ -455,7 +1035,7 @@
                                 <Grid>
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="160"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                                     <TextBlock Text="IPC エンドポイント" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                    <TextBlock x:Name="SysEndpointText" Grid.Column="1" Text="127.0.0.1:41919" HorizontalAlignment="Right" IsTextSelectionEnabled="True"/>
+                                    <TextBlock x:Name="SysEndpointText" Grid.Column="1" Text="\\.\pipe\halfcutd-*" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" IsTextSelectionEnabled="True"/>
                                 </Grid>
                             </StackPanel>
                         </Expander>
@@ -482,7 +1062,7 @@
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <Button x:Name="CheckUpdateBtn" Content="更新を確認" MinWidth="112"/>
-                                    <Button x:Name="ApplyUpdateBtn" Style="{StaticResource AccentButtonStyle}"
+                                    <Button x:Name="ApplyUpdateBtn" Style="{ThemeResource AccentButtonStyle}"
                                             Content="今すぐ更新" MinWidth="124" Visibility="Collapsed"/>
                                 </StackPanel>
                             </Grid>

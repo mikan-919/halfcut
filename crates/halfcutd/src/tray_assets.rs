@@ -16,6 +16,7 @@ pub struct TrayStatusSummary {
     pub state_bytes: u64,
     pub live_conversion: bool,
     pub auto_jpen: bool,
+    pub incognito_mode: bool,
     pub forced_input_mode: halfcut_ipc::ForcedInputMode,
     pub user_lexicon_entries: usize,
     pub user_data_dir: Option<PathBuf>,
@@ -35,9 +36,14 @@ impl TrayStatusSummary {
                 (false, false) => "手動変換",
             },
         };
+        let secret_tag = if self.incognito_mode {
+            "・シークレット"
+        } else {
+            ""
+        };
         format!(
-            "Halfcut Japanese IME v{} [{}]\n{}\n確定: {} / ZBT: {}",
-            self.version, mode_tag, self.preset, self.committed_clauses, self.zbt_updates
+            "Halfcut Japanese IME v{} [{}{}]\n{}\n確定: {} / ZBT: {}",
+            self.version, mode_tag, secret_tag, self.preset, self.committed_clauses, self.zbt_updates
         )
     }
 
@@ -245,6 +251,7 @@ mod tests {
             state_bytes: 2_459_686,
             live_conversion: true,
             auto_jpen: true,
+            incognito_mode: false,
             forced_input_mode: halfcut_ipc::ForcedInputMode::Auto,
             user_lexicon_entries: 7,
             user_data_dir: None,

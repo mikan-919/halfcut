@@ -146,23 +146,42 @@ if ($CheckOnly) {
     exit 0
 }
 
+$HostArchRaw = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+    $env:PROCESSOR_ARCHITEW6432
+} else {
+    $env:PROCESSOR_ARCHITECTURE
+}
+$PreferredZipName = if ($HostArchRaw -ieq "ARM64") {
+    "halfcut-windows-arm64.zip"
+} else {
+    "halfcut-windows-x86_64.zip"
+}
+
 $ZipAsset = $null
+$FallbackZipAsset = $null
 $SumsAsset = $null
 foreach ($Asset in $Release.assets) {
-    if ($Asset.name -eq "halfcut-windows-x86_64.zip") {
+    if ($Asset.name -eq $PreferredZipName) {
         $ZipAsset = $Asset
+    } elseif ($Asset.name -eq "halfcut-windows-x86_64.zip") {
+        $FallbackZipAsset = $Asset
     } elseif ($Asset.name -eq "SHA256SUMS.txt") {
         $SumsAsset = $Asset
     }
 }
-if (-not $ZipAsset) {
-    throw "Release '$RemoteTag' does not contain halfcut-windows-x86_64.zip."
+if (-not $ZipAsset -and $FallbackZipAsset) {
+    $ZipAsset = $FallbackZipAsset
 }
+if (-not $ZipAsset) {
+    throw "Release '$RemoteTag' does not contain $PreferredZipName (or halfcut-windows-x86_64.zip)."
+}
+$ZipAssetName = [string]$ZipAsset.name
+$ZipAssetRegex = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($ZipAssetName) + '$'
 
 $TempDir = Join-Path ([IO.Path]::GetTempPath()) ("halfcut-update-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 try {
-    $ZipFile = Join-Path $TempDir "halfcut-windows-x86_64.zip"
+    $ZipFile = Join-Path $TempDir $ZipAssetName
     Write-Host "[Halfcut] Downloading $($ZipAsset.browser_download_url)..."
     Invoke-WebRequest -Uri $ZipAsset.browser_download_url -Headers $Headers -OutFile $ZipFile
 
@@ -172,13 +191,13 @@ try {
         $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ZipFile).Hash.ToLowerInvariant()
         $ExpectedHash = $null
         foreach ($Line in Get-Content $SumsFile) {
-            if ($Line -match '^([0-9a-fA-F]{64})\s+\*?halfcut-windows-x86_64\.zip$') {
+            if ($Line -match $ZipAssetRegex) {
                 $ExpectedHash = $Matches[1].ToLowerInvariant()
                 break
             }
         }
         if (-not $ExpectedHash) {
-            throw "SHA256SUMS.txt did not contain an entry for halfcut-windows-x86_64.zip."
+            throw "SHA256SUMS.txt did not contain an entry for $ZipAssetName."
         }
         if ($ActualHash -ne $ExpectedHash) {
             throw "SHA-256 verification failed! Expected $ExpectedHash, got $ActualHash."

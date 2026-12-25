@@ -1546,9 +1546,12 @@ pub fn count_japanese_morae(yomi: &str) -> usize {
 }
 
 /// Strict native Japanese Romaji validator:
-/// Returns `Some(hiragana)` ONLY if `raw_lower` parses cleanly into standard Japanese Hiragana
-/// with zero leftover ASCII consonants and WITHOUT English-leaning spellings (`l`-row, `ca/ci/cu/ce/co`,
-/// `tha/the/tho`, `wha/whe/who`, `va/vi/ve/vo`, `qa/qi/qu/qe/qo`).
+/// Returns `Some(hiragana)` ONLY if `raw_lower` parses cleanly into Japanese Hiragana
+/// with zero leftover ASCII consonants. Allows standard `z`-prefix shortcuts, `x`/`l`-row
+/// small kana (`la..lo`, `ltu`, `ltsu`, `lya..lyo`, `lwa`, `lka`, `lke`), `v`-row (`va..vo`,
+/// `vya..vyo`), and valid extended foreign-kana spellings (`th`/`dh`/`wh`+vowel, `qw`+vowel,
+/// `tw`/`dw`+vowel) while rejecting non-Japanese spellings (`ca/ci/cu/ce/co`, bare `l`/`q`/`v`,
+/// `th`/`dh`/`wh` before consonants).
 pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
     if raw_lower.is_empty() || !raw_lower.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
@@ -1565,19 +1568,20 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
             idx += 2;
             continue;
         }
-        // Allow explicit Japanese `x`-prefix kana rules (`xn` -> `ん`, `xa..xo` -> `ぁ..ぉ`,
-        // `xtu`/`xtsu` -> `っ`, `xya`/`xyu`/`xyo` -> `ゃ`/`ゅ`/`ょ`, `xwa` -> `ゎ`) as valid Japanese!
-        if b == b'x' {
+        // Allow explicit Japanese `x`/`l`-prefix small kana rules (`xn` for `x`, `la..lo`/`xa..xo`,
+        // `ltu`/`xtu`, `ltsu`/`xtsu`, `lya..lyo`/`xya..xyo`, `lwa`/`xwa`, `lka`/`xka`, `lke`/`xke`).
+        if b == b'x' || b == b'l' {
             let b1 = bytes.get(idx + 1).copied().unwrap_or(0);
             let b2 = bytes.get(idx + 2).copied().unwrap_or(0);
             let b3 = bytes.get(idx + 3).copied().unwrap_or(0);
-            if b1 == b'n' || matches!(b1, b'a' | b'i' | b'u' | b'e' | b'o') {
+            if (b == b'x' && b1 == b'n') || matches!(b1, b'a' | b'i' | b'u' | b'e' | b'o') {
                 idx += 2;
                 continue;
             }
             if (b1 == b't' && b2 == b'u')
                 || (b1 == b'y' && matches!(b2, b'a' | b'u' | b'o'))
                 || (b1 == b'w' && b2 == b'a')
+                || (b1 == b'k' && matches!(b2, b'a' | b'e'))
             {
                 idx += 3;
                 continue;
@@ -1588,7 +1592,30 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
             }
             return None;
         }
-        if matches!(b, b'l' | b'q' | b'v') {
+        // Allow `v`-row (`va..vo`, `vya/vyi/vyu/vye/vyo`).
+        if b == b'v' {
+            let b1 = bytes.get(idx + 1).copied().unwrap_or(0);
+            let b2 = bytes.get(idx + 2).copied().unwrap_or(0);
+            if matches!(b1, b'a' | b'i' | b'u' | b'e' | b'o') {
+                idx += 2;
+                continue;
+            }
+            if b1 == b'y' && matches!(b2, b'a' | b'i' | b'u' | b'e' | b'o') {
+                idx += 3;
+                continue;
+            }
+            return None;
+        }
+        // Allow `qw`+vowel and `qy`+`a/u/o` (`qwa..qwo`, `qya..qyo`).
+        if b == b'q' {
+            let b1 = bytes.get(idx + 1).copied().unwrap_or(0);
+            let b2 = bytes.get(idx + 2).copied().unwrap_or(0);
+            if (b1 == b'w' && matches!(b2, b'a' | b'i' | b'u' | b'e' | b'o'))
+                || (b1 == b'y' && matches!(b2, b'a' | b'u' | b'o'))
+            {
+                idx += 3;
+                continue;
+            }
             return None;
         }
         if b == b'c' {
@@ -1597,7 +1624,13 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
                 return None;
             }
         }
+        // Allow `th`/`dh`/`wh` only when followed by a vowel (`tha..tho`, `dha..dho`, `wha..who`).
         if (b == b't' || b == b'd' || b == b'w') && bytes.get(idx + 1) == Some(&b'h') {
+            let b2 = bytes.get(idx + 2).copied().unwrap_or(0);
+            if matches!(b2, b'a' | b'i' | b'u' | b'e' | b'o') {
+                idx += 3;
+                continue;
+            }
             return None;
         }
         idx += 1;
@@ -1609,6 +1642,18 @@ pub fn strict_native_romaji_to_hiragana(raw_lower: &str) -> Option<String> {
     } else {
         Some(converted)
     }
+}
+
+/// Returns `true` when `lower` contains extended/foreign romaji spellings (`l`, `q`, `v`, `th`, `dh`, `wh`)
+/// that are valid in Japanese loanword/small-kana typing but also occur in common English words
+/// such as `love`, `the`, `video`, `when`, and `who`.
+#[inline]
+fn has_extended_romaji_spelling(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    bytes.iter().enumerate().any(|(idx, &b)| {
+        matches!(b, b'l' | b'q' | b'v')
+            || (matches!(b, b't' | b'd' | b'w') && bytes.get(idx + 1) == Some(&b'h'))
+    })
 }
 
 /// Splits a Japanese Romaji chunk into `(completed_romaji_prefix, pending_trailing_consonants)`.
@@ -2398,7 +2443,8 @@ where
             }
 
             let strict_hira = strict_native_romaji_to_hiragana(&lower);
-            let is_phonotactically_non_jp = strict_hira.is_none();
+            let is_phonotactically_non_jp =
+                strict_hira.is_none() || (has_extended_romaji_spelling(&lower) && tier == Some(1));
 
             // Syllable-Onset Stealing Guard: in spaceless lowercase text, an English word ending
             // in a consonant must NEVER steal the onset consonant of a following vowel (`gawarui` != `ga`+`war`+`ui`)!
@@ -3097,5 +3143,33 @@ mod tests {
         );
         let rgt = segment_mixed_input("rgt", None, true, |_| None);
         assert!(rgt.has_shorthand && !rgt.is_all_english);
+    }
+
+    #[test]
+    fn extended_japanese_romaji_and_common_english_words_coexist() {
+        // Extended valid Japanese romaji (`l`-row, `v`-row, `th`/`dh`/`wh`/`qw`/`tw`/`dw`)
+        assert_eq!(strict_native_romaji_to_hiragana("la"), Some("ぁ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("ltu"), Some("っ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("ltsu"), Some("っ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("lka"), Some("ヵ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("lke"), Some("ヶ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("va"), Some("ゔぁ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("vu"), Some("ゔ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("tha"), Some("てゃ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("thi"), Some("てぃ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("dhi"), Some("でぃ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("whi"), Some("うぃ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("qwa"), Some("くぁ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("twa"), Some("とぁ".to_string()));
+        assert_eq!(strict_native_romaji_to_hiragana("dwa"), Some("どぁ".to_string()));
+
+        // Common English words must stay English under auto JP/EN segmentation
+        for en in [
+            "level", "love", "the", "this", "what", "very", "video", "google", "linux",
+        ] {
+            let seg = segment_mixed_input(en, None, true, |_| None);
+            assert_eq!(seg.mixed_yomi_convert, en, "expected English for `{en}`");
+            assert!(seg.is_all_english, "expected is_all_english for `{en}`");
+        }
     }
 }

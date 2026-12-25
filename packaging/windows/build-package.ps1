@@ -5,11 +5,33 @@ param(
     [string]$ModelDir = "models",
     [switch]$IncludeBf16Model,
     [switch]$SkipSetupExe,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$SkipX86
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+function Get-HalfcutArchSuffix([string]$TargetTriple) {
+    switch ($TargetTriple) {
+        "x86_64-pc-windows-msvc"  { return "x86_64" }
+        "aarch64-pc-windows-msvc" { return "arm64" }
+        "i686-pc-windows-msvc"    { return "x86" }
+        default {
+            if ($TargetTriple -match '^([^-]+)') {
+                return $Matches[1]
+            }
+            return $TargetTriple
+        }
+    }
+}
+
+$ArchSuffix = Get-HalfcutArchSuffix $Target
+$PackageName = "halfcut-windows-$ArchSuffix"
+$ZipName = "$PackageName.zip"
+$SetupExeName = "halfcut-setup-$ArchSuffix.exe"
+$X86Target = "i686-pc-windows-msvc"
+$BuildX86 = (-not $SkipX86) -and ($Target -eq "x86_64-pc-windows-msvc")
 
 # Use .ProviderPath so UNC paths (e.g. \\wsl.localhost\...) never include the
 # 'Microsoft.PowerShell.Core\FileSystem::' PSProvider prefix in .NET APIs or Substring().
@@ -22,20 +44,44 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
+
+        if ($BuildX86) {
+            $InstalledTargets = @()
+            try {
+                $RustupOut = & rustup target list --installed 2>$null
+                if ($LASTEXITCODE -eq 0 -and $RustupOut) {
+                    $InstalledTargets = @($RustupOut | ForEach-Object { ([string]$_).Trim() })
+                }
+            } catch {}
+            if ($InstalledTargets -contains $X86Target) {
+                Write-Host "[Halfcut] Building 32-bit WOW64 TSF binaries ($X86Target)..."
+                & cargo build --release --target $X86Target -p halfcut-win-tsf -p halfcut-win-tsf-loader
+                if ($LASTEXITCODE -ne 0) {
+                    throw "cargo build ($X86Target) failed with exit code $LASTEXITCODE"
+                }
+            } else {
+                Write-Warning "[Halfcut] Rust target '$X86Target' is not installed; skipping 32-bit WOW64 TSF build (pass -SkipX86 to suppress)."
+            }
+        }
     }
 
-    $TargetRelease = Join-Path $RepoRoot "target\$Target\release"
+    $CargoTargetRoot = if ((Test-Path Env:CARGO_TARGET_DIR) -and -not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+    } else {
+        Join-Path $RepoRoot "target"
+    }
+    $TargetRelease = Join-Path $CargoTargetRoot "$Target\release"
     if (-not (Test-Path (Join-Path $TargetRelease "halfcut_win_tsf.dll"))) {
-        $FallbackRelease = Join-Path $RepoRoot "target\release"
+        $FallbackRelease = Join-Path $CargoTargetRoot "release"
         if (Test-Path (Join-Path $FallbackRelease "halfcut_win_tsf.dll")) {
             $TargetRelease = $FallbackRelease
         } else {
-            throw "Built binaries not found under target\$Target\release or target\release."
+            throw "Built binaries not found under $CargoTargetRoot\$Target\release or $CargoTargetRoot\release."
         }
     }
 
     $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
-    $Version = "0.1.19"
+    $Version = "0.1.20"
     if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     }
@@ -84,7 +130,7 @@ try {
     } else {
         [IO.Path]::GetFullPath((Join-Path $RepoRoot $OutDir))
     }
-    $StageDir = [IO.Path]::GetFullPath((Join-Path $OutRoot "halfcut-windows-x86_64"))
+    $StageDir = [IO.Path]::GetFullPath((Join-Path $OutRoot $PackageName))
     $StageBin = Join-Path $StageDir "bin"
     $StageModels = Join-Path $StageDir "models"
 
@@ -109,6 +155,21 @@ try {
             throw "Missing expected binary: $Src"
         }
         Copy-Item -Force $Src (Join-Path $StageBin $BinName)
+    }
+
+    $HasX86Tsf = $false
+    if ($BuildX86) {
+        $X86Release = Join-Path $CargoTargetRoot "$X86Target\release"
+        $X86LoaderSrc = Join-Path $X86Release "halfcut_tsf_loader.dll"
+        $X86TsfSrc = Join-Path $X86Release "halfcut_win_tsf.dll"
+        if ((Test-Path -LiteralPath $X86LoaderSrc) -and (Test-Path -LiteralPath $X86TsfSrc)) {
+            $StageBinX86 = Join-Path $StageBin "x86"
+            New-Item -ItemType Directory -Force -Path $StageBinX86 | Out-Null
+            Copy-Item -Force $X86LoaderSrc (Join-Path $StageBinX86 "halfcut_tsf_loader.dll")
+            Copy-Item -Force $X86TsfSrc (Join-Path $StageBinX86 "halfcut_win_tsf.dll")
+            $HasX86Tsf = $true
+            Write-Host "[Halfcut] Staged 32-bit WOW64 TSF binaries under bin\x86\."
+        }
     }
 
     $ModelRoot = if ([IO.Path]::IsPathRooted($ModelDir)) {
@@ -165,17 +226,19 @@ try {
     }
 
     $Manifest = [ordered]@{
-        name       = "halfcut-windows-x86_64"
-        version    = $Version
-        git_commit = $GitSha
-        built_utc  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        target     = $Target
-        files      = $FileHashes
+        name        = $PackageName
+        version     = $Version
+        git_commit  = $GitSha
+        built_utc   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        target      = $Target
+        arch        = $ArchSuffix
+        has_x86_tsf = $HasX86Tsf
+        files       = $FileHashes
     }
     $Manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $StageDirNorm "manifest.json")
 
     $OutRootNorm = (Resolve-Path $OutRoot).ProviderPath.TrimEnd('\', '/')
-    $ZipPath = Join-Path $OutRootNorm "halfcut-windows-x86_64.zip"
+    $ZipPath = Join-Path $OutRootNorm $ZipName
     if (Test-Path $ZipPath) {
         Remove-Item -Force $ZipPath
     }
@@ -189,15 +252,15 @@ try {
     $BootstrapHash = (Get-FileHash -Algorithm SHA256 -Path $DistBootstrap).Hash.ToLowerInvariant()
     $SumLines = New-Object System.Collections.Generic.List[string]
 
-    $SetupExePath = Join-Path $OutRootNorm "halfcut-setup-x86_64.exe"
+    $SetupExePath = Join-Path $OutRootNorm $SetupExeName
     if (-not $SkipSetupExe) {
         $BuildSetupScript = Join-Path $PSScriptRoot "build-setup-exe.ps1"
         & $BuildSetupScript -ZipPath $ZipPath -OutExe $SetupExePath -Version $Version
         $SetupHash = (Get-FileHash -Algorithm SHA256 -Path $SetupExePath).Hash.ToLowerInvariant()
-        $SumLines.Add("$SetupHash  halfcut-setup-x86_64.exe")
+        $SumLines.Add("$SetupHash  $SetupExeName")
     }
 
-    $SumLines.Add("$ZipHash  halfcut-windows-x86_64.zip")
+    $SumLines.Add("$ZipHash  $ZipName")
     $SumLines.Add("$BootstrapHash  get-halfcut.ps1")
 
     $SumsPath = Join-Path $OutRootNorm "SHA256SUMS.txt"

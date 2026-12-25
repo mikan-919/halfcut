@@ -1,0 +1,18 @@
+[Addon]
+Name=Halfcut
+Comment=Halfcut zero-dependency O(1) neural Japanese IME
+Category=InputMethod
+Library=libhalfcut_bridge
+Type=SharedLibrary
+Version=@HALFCUT_VERSION@
+OnDemand=True
+Configurable=False
+
+[Addon/Dependencies]
+0=core:5.0.0
+
+[Halfcut]
+BridgeBinary=@HALFCUT_LINUX_IME_BIN@
+BridgeArgs=--fcitx5-stdio
+Protocol=jsonl-stdio
+Homepage=https://github.com/mikan-919/halfcut

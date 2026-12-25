@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "halfcut-linux-ime"
+path = "src/bin/halfcut_linux_ime.rs"
+
 [dependencies]
 halfcut-ipc = { path = "../halfcut-ipc" }

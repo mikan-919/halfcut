@@ -2,22 +2,59 @@
 //! Backward A* N-best Japanese Kana-Kanji lattice converter (`#![forbid(unsafe_code)]`, zero deps).
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::user_lexicon::{ExpandedUserSpan, UserPos};
 
 pub const HCDICT_MAGIC: [u8; 8] = *b"HCDICT01";
 pub const HCDICT_V2_MAGIC: [u8; 8] = *b"HCDICT02";
 const SURFACE_SAME_AS_READING: u16 = 0xFFFF;
 const MAX_WORD_CHARS: usize = 24;
-const MAX_SPAN_ENTRIES: usize = 24;
-const MAX_FULL_SPAN_ENTRIES: usize = 36;
+const MAX_SPAN_ENTRIES: usize = 128;
+const MAX_FULL_SPAN_ENTRIES: usize = 128;
 const UNKNOWN_CHAR_COST: i32 = 11_000;
 const SYMBOL_CHAR_COST: i32 = 900;
 const ASCII_RUN_COST: i32 = 2_200;
+const MOZC_POS_ADVERB: u16 = 16;
+const MOZC_POS_AUX_TA: u16 = 142;
+const MOZC_POS_PARTICLE_TE: u16 = 348;
+const MOZC_POS_ICHIDAN_BASE: u16 = 680;
+const MOZC_POS_ICHIDAN_STEM: u16 = 694;
+const MOZC_POS_ICHIDAN_IMP: u16 = 666;
+const MOZC_POS_ICHIDAN_VOL: u16 = 687;
+const MOZC_POS_ICHIDAN_HYP: u16 = 645;
+const MOZC_POS_GODAN_KA_HYP: u16 = 720;
+const MOZC_POS_GODAN_KA_BASE: u16 = 723;
+const MOZC_POS_GODAN_KA_VOL: u16 = 724;
+const MOZC_POS_GODAN_KA_IMPF: u16 = 725;
+const MOZC_POS_GODAN_KA_ONBIN: u16 = 726;
+const MOZC_POS_GODAN_KA_CONT: u16 = 727;
+const MOZC_POS_GODAN_WA_HYP: u16 = 804;
+const MOZC_POS_GODAN_WA_BASE: u16 = 813;
+const MOZC_POS_GODAN_WA_VOL: u16 = 817;
+const MOZC_POS_GODAN_WA_IMPF: u16 = 821;
+const MOZC_POS_GODAN_WA_ONBIN: u16 = 825;
+const MOZC_POS_GODAN_WA_CONT: u16 = 829;
+const MOZC_POS_GODAN_HYP: u16 = 833;
+const MOZC_POS_GODAN_IMP: u16 = 836;
+const MOZC_POS_GODAN_BASE: u16 = 837;
+const MOZC_POS_GODAN_VOL: u16 = 838;
+const MOZC_POS_GODAN_IMPF: u16 = 839;
+const MOZC_POS_GODAN_ONBIN: u16 = 841;
+const MOZC_POS_GODAN_CONT: u16 = 842;
 const MOZC_POS_NOUN_SAHEN: u16 = 1841;
 const MOZC_POS_NOUN_GENERAL: u16 = 1851;
+const MOZC_POS_NOUN_PROPER: u16 = 1920;
+const MOZC_POS_ADJ_NA: u16 = 1931;
+const MOZC_POS_ADJ_I_HYP: u16 = 2420;
+const MOZC_POS_ADJ_I_BASE: u16 = 2425;
+const MOZC_POS_ADJ_I_IMPF: u16 = 2439;
+const MOZC_POS_ADJ_I_PAST: u16 = 2449;
+const MOZC_POS_ADJ_I_CONT: u16 = 2454;
+const MOZC_POS_ADJ_I_VOL: u16 = 2434;
 const DOUBLE_SOKUON_BRIDGE_COST: i32 = 450;
 const MAX_ASTAR_EXPANSIONS: usize = 2_000;
 
@@ -836,10 +873,174 @@ impl MozcLatticeDict {
         })
     }
 
+    /// Returns up to `max_results` distinct surfaces for exact reading `yomi_hira` directly from
+    /// the Mozc dictionary bucket in ascending cost order (enabling 128-candidate single-kanji and
+    /// homophone expansion beyond A* path limits).
+    pub fn exact_reading_candidates(&self, yomi_hira: &str, max_results: usize) -> Vec<String> {
+        if yomi_hira.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let pos = self
+            .buckets
+            .partition_point(|b| self.bucket_reading(b) < yomi_hira);
+        let Some(bucket) = self.buckets.get(pos) else {
+            return Vec::new();
+        };
+        if self.bucket_reading(bucket) != yomi_hira || bucket.entry_count == 0 {
+            return Vec::new();
+        }
+        let e_start = bucket.entry_start as usize;
+        let e_end = e_start + (bucket.entry_count as usize);
+        let mut out = Vec::with_capacity(max_results.min(bucket.entry_count as usize));
+        for entry in &self.entries[e_start..e_end] {
+            let surf = self.entry_surface(entry, yomi_hira);
+            if !out.iter().any(|s: &String| s == surf) {
+                out.push(surf.to_string());
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Prefix lookup over the sorted Mozc buckets for predictive completion, returning up to
+    /// `max_results` `(reading, surface)` pairs ranked by ascending word cost.
+    pub fn lookup_prefix_candidates(
+        &self,
+        yomi_prefix: &str,
+        max_results: usize,
+    ) -> Vec<(String, String)> {
+        if yomi_prefix.is_empty() || max_results == 0 || self.buckets.is_empty() {
+            return Vec::new();
+        }
+        let Some((lo, hi, _)) = self.narrow_prefix_range(0, self.buckets.len(), yomi_prefix) else {
+            return Vec::new();
+        };
+        let scan_limit = max_results.saturating_mul(64).clamp(256, 2048);
+        let scan_end = hi.min(lo.saturating_add(scan_limit));
+        let mut scored: Vec<(i16, usize, usize, &str)> = Vec::with_capacity(scan_end - lo);
+
+        for b_idx in lo..scan_end {
+            let bucket = &self.buckets[b_idx];
+            if bucket.entry_count == 0 {
+                continue;
+            }
+            let reading = self.bucket_reading(bucket);
+            let e_start = bucket.entry_start as usize;
+            let e_end = e_start + (bucket.entry_count as usize).min(2);
+            for entry in &self.entries[e_start..e_end] {
+                let surf = self.entry_surface(entry, reading);
+                scored.push((entry.cost, reading.len(), b_idx, surf));
+            }
+        }
+        scored.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+        let mut out = Vec::with_capacity(max_results.min(scored.len()));
+        for (_, _, b_idx, surf) in scored {
+            if out.iter().any(|(_, s): &(String, String)| s == surf) {
+                continue;
+            }
+            let reading = self.bucket_reading(&self.buckets[b_idx]).to_string();
+            out.push((reading, surf.to_string()));
+            if out.len() >= max_results {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Reverse-looks up the lowest-cost reading for `surface` (used by reconversion / 再変換).
+    /// Falls back to Katakana-to-Hiragana conversion when no dictionary entry matches.
+    pub fn reverse_lookup_reading(&self, surface: &str) -> Option<String> {
+        if surface.is_empty() {
+            return None;
+        }
+        let target_len = surface.len();
+        let mut best: Option<(i16, usize)> = None;
+
+        for (b_idx, bucket) in self.buckets.iter().enumerate() {
+            let e_start = bucket.entry_start as usize;
+            let e_end = e_start + (bucket.entry_count as usize);
+            let same_len = bucket.reading_len as usize == target_len;
+            for entry in &self.entries[e_start..e_end] {
+                if let Some((best_cost, _)) = best
+                    && entry.cost >= best_cost
+                {
+                    continue;
+                }
+                let matched = if entry.surface_len == SURFACE_SAME_AS_READING {
+                    same_len && self.bucket_reading(bucket) == surface
+                } else {
+                    entry.surface_len as usize == target_len
+                        && self.entry_surface(entry, "") == surface
+                };
+                if matched {
+                    best = Some((entry.cost, b_idx));
+                }
+            }
+        }
+
+        if let Some((_, b_idx)) = best {
+            return Some(self.bucket_reading(&self.buckets[b_idx]).to_string());
+        }
+
+        // Katakana -> Hiragana fallback
+        let mut has_katakana = false;
+        let mut hira = String::with_capacity(surface.len());
+        for ch in surface.chars() {
+            let cp = ch as u32;
+            if (0x30A1..=0x30F6).contains(&cp) {
+                has_katakana = true;
+                hira.push(char::from_u32(cp - 0x60).unwrap_or(ch));
+            } else if (0x3040..=0x309F).contains(&cp) || ch == 'ー' {
+                hira.push(ch);
+            } else {
+                return None;
+            }
+        }
+        has_katakana.then_some(hira)
+    }
+
+    /// Segments `yomi_hira` into natural Japanese bunsetsu (文節) by running Viterbi conversion
+    /// and attaching dependent words (particles, auxiliary verbs, suffixes) to the preceding
+    /// independent content word (and keeping prefixes attached to the following word).
+    pub fn segment_reading_into_bunsetsu(
+        &self,
+        yomi_hira: &str,
+        user_spans: &[ExpandedUserSpan],
+    ) -> Vec<String> {
+        if yomi_hira.is_empty() {
+            return Vec::new();
+        }
+        let (_, best_tokens) = self.convert_nbest_internal(yomi_hira, 1, user_spans, &[]);
+        if best_tokens.is_empty() {
+            return vec![yomi_hira.to_string()];
+        }
+
+        let mut bunsetsu: Vec<String> = Vec::new();
+        let mut prev_is_prefix = false;
+        for tok in best_tokens {
+            let is_dependent = !tok.is_user && is_mozc_dependent_pos(tok.lid);
+            let is_prefix = !tok.is_user && is_mozc_prefix_pos(tok.rid);
+            if bunsetsu.is_empty() || is_dependent || prev_is_prefix {
+                if let Some(last) = bunsetsu.last_mut() {
+                    last.push_str(&tok.reading);
+                } else {
+                    bunsetsu.push(tok.reading);
+                }
+            } else {
+                bunsetsu.push(tok.reading);
+            }
+            prev_is_prefix = is_prefix;
+        }
+        bunsetsu
+    }
+
     /// Runs exact-reading Forward Viterbi + Backward A* search over `yomi`, returning up to
     /// `max_candidates` distinct full-span surface strings in non-decreasing Mozc lattice cost order.
     pub fn convert_nbest(&self, yomi: &str, max_candidates: usize) -> Vec<LatticePath> {
-        self.convert_nbest_with_user_entries(yomi, max_candidates, &[])
+        self.convert_nbest_extended(yomi, max_candidates, &[], &[])
     }
 
     /// Runs Viterbi + backward A* N-best conversion while injecting user-taught `(reading -> surface)`
@@ -850,14 +1051,69 @@ impl MozcLatticeDict {
         max_candidates: usize,
         user_entries: &[crate::user_lexicon::UserReadingSpan<'_>],
     ) -> Vec<LatticePath> {
+        if user_entries.is_empty() {
+            return self.convert_nbest_extended(yomi, max_candidates, &[], &[]);
+        }
+        let expanded: Vec<ExpandedUserSpan> = user_entries
+            .iter()
+            .enumerate()
+            .map(|(priority, ue)| ExpandedUserSpan {
+                reading: ue.reading.to_string(),
+                surface: ue.surface.to_string(),
+                pos: UserPos::Noun,
+                priority,
+            })
+            .collect();
+        self.convert_nbest_extended(yomi, max_candidates, &expanded, &[])
+    }
+
+    /// Extended Viterbi + Backward A* N-best conversion supporting POS-aware conjugation-expanded
+    /// user dictionary spans (indexed by first char for fast lookup) and suppression pairs.
+    pub fn convert_nbest_extended(
+        &self,
+        yomi_hira: &str,
+        nbest: usize,
+        user_spans: &[ExpandedUserSpan],
+        suppressed: &[(&str, &str)],
+    ) -> Vec<LatticePath> {
+        self.convert_nbest_internal(yomi_hira, nbest, user_spans, suppressed)
+            .0
+    }
+
+    fn convert_nbest_internal(
+        &self,
+        yomi: &str,
+        max_candidates: usize,
+        user_entries: &[ExpandedUserSpan],
+        suppressed: &[(&str, &str)],
+    ) -> (Vec<LatticePath>, Vec<TokenPosInfo>) {
         if yomi.is_empty() || max_candidates == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         let mut char_byte_offsets: Vec<usize> = yomi.char_indices().map(|(i, _)| i).collect();
         let chars: Vec<char> = yomi.chars().collect();
         let n_chars = chars.len();
         char_byte_offsets.push(yomi.len());
+
+        // Index user spans by first character for O(1) lookup at each position `i`
+        let user_by_first_char: HashMap<char, Vec<&ExpandedUserSpan>> = if user_entries.is_empty() {
+            HashMap::new()
+        } else {
+            let mut map: HashMap<char, Vec<&ExpandedUserSpan>> = HashMap::new();
+            for ue in user_entries {
+                if let Some(first) = ue.reading.chars().next() {
+                    map.entry(first).or_default().push(ue);
+                }
+            }
+            map
+        };
+
+        let suppressed_set: HashSet<(&str, &str)> = if suppressed.is_empty() {
+            HashSet::new()
+        } else {
+            suppressed.iter().copied().collect()
+        };
 
         #[derive(Clone, Debug)]
         struct Node {
@@ -869,11 +1125,12 @@ impl MozcLatticeDict {
             surface_start: usize,
             surface_end: usize,
             from_dict_entry: Option<(usize, usize)>, // (entry_idx, reading_byte_start..end)
+            is_user: bool,
             min_prefix_cost: i64,
         }
 
         let mut arena_surfaces = String::new();
-        let mut nodes: Vec<Node> = Vec::with_capacity(n_chars * 12 + 2);
+        let mut nodes: Vec<Node> = Vec::with_capacity(n_chars * 16 + 2);
         // Node 0 = BOS at char 0
         nodes.push(Node {
             start_char: 0,
@@ -884,6 +1141,7 @@ impl MozcLatticeDict {
             surface_start: 0,
             surface_end: 0,
             from_dict_entry: None,
+            is_user: false,
             min_prefix_cost: 0,
         });
 
@@ -896,29 +1154,26 @@ impl MozcLatticeDict {
             let max_j = (i + MAX_WORD_CHARS).min(n_chars);
             let mut covered_single_char = false;
 
-            if !user_entries.is_empty() {
+            if let Some(candidates) = user_by_first_char.get(&chars[i]) {
                 let rem = &yomi[b_start..];
-                let user_pos_pairs: &[(u16, u16)] =
-                    if self.num_pos > (MOZC_POS_NOUN_GENERAL as usize) {
-                        &[
-                            (MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL),
-                            (MOZC_POS_NOUN_SAHEN, MOZC_POS_NOUN_SAHEN),
-                        ]
-                    } else {
-                        &[(0, 0)]
-                    };
-                for (u_idx, ue) in user_entries.iter().enumerate() {
-                    if !ue.reading.is_empty() && rem.starts_with(ue.reading) {
+                for ue in candidates {
+                    if !ue.reading.is_empty() && rem.starts_with(ue.reading.as_str()) {
                         let read_chars = ue.reading.chars().count();
                         let j = i + read_chars;
                         if read_chars == 0 || j > n_chars {
                             continue;
                         }
+                        if !suppressed_set.is_empty()
+                            && suppressed_set.contains(&(ue.reading.as_str(), ue.surface.as_str()))
+                        {
+                            continue;
+                        }
                         let s_start = arena_surfaces.len();
-                        arena_surfaces.push_str(ue.surface);
+                        arena_surfaces.push_str(&ue.surface);
                         let s_end = arena_surfaces.len();
-                        let user_cost = -8_000i32 + (u_idx.min(32) as i32) * 25;
-                        for &(lid, rid) in user_pos_pairs {
+                        let user_cost = -8_000i32 + (ue.priority.min(64) as i32) * 25;
+                        let pos_pairs = user_pos_to_mozc_ids(ue.pos, &ue.reading, self.num_pos);
+                        for &(lid, rid) in pos_pairs {
                             let node_id = nodes.len();
                             nodes.push(Node {
                                 start_char: i,
@@ -929,6 +1184,7 @@ impl MozcLatticeDict {
                                 surface_start: s_start,
                                 surface_end: s_end,
                                 from_dict_entry: None,
+                                is_user: true,
                                 min_prefix_cost: i64::MAX / 4,
                             });
                             starting_at[i].push(node_id);
@@ -970,11 +1226,14 @@ impl MozcLatticeDict {
                 let e_start = bucket.entry_start as usize;
                 let e_end = e_start + (bucket.entry_count as usize).min(limit);
 
-                if j == i + 1 && e_end > e_start {
-                    covered_single_char = true;
-                }
-
+                let mut added_any = false;
                 for (e_idx, entry) in self.entries[e_start..e_end].iter().enumerate() {
+                    if !suppressed_set.is_empty() {
+                        let surf = self.entry_surface(entry, span_yomi);
+                        if suppressed_set.contains(&(span_yomi, surf)) {
+                            continue;
+                        }
+                    }
                     let node_id = nodes.len();
                     nodes.push(Node {
                         start_char: i,
@@ -985,10 +1244,15 @@ impl MozcLatticeDict {
                         surface_start: b_start,
                         surface_end: b_end,
                         from_dict_entry: Some((e_start + e_idx, pos)),
+                        is_user: false,
                         min_prefix_cost: i64::MAX / 4,
                     });
                     starting_at[i].push(node_id);
                     ending_at[j].push(node_id);
+                    added_any = true;
+                }
+                if j == i + 1 && added_any {
+                    covered_single_char = true;
                 }
             }
 
@@ -1025,6 +1289,7 @@ impl MozcLatticeDict {
                         surface_start: s_start,
                         surface_end: s_end,
                         from_dict_entry: None,
+                        is_user: false,
                         min_prefix_cost: i64::MAX / 4,
                     });
                     starting_at[i].push(node_id);
@@ -1062,6 +1327,7 @@ impl MozcLatticeDict {
                         surface_start: s_start,
                         surface_end: s_end,
                         from_dict_entry: None,
+                        is_user: false,
                         min_prefix_cost: i64::MAX / 4,
                     });
                     starting_at[i].push(node_id);
@@ -1091,6 +1357,7 @@ impl MozcLatticeDict {
                     surface_start: s_start,
                     surface_end: s_end,
                     from_dict_entry: None,
+                    is_user: false,
                     min_prefix_cost: i64::MAX / 4,
                 });
                 starting_at[i].push(node_id);
@@ -1107,6 +1374,7 @@ impl MozcLatticeDict {
                 let next_lid = nodes[next_id].lid;
                 let w_cost = nodes[next_id].word_cost as i64;
                 let is_sokuon_bridge = nodes[next_id].from_dict_entry.is_none()
+                    && !nodes[next_id].is_user
                     && nodes[next_id].word_cost == DOUBLE_SOKUON_BRIDGE_COST;
 
                 let mut best = i64::MAX / 4;
@@ -1119,12 +1387,15 @@ impl MozcLatticeDict {
                     let c_cost = if is_sokuon_bridge {
                         if prev_rid == next_lid { 0 } else { 10_000 }
                     } else if (nodes[next_id].from_dict_entry.is_none()
+                        && !nodes[next_id].is_user
                         && nodes[next_id].word_cost == SYMBOL_CHAR_COST)
                         || (nodes[prev_id].from_dict_entry.is_none()
+                            && !nodes[prev_id].is_user
                             && nodes[prev_id].word_cost == SYMBOL_CHAR_COST)
                     {
                         // Standalone symbols (`→`, `←`, `『`, `…`) act as clause resets (`BOS/EOS`)!
                         if nodes[next_id].from_dict_entry.is_none()
+                            && !nodes[next_id].is_user
                             && nodes[next_id].word_cost == SYMBOL_CHAR_COST
                         {
                             self.conn_cost(prev_rid, 0) as i64
@@ -1192,11 +1463,13 @@ impl MozcLatticeDict {
         };
 
         let mut results: Vec<LatticePath> = Vec::with_capacity(max_candidates);
+        let mut best_tokens: Vec<TokenPosInfo> = Vec::new();
         let mut expansions = 0usize;
+        let expansion_limit = MAX_ASTAR_EXPANSIONS.max(max_candidates.saturating_mul(24));
 
         while let Some(Reverse(state)) = heap.pop() {
             expansions += 1;
-            if expansions > MAX_ASTAR_EXPANSIONS {
+            if expansions > expansion_limit {
                 break;
             }
 
@@ -1205,6 +1478,10 @@ impl MozcLatticeDict {
                 // Reached first word right after BOS (`prev_id == 0`)!
                 let mut full_surface = String::with_capacity(yomi.len());
                 let mut segments = Vec::with_capacity(state.tail_nodes.len());
+                let capture_tokens = results.is_empty();
+                if capture_tokens {
+                    best_tokens.reserve(state.tail_nodes.len());
+                }
                 for &nid in state.tail_nodes.iter().rev() {
                     let nd = &nodes[nid];
                     let r_slice =
@@ -1215,6 +1492,14 @@ impl MozcLatticeDict {
                         reading: r_slice.to_string(),
                         surface: s_slice.to_string(),
                     });
+                    if capture_tokens {
+                        best_tokens.push(TokenPosInfo {
+                            reading: r_slice.to_string(),
+                            lid: nd.lid,
+                            rid: nd.rid,
+                            is_user: nd.is_user,
+                        });
+                    }
                 }
 
                 if !results.iter().any(|p| p.surface == full_surface) {
@@ -1230,8 +1515,9 @@ impl MozcLatticeDict {
                 continue;
             }
 
-            let is_sokuon_bridge =
-                cur.from_dict_entry.is_none() && cur.word_cost == DOUBLE_SOKUON_BRIDGE_COST;
+            let is_sokuon_bridge = cur.from_dict_entry.is_none()
+                && !cur.is_user
+                && cur.word_cost == DOUBLE_SOKUON_BRIDGE_COST;
             let g_including_cur = state.g_suffix + (cur.word_cost as i64);
 
             for &prev_id in &ending_at[cur.start_char] {
@@ -1244,10 +1530,17 @@ impl MozcLatticeDict {
                 }
                 let c_cost = if is_sokuon_bridge {
                     if prev.rid == cur.lid { 0 } else { 10_000 }
-                } else if (cur.from_dict_entry.is_none() && cur.word_cost == SYMBOL_CHAR_COST)
-                    || (prev.from_dict_entry.is_none() && prev.word_cost == SYMBOL_CHAR_COST)
+                } else if (cur.from_dict_entry.is_none()
+                    && !cur.is_user
+                    && cur.word_cost == SYMBOL_CHAR_COST)
+                    || (prev.from_dict_entry.is_none()
+                        && !prev.is_user
+                        && prev.word_cost == SYMBOL_CHAR_COST)
                 {
-                    if cur.from_dict_entry.is_none() && cur.word_cost == SYMBOL_CHAR_COST {
+                    if cur.from_dict_entry.is_none()
+                        && !cur.is_user
+                        && cur.word_cost == SYMBOL_CHAR_COST
+                    {
                         self.conn_cost(prev.rid, 0) as i64
                     } else {
                         self.conn_cost(0, cur.lid) as i64
@@ -1269,7 +1562,7 @@ impl MozcLatticeDict {
             }
         }
 
-        results
+        (results, best_tokens)
     }
 
     /// Monotonically narrows `[parent_lo..parent_hi]` over `self.buckets` to the subrange of
@@ -1309,6 +1602,21 @@ impl MozcLatticeDict {
         raw_input: &str,
         max_candidates: usize,
     ) -> Vec<LatticePath> {
+        self.convert_shorthand_nbest_with_user(raw_input, max_candidates, &[], &[])
+    }
+
+    /// Shorthand consonant-subsequence / vowel-insertion lattice converter that also consults
+    /// conjugation-expanded user dictionary spans (even for words absent from Mozc's built-in
+    /// lexicon) and excludes suppressed `(reading, surface)` pairs.
+    pub fn convert_shorthand_nbest_with_user(
+        &self,
+        raw_keys: &str,
+        nbest: usize,
+        user_spans: &[ExpandedUserSpan],
+        suppressed: &[(&str, &str)],
+    ) -> Vec<LatticePath> {
+        let raw_input = raw_keys;
+        let max_candidates = nbest;
         const MAX_SHORTHAND_SPAN_BYTES: usize = 12;
         const SHORTHAND_BEAM_WIDTH: usize = 48;
         const BEAM_COST_WINDOW: i32 = 1_600;
@@ -1321,9 +1629,32 @@ impl MozcLatticeDict {
         const MAX_EXACT_SHORTHAND_ENTRIES: usize = 16;
         const MAX_DROPPED_MULTI_ENTRY_COST: i16 = 6_800;
 
-        if raw_input.is_empty() || max_candidates == 0 || self.buckets.is_empty() {
+        if raw_input.is_empty()
+            || max_candidates == 0
+            || (self.buckets.is_empty() && user_spans.is_empty())
+        {
             return Vec::new();
         }
+
+        // Sort user span indices by UTF-8 reading bytes so shorthand beam can narrow both
+        // Mozc buckets and custom user dictionary spans in logarithmic time.
+        let sorted_user: Vec<&ExpandedUserSpan> = if user_spans.is_empty() {
+            Vec::new()
+        } else {
+            let mut v: Vec<&ExpandedUserSpan> = user_spans
+                .iter()
+                .filter(|s| !s.reading.is_empty())
+                .collect();
+            v.sort_unstable_by(|a, b| a.reading.as_bytes().cmp(b.reading.as_bytes()));
+            v
+        };
+        let total_user = sorted_user.len();
+
+        let suppressed_set: HashSet<(&str, &str)> = if suppressed.is_empty() {
+            HashSet::new()
+        } else {
+            suppressed.iter().copied().collect()
+        };
 
         // Normalize ASCII letters to lowercase while preserving non-ASCII UTF-8 bytes
         // (e.g. mixed Hiragana + shorthand or punctuation). Keep exact byte offsets into
@@ -1346,6 +1677,8 @@ impl MozcLatticeDict {
             reading: String,
             lo: usize,
             hi: usize,
+            u_lo: usize,
+            u_hi: usize,
             drop_cost: i32,
             last_vowel_group: u8, // 0 = none, 1 = o/ょ-col (allows +う), 2 = e-col (allows +い)
         }
@@ -1395,52 +1728,110 @@ impl MozcLatticeDict {
             }
 
             // Fast path: if `norm[i..]` starts with an already-converted non-ASCII Hiragana char,
-            // match contiguous non-ASCII prefixes directly against `self.buckets`!
+            // match contiguous non-ASCII prefixes directly against `self.buckets` and `sorted_user`!
             let first_ch = norm[i..].chars().next().unwrap_or('\0');
             if !first_ch.is_ascii() {
                 let mut covered_one = false;
                 let mut cur_lo = 0usize;
                 let mut cur_hi = total_buckets;
+                let mut cur_u_lo = 0usize;
+                let mut cur_u_hi = total_user;
                 for (rel_off, ch) in norm[i..].char_indices() {
                     if ch.is_ascii() {
                         break;
                     }
                     let j = i + rel_off + ch.len_utf8();
                     let span_hira = &norm[i..j];
-                    let Some((lo, hi, exact)) = self.narrow_prefix_range(cur_lo, cur_hi, span_hira)
-                    else {
+                    let mozc_hit = self.narrow_prefix_range(cur_lo, cur_hi, span_hira);
+                    let user_hit = narrow_user_prefix_range(&sorted_user, cur_u_lo, cur_u_hi, span_hira);
+                    if mozc_hit.is_none() && user_hit.is_none() {
                         break;
-                    };
-                    cur_lo = lo;
-                    cur_hi = hi;
-                    if let Some(b_idx) = exact {
-                        let bucket = &self.buckets[b_idx];
-                        let e_start = bucket.entry_start as usize;
-                        let e_end = e_start
-                            + (bucket.entry_count as usize).min(MAX_EXACT_SHORTHAND_ENTRIES);
+                    }
+                    if let Some((lo, hi, exact)) = mozc_hit {
+                        cur_lo = lo;
+                        cur_hi = hi;
+                        if let Some(b_idx) = exact {
+                            let bucket = &self.buckets[b_idx];
+                            let e_start = bucket.entry_start as usize;
+                            let e_end = e_start
+                                + (bucket.entry_count as usize).min(MAX_EXACT_SHORTHAND_ENTRIES);
+                            let r_start = arena_readings.len();
+                            arena_readings.push_str(span_hira);
+                            let r_end = arena_readings.len();
+                            let mut added_any = false;
+                            for (k, entry) in self.entries[e_start..e_end].iter().enumerate() {
+                                if !suppressed_set.is_empty() {
+                                    let surf = self.entry_surface(entry, span_hira);
+                                    if suppressed_set.contains(&(span_hira, surf)) {
+                                        continue;
+                                    }
+                                }
+                                let nid = nodes.len();
+                                nodes.push(ShNode {
+                                    start_byte: i,
+                                    lid: entry.lid,
+                                    rid: entry.rid,
+                                    word_cost: entry.cost as i32,
+                                    reading_start: r_start,
+                                    reading_end: r_end,
+                                    surface_start: 0,
+                                    surface_end: 0,
+                                    entry_idx: Some(e_start + k),
+                                    min_prefix_cost: i64::MAX / 4,
+                                });
+                                starting_at[i].push(nid);
+                                ending_at[j].push(nid);
+                                added_any = true;
+                            }
+                            if rel_off == 0 && added_any {
+                                covered_one = true;
+                            }
+                        }
+                    } else {
+                        cur_lo = cur_hi;
+                    }
+                    if let Some((u_lo, u_hi, Some((eu_lo, eu_hi)))) = user_hit {
+                        cur_u_lo = u_lo;
+                        cur_u_hi = u_hi;
                         let r_start = arena_readings.len();
                         arena_readings.push_str(span_hira);
                         let r_end = arena_readings.len();
-                        if rel_off == 0 && e_end > e_start {
-                            covered_one = true;
+                        for ue in &sorted_user[eu_lo..eu_hi] {
+                            if !suppressed_set.is_empty()
+                                && suppressed_set.contains(&(ue.reading.as_str(), ue.surface.as_str()))
+                            {
+                                continue;
+                            }
+                            let s_start = arena_surfaces.len();
+                            arena_surfaces.push_str(&ue.surface);
+                            let s_end = arena_surfaces.len();
+                            let u_cost = -8_000i32 + (ue.priority.min(64) as i32) * 25;
+                            for &(lid, rid) in user_pos_to_mozc_ids(ue.pos, &ue.reading, self.num_pos) {
+                                let nid = nodes.len();
+                                nodes.push(ShNode {
+                                    start_byte: i,
+                                    lid,
+                                    rid,
+                                    word_cost: u_cost,
+                                    reading_start: r_start,
+                                    reading_end: r_end,
+                                    surface_start: s_start,
+                                    surface_end: s_end,
+                                    entry_idx: None,
+                                    min_prefix_cost: i64::MAX / 4,
+                                });
+                                starting_at[i].push(nid);
+                                ending_at[j].push(nid);
+                            }
+                            if rel_off == 0 {
+                                covered_one = true;
+                            }
                         }
-                        for (k, entry) in self.entries[e_start..e_end].iter().enumerate() {
-                            let nid = nodes.len();
-                            nodes.push(ShNode {
-                                start_byte: i,
-                                lid: entry.lid,
-                                rid: entry.rid,
-                                word_cost: entry.cost as i32,
-                                reading_start: r_start,
-                                reading_end: r_end,
-                                surface_start: 0,
-                                surface_end: 0,
-                                entry_idx: Some(e_start + k),
-                                min_prefix_cost: i64::MAX / 4,
-                            });
-                            starting_at[i].push(nid);
-                            ending_at[j].push(nid);
-                        }
+                    } else if let Some((u_lo, u_hi, None)) = user_hit {
+                        cur_u_lo = u_lo;
+                        cur_u_hi = u_hi;
+                    } else {
+                        cur_u_lo = cur_u_hi;
                     }
                 }
                 if !covered_one {
@@ -1481,6 +1872,8 @@ impl MozcLatticeDict {
                 reading: String::new(),
                 lo: 0,
                 hi: total_buckets,
+                u_lo: 0,
+                u_hi: total_user,
                 drop_cost: 0,
                 last_vowel_group: 0,
             });
@@ -1488,11 +1881,17 @@ impl MozcLatticeDict {
             // Utterance-initial omitted `'あ'` / `'お'` (`rgt` -> `ありがとう`, `nshs` -> `おねがいします`)
             if i == 0 && !matches!(bytes[0], b'a' | b'i' | b'u' | b'e' | b'o') {
                 for init_v in ["あ", "お"] {
-                    if let Some((lo, hi, _)) = self.narrow_prefix_range(0, total_buckets, init_v) {
+                    let m = self.narrow_prefix_range(0, total_buckets, init_v);
+                    let u = narrow_user_prefix_range(&sorted_user, 0, total_user, init_v);
+                    if m.is_some() || u.is_some() {
+                        let (lo, hi) = m.map_or((0, 0), |(l, h, _)| (l, h));
+                        let (u_lo, u_hi) = u.map_or((0, 0), |(l, h, _)| (l, h));
                         beams[0].push(PrefixBeamState {
                             reading: init_v.to_string(),
                             lo,
                             hi,
+                            u_lo,
+                            u_hi,
                             drop_cost: INIT_VOWEL_DROP_COST,
                             last_vowel_group: 0,
                         });
@@ -1501,9 +1900,10 @@ impl MozcLatticeDict {
             }
 
             let mut covered_single_byte = false;
-            // Track `(end_rel, bucket_idx) -> min_drop_cost` so identical `(span, reading_bucket)`
-            // discovered via multiple paths is emitted once with its lowest drop penalty!
+            // Track `(end_rel, bucket_idx) -> min_drop_cost` and `(end_rel, user_idx) -> min_drop_cost`
             let mut best_bucket_at_rel: Vec<Vec<(usize, i32)>> =
+                vec![Vec::new(); (max_end - i) + 1];
+            let mut best_user_at_rel: Vec<Vec<(usize, i32)>> =
                 vec![Vec::new(); (max_end - i) + 1];
 
             for rel in 0..(max_end - i) {
@@ -1527,19 +1927,18 @@ impl MozcLatticeDict {
                 let min_drop = cur_states.iter().map(|s| s.drop_cost).min().unwrap_or(0);
                 cur_states.retain(|s| s.drop_cost - min_drop <= BEAM_COST_WINDOW);
                 if cur_states.len() > SHORTHAND_BEAM_WIDTH {
-                    // Prioritize lowest `drop_cost`, then broader prefix subtrees (`hi - lo`) so
-                    // common high-fanout Japanese prefixes (`あり...`, `こん...`) are never evicted
-                    // by lexicographically earlier dead-end prefixes (`あら...`, `かに...`)!
                     cur_states.sort_unstable_by(|a, b| {
                         a.drop_cost
                             .cmp(&b.drop_cost)
-                            .then_with(|| (b.hi - b.lo).cmp(&(a.hi - a.lo)))
+                            .then_with(|| {
+                                ((b.hi - b.lo) + (b.u_hi - b.u_lo) * 4)
+                                    .cmp(&((a.hi - a.lo) + (a.u_hi - a.u_lo) * 4))
+                            })
                     });
                     cur_states.truncate(SHORTHAND_BEAM_WIDTH);
                 }
 
                 // Expand optional long-vowel codas (`+ "う"` after o/ょ-group, `+ "い"` after e-group)
-                // before advancing to the next raw consonant (`tkyo` -> `とうきょう`, `sd` -> `せいど`)!
                 let base_len = cur_states.len();
                 for s_idx in 0..base_len {
                     let vg = cur_states[s_idx].last_vowel_group;
@@ -1554,20 +1953,36 @@ impl MozcLatticeDict {
                         ext_reading.push_str(&cur_states[s_idx].reading);
                         ext_reading.push_str(coda);
                         let ext_drop = cur_states[s_idx].drop_cost + CODA_DROP_COST;
-                        if let Some((lo, hi, exact)) = self.narrow_prefix_range(
+                        let m = self.narrow_prefix_range(
                             cur_states[s_idx].lo,
                             cur_states[s_idx].hi,
                             &ext_reading,
-                        ) {
-                            if rel > 0
-                                && let Some(b_idx) = exact
-                            {
-                                record_min_bucket(&mut best_bucket_at_rel[rel], b_idx, ext_drop);
+                        );
+                        let u = narrow_user_prefix_range(
+                            &sorted_user,
+                            cur_states[s_idx].u_lo,
+                            cur_states[s_idx].u_hi,
+                            &ext_reading,
+                        );
+                        if m.is_some() || u.is_some() {
+                            if rel > 0 {
+                                if let Some((_, _, Some(b_idx))) = m {
+                                    record_min_bucket(&mut best_bucket_at_rel[rel], b_idx, ext_drop);
+                                }
+                                if let Some((_, _, Some((eu_lo, eu_hi)))) = u {
+                                    for u_idx in eu_lo..eu_hi {
+                                        record_min_bucket(&mut best_user_at_rel[rel], u_idx, ext_drop);
+                                    }
+                                }
                             }
+                            let (lo, hi) = m.map_or((0, 0), |(l, h, _)| (l, h));
+                            let (u_lo, u_hi) = u.map_or((0, 0), |(l, h, _)| (l, h));
                             cur_states.push(PrefixBeamState {
                                 reading: ext_reading,
                                 lo,
                                 hi,
+                                u_lo,
+                                u_hi,
                                 drop_cost: ext_drop,
                                 last_vowel_group: 0,
                             });
@@ -1589,48 +2004,55 @@ impl MozcLatticeDict {
                         next_reading.push_str(kana);
                         let next_drop = st.drop_cost + step_drop;
 
-                        let Some((lo, hi, exact)) =
-                            self.narrow_prefix_range(st.lo, st.hi, &next_reading)
-                        else {
+                        let m = self.narrow_prefix_range(st.lo, st.hi, &next_reading);
+                        let u = narrow_user_prefix_range(
+                            &sorted_user,
+                            st.u_lo,
+                            st.u_hi,
+                            &next_reading,
+                        );
+                        if m.is_none() && u.is_none() {
                             continue;
-                        };
+                        }
 
-                        if let Some(b_idx) = exact {
+                        let (lo, hi, m_exact) = m.unwrap_or((0, 0, None));
+                        let (u_lo, u_hi, u_exact) = u.unwrap_or((0, 0, None));
+
+                        if let Some(b_idx) = m_exact {
                             record_min_bucket(&mut best_bucket_at_rel[next_rel], b_idx, next_drop);
-                            // Also check immediate trailing long-vowel coda at span end (`tky` -> `とうきょう`, `tk` -> `とうき`+...)
-                            let end_coda = match vg {
-                                1 => "う",
-                                2 => "い",
-                                _ => "",
-                            };
-                            if !end_coda.is_empty() {
-                                let mut coda_reading =
-                                    String::with_capacity(next_reading.len() + 3);
-                                coda_reading.push_str(&next_reading);
-                                coda_reading.push_str(end_coda);
-                                if let Some((_, _, Some(coda_b_idx))) =
-                                    self.narrow_prefix_range(lo, hi, &coda_reading)
-                                {
-                                    record_min_bucket(
-                                        &mut best_bucket_at_rel[next_rel],
-                                        coda_b_idx,
-                                        next_drop + CODA_DROP_COST,
-                                    );
-                                }
+                        }
+                        if let Some((eu_lo, eu_hi)) = u_exact {
+                            for u_idx in eu_lo..eu_hi {
+                                record_min_bucket(&mut best_user_at_rel[next_rel], u_idx, next_drop);
                             }
-                        } else if vg != 0 {
+                        }
+
+                        if vg != 0 {
                             let end_coda = if vg == 1 { "う" } else { "い" };
                             let mut coda_reading = String::with_capacity(next_reading.len() + 3);
                             coda_reading.push_str(&next_reading);
                             coda_reading.push_str(end_coda);
-                            if let Some((_, _, Some(coda_b_idx))) =
-                                self.narrow_prefix_range(lo, hi, &coda_reading)
+                            if lo < hi
+                                && let Some((_, _, Some(coda_b_idx))) =
+                                    self.narrow_prefix_range(lo, hi, &coda_reading)
                             {
                                 record_min_bucket(
                                     &mut best_bucket_at_rel[next_rel],
                                     coda_b_idx,
                                     next_drop + CODA_DROP_COST,
                                 );
+                            }
+                            if u_lo < u_hi
+                                && let Some((_, _, Some((eu_lo, eu_hi)))) =
+                                    narrow_user_prefix_range(&sorted_user, u_lo, u_hi, &coda_reading)
+                            {
+                                for u_idx in eu_lo..eu_hi {
+                                    record_min_bucket(
+                                        &mut best_user_at_rel[next_rel],
+                                        u_idx,
+                                        next_drop + CODA_DROP_COST,
+                                    );
+                                }
                             }
                         }
 
@@ -1639,10 +2061,55 @@ impl MozcLatticeDict {
                                 reading: next_reading,
                                 lo,
                                 hi,
+                                u_lo,
+                                u_hi,
                                 drop_cost: next_drop,
                                 last_vowel_group: vg,
                             });
                         }
+                    }
+                }
+            }
+
+            // Materialize lattice nodes for all matched user dictionary spans
+            for (next_rel, user_hits) in best_user_at_rel.into_iter().enumerate().skip(1) {
+                if user_hits.is_empty() {
+                    continue;
+                }
+                let j = i + next_rel;
+                for (u_idx, drop_cost) in user_hits {
+                    let ue = sorted_user[u_idx];
+                    if !suppressed_set.is_empty()
+                        && suppressed_set.contains(&(ue.reading.as_str(), ue.surface.as_str()))
+                    {
+                        continue;
+                    }
+                    let r_start = arena_readings.len();
+                    arena_readings.push_str(&ue.reading);
+                    let r_end = arena_readings.len();
+                    let s_start = arena_surfaces.len();
+                    arena_surfaces.push_str(&ue.surface);
+                    let s_end = arena_surfaces.len();
+                    let u_cost = -8_000i32 + (ue.priority.min(64) as i32) * 25 + drop_cost;
+                    for &(lid, rid) in user_pos_to_mozc_ids(ue.pos, &ue.reading, self.num_pos) {
+                        let nid = nodes.len();
+                        nodes.push(ShNode {
+                            start_byte: i,
+                            lid,
+                            rid,
+                            word_cost: u_cost,
+                            reading_start: r_start,
+                            reading_end: r_end,
+                            surface_start: s_start,
+                            surface_end: s_end,
+                            entry_idx: None,
+                            min_prefix_cost: i64::MAX / 4,
+                        });
+                        starting_at[i].push(nid);
+                        ending_at[j].push(nid);
+                    }
+                    if next_rel == 1 {
+                        covered_single_byte = true;
                     }
                 }
             }
@@ -1673,6 +2140,12 @@ impl MozcLatticeDict {
                     let r_end = arena_readings.len();
 
                     for (k, entry) in self.entries[e_start..e_end].iter().enumerate() {
+                        if !suppressed_set.is_empty() {
+                            let surf = self.entry_surface(entry, b_reading);
+                            if suppressed_set.contains(&(b_reading, surf)) {
+                                continue;
+                            }
+                        }
                         if drop_cost > 0
                             && reading_chars >= 2
                             && entry.cost > MAX_DROPPED_MULTI_ENTRY_COST
@@ -1685,8 +2158,6 @@ impl MozcLatticeDict {
                             && reading_chars == 1
                             && entry.surface_len != SURFACE_SAME_AS_READING
                         {
-                            // Prevent single vowel-dropped consonants (`h`, `g`, `n`, `w`, `d`)
-                            // from turning into 1-char Kanji (`刃`, `歯`, `蛾`) instead of particles (`は`, `が`, `に`, `で`)!
                             extra_entry_penalty = SINGLE_MORA_DROPPED_KANJI_PENALTY;
                         }
 
@@ -1916,6 +2387,142 @@ impl MozcLatticeDict {
         }
 
         results
+    }
+}
+
+struct TokenPosInfo {
+    reading: String,
+    lid: u16,
+    rid: u16,
+    is_user: bool,
+}
+
+#[inline]
+fn is_mozc_dependent_pos(lid: u16) -> bool {
+    matches!(lid, 29..=48 | 70..=485 | 1936..=2042 | 2592 | 2594 | 2595)
+}
+
+#[inline]
+fn is_mozc_prefix_pos(rid: u16) -> bool {
+    matches!(rid, 2596..=2642)
+}
+
+type UserPrefixRange = (usize, usize, Option<(usize, usize)>);
+
+fn narrow_user_prefix_range(
+    sorted_user: &[&ExpandedUserSpan],
+    parent_lo: usize,
+    parent_hi: usize,
+    prefix: &str,
+) -> Option<UserPrefixRange> {
+    if parent_lo >= parent_hi || prefix.is_empty() {
+        return None;
+    }
+    let sub = &sorted_user[parent_lo..parent_hi];
+    let rel_lo = sub.partition_point(|s| s.reading.as_str() < prefix);
+    let lo = parent_lo + rel_lo;
+    if lo >= parent_hi || !sorted_user[lo].reading.starts_with(prefix) {
+        return None;
+    }
+    let tail = &sorted_user[lo..parent_hi];
+    let rel_hi = tail.partition_point(|s| s.reading.starts_with(prefix));
+    let hi = lo + rel_hi;
+    let exact = if sorted_user[lo].reading == prefix {
+        let eq_len = sorted_user[lo..hi].partition_point(|s| s.reading == prefix);
+        Some((lo, lo + eq_len))
+    } else {
+        None
+    };
+    Some((lo, hi, exact))
+}
+
+fn user_pos_to_mozc_ids(pos: UserPos, reading: &str, num_pos: usize) -> &'static [(u16, u16)] {
+    if num_pos <= (MOZC_POS_ADJ_I_CONT as usize) {
+        return &[(0, 0)];
+    }
+    let last = reading.chars().last().unwrap_or('\0');
+    match pos {
+        UserPos::Noun => &[
+            (MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL),
+            (MOZC_POS_NOUN_SAHEN, MOZC_POS_NOUN_SAHEN),
+        ],
+        UserPos::ProperNoun => &[(MOZC_POS_NOUN_PROPER, MOZC_POS_NOUN_PROPER)],
+        UserPos::SahenNoun => &[(MOZC_POS_NOUN_SAHEN, MOZC_POS_NOUN_SAHEN)],
+        UserPos::Adverb => &[(MOZC_POS_ADVERB, MOZC_POS_ADVERB)],
+        UserPos::AdjectiveNa => &[(MOZC_POS_ADJ_NA, MOZC_POS_ADJ_NA)],
+        UserPos::VerbGodanKa => match last {
+            'か' => &[(MOZC_POS_GODAN_KA_IMPF, MOZC_POS_GODAN_KA_IMPF)],
+            'き' => &[(MOZC_POS_GODAN_KA_CONT, MOZC_POS_GODAN_KA_CONT)],
+            'く' => &[(MOZC_POS_GODAN_KA_BASE, MOZC_POS_GODAN_KA_BASE)],
+            'け' => &[(MOZC_POS_GODAN_KA_HYP, MOZC_POS_GODAN_KA_HYP)],
+            'こ' => &[(MOZC_POS_GODAN_KA_VOL, MOZC_POS_GODAN_KA_VOL)],
+            'い' => &[(MOZC_POS_GODAN_KA_ONBIN, MOZC_POS_GODAN_KA_ONBIN)],
+            _ => &[(MOZC_POS_GODAN_KA_BASE, MOZC_POS_GODAN_KA_BASE)],
+        },
+        UserPos::VerbGodanGa
+        | UserPos::VerbGodanSa
+        | UserPos::VerbGodanTa
+        | UserPos::VerbGodanNa
+        | UserPos::VerbGodanBa
+        | UserPos::VerbGodanMa
+        | UserPos::VerbGodanRa => match last {
+            'が' | 'さ' | 'た' | 'な' | 'ば' | 'ま' | 'ら' => {
+                &[(MOZC_POS_GODAN_IMPF, MOZC_POS_GODAN_IMPF)]
+            }
+            'ぎ' | 'し' | 'ち' | 'に' | 'び' | 'み' | 'り' => {
+                &[(MOZC_POS_GODAN_CONT, MOZC_POS_GODAN_CONT)]
+            }
+            'ぐ' | 'す' | 'つ' | 'ぬ' | 'ぶ' | 'む' | 'る' => {
+                &[(MOZC_POS_GODAN_BASE, MOZC_POS_GODAN_BASE)]
+            }
+            'げ' | 'せ' | 'て' | 'ね' | 'べ' | 'め' | 'れ' => &[
+                (MOZC_POS_GODAN_HYP, MOZC_POS_GODAN_HYP),
+                (MOZC_POS_GODAN_IMP, MOZC_POS_GODAN_IMP),
+            ],
+            'ご' | 'そ' | 'と' | 'の' | 'ぼ' | 'も' | 'ろ' => {
+                &[(MOZC_POS_GODAN_VOL, MOZC_POS_GODAN_VOL)]
+            }
+            'い' | 'っ' | 'ん' => &[(MOZC_POS_GODAN_ONBIN, MOZC_POS_GODAN_ONBIN)],
+            _ => &[(MOZC_POS_GODAN_BASE, MOZC_POS_GODAN_BASE)],
+        },
+        UserPos::VerbGodanWa => match last {
+            'わ' => &[(MOZC_POS_GODAN_WA_IMPF, MOZC_POS_GODAN_WA_IMPF)],
+            'い' => &[(MOZC_POS_GODAN_WA_CONT, MOZC_POS_GODAN_WA_CONT)],
+            'う' => &[(MOZC_POS_GODAN_WA_BASE, MOZC_POS_GODAN_WA_BASE)],
+            'え' => &[(MOZC_POS_GODAN_WA_HYP, MOZC_POS_GODAN_WA_HYP)],
+            'お' => &[(MOZC_POS_GODAN_WA_VOL, MOZC_POS_GODAN_WA_VOL)],
+            'っ' => &[(MOZC_POS_GODAN_WA_ONBIN, MOZC_POS_GODAN_WA_ONBIN)],
+            _ => &[(MOZC_POS_GODAN_WA_BASE, MOZC_POS_GODAN_WA_BASE)],
+        },
+        UserPos::VerbIchidan => match last {
+            'る' => &[(MOZC_POS_ICHIDAN_BASE, MOZC_POS_ICHIDAN_BASE)],
+            'た' => &[(MOZC_POS_AUX_TA, MOZC_POS_AUX_TA)],
+            'て' => &[(MOZC_POS_PARTICLE_TE, MOZC_POS_PARTICLE_TE)],
+            'よ' => &[(MOZC_POS_ICHIDAN_VOL, MOZC_POS_ICHIDAN_VOL)],
+            'れ' => &[(MOZC_POS_ICHIDAN_HYP, MOZC_POS_ICHIDAN_HYP)],
+            'ろ' => &[(MOZC_POS_ICHIDAN_IMP, MOZC_POS_ICHIDAN_IMP)],
+            _ => &[(MOZC_POS_ICHIDAN_STEM, MOZC_POS_ICHIDAN_STEM)],
+        },
+        UserPos::AdjectiveI => {
+            if reading.ends_with("かっ") {
+                &[(MOZC_POS_ADJ_I_PAST, MOZC_POS_ADJ_I_PAST)]
+            } else if reading.ends_with("かろ") {
+                &[(MOZC_POS_ADJ_I_VOL, MOZC_POS_ADJ_I_VOL)]
+            } else if reading.ends_with("けれ") || last == 'け' {
+                &[(MOZC_POS_ADJ_I_HYP, MOZC_POS_ADJ_I_HYP)]
+            } else if last == 'い' {
+                &[(MOZC_POS_ADJ_I_BASE, MOZC_POS_ADJ_I_BASE)]
+            } else if last == 'く' {
+                &[(MOZC_POS_ADJ_I_CONT, MOZC_POS_ADJ_I_CONT)]
+            } else if last == 'か' {
+                &[(MOZC_POS_ADJ_I_IMPF, MOZC_POS_ADJ_I_IMPF)]
+            } else if last == 'さ' {
+                &[(MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL)]
+            } else {
+                &[(MOZC_POS_ADJ_I_BASE, MOZC_POS_ADJ_I_BASE)]
+            }
+        }
+        UserPos::Suppression => &[(MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL)],
     }
 }
 
@@ -2338,5 +2945,134 @@ mod tests {
 
         let knnchwa = dict.convert_shorthand_nbest("knnchwa", 3);
         assert_eq!(knnchwa[0].surface, "こんにちは");
+    }
+
+    #[test]
+    fn exact_reading_candidates_expands_over_100_kanji_in_cost_order() {
+        let num_pos = 2;
+        let conn = vec![0i16; num_pos * num_pos];
+        let surfaces: Vec<String> = (0..130).map(|i| format!("漢{i}")).collect();
+        let rows: Vec<(&str, u16, u16, i16, &str)> = surfaces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ("かん", 1, 1, (i as i16) * 10, s.as_str()))
+            .collect();
+        let dict = MozcLatticeDict::from_in_memory(num_pos, conn, rows);
+
+        let exact = dict.exact_reading_candidates("かん", 128);
+        assert_eq!(exact.len(), 128);
+        assert_eq!(exact[0], "漢0");
+        assert_eq!(exact[99], "漢99");
+        assert_eq!(exact[127], "漢127");
+
+        // Full-span A* conversion also supports up to MAX_FULL_SPAN_ENTRIES (128)
+        let nbest = dict.convert_nbest("かん", 110);
+        assert!(nbest.len() >= 100);
+        assert_eq!(nbest[0].surface, "漢0");
+    }
+
+    #[test]
+    fn extended_convert_honors_user_conjugations_and_suppressions() {
+        let num_pos = 2;
+        let conn = vec![0i16; num_pos * num_pos];
+        let dict = MozcLatticeDict::from_in_memory(
+            num_pos,
+            conn,
+            vec![
+                ("さいとう", 1, 1, 100, "斎藤"),
+                ("さいとう", 1, 1, 200, "斉藤"),
+                ("ぐぐる", 1, 1, 500, "愚繰る"),
+                ("を", 1, 1, 50, "を"),
+            ],
+        );
+
+        let mut lex = crate::user_lexicon::UserLexicon::new();
+        lex.add_entry("gugu", "ぐぐ", "ググ", UserPos::VerbGodanRa, "");
+        lex.add_entry("saito", "さいとう", "斎藤", UserPos::Suppression, "");
+
+        let expanded = lex.expanded_spans();
+        let suppressed = lex.suppressed_pairs();
+
+        let g_paths = dict.convert_nbest_extended("ぐぐる", 4, &expanded, &suppressed);
+        assert_eq!(g_paths[0].surface, "ググる");
+
+        let s_paths = dict.convert_nbest_extended("さいとう", 4, &expanded, &suppressed);
+        assert!(!s_paths.iter().any(|p| p.surface == "斎藤"));
+        assert_eq!(s_paths[0].surface, "斉藤");
+    }
+
+    #[test]
+    fn shorthand_with_user_spans_matches_custom_word_absent_from_mozc() {
+        let num_pos = 2;
+        let conn = vec![0i16; num_pos * num_pos];
+        let dict = MozcLatticeDict::from_in_memory(
+            num_pos,
+            conn,
+            vec![("にほんご", 1, 1, 100, "日本語")],
+        );
+
+        let mut lex = crate::user_lexicon::UserLexicon::new();
+        lex.add_entry("gugu", "ぐぐ", "ググ", UserPos::VerbGodanRa, "");
+        lex.add_entry("hfc", "はふかと", "HalfcutIME", UserPos::ProperNoun, "");
+        lex.add_entry("nhng", "にほんご", "日本語", UserPos::Suppression, "");
+        let expanded = lex.expanded_spans();
+        let suppressed = lex.suppressed_pairs();
+
+        let custom = dict.convert_shorthand_nbest_with_user("hfkt", 3, &expanded, &suppressed);
+        assert!(!custom.is_empty());
+        assert_eq!(custom[0].surface, "HalfcutIME");
+
+        let verb = dict.convert_shorthand_nbest_with_user("ggr", 8, &expanded, &suppressed);
+        assert!(verb.iter().any(|p| p.surface == "ググる"));
+        let verb_exact = dict.convert_shorthand_nbest_with_user("ggru", 3, &expanded, &suppressed);
+        assert_eq!(verb_exact[0].surface, "ググる");
+
+        let supp = dict.convert_shorthand_nbest_with_user("nhng", 3, &expanded, &suppressed);
+        assert!(!supp.iter().any(|p| p.surface == "日本語"));
+    }
+
+    #[test]
+    fn prefix_candidates_reverse_lookup_and_bunsetsu_segmentation() {
+        let num_pos = 2650;
+        let mut conn = vec![500i16; num_pos * num_pos];
+        let set_conn = |m: &mut [i16], r: usize, l: usize, c: i16| m[r * num_pos + l] = c;
+        set_conn(&mut conn, 0, MOZC_POS_NOUN_GENERAL as usize, 50);
+        set_conn(&mut conn, 0, 2597, 50); // prefix `お`
+        set_conn(&mut conn, 2597, MOZC_POS_NOUN_GENERAL as usize, 20);
+        set_conn(&mut conn, MOZC_POS_NOUN_GENERAL as usize, 283, 20); // `は`
+        set_conn(&mut conn, 283, MOZC_POS_NOUN_GENERAL as usize, 50);
+        set_conn(&mut conn, MOZC_POS_NOUN_GENERAL as usize, 172, 20); // `です`
+        set_conn(&mut conn, 172, 0, 20);
+
+        let dict = MozcLatticeDict::from_in_memory(
+            num_pos,
+            conn,
+            vec![
+                ("おつかれ", MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL, 400, "お疲れ"),
+                ("おつかれさま", MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL, 100, "お疲れ様"),
+                ("おつかい", MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL, 800, "お使い"),
+                ("きょう", MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL, 100, "今日"),
+                ("は", 283, 283, 10, "は"),
+                ("お", 2597, 2597, 10, "お"),
+                ("てんき", MOZC_POS_NOUN_GENERAL, MOZC_POS_NOUN_GENERAL, 100, "天気"),
+                ("です", 172, 172, 10, "です"),
+                ("さいとう", MOZC_POS_NOUN_PROPER, MOZC_POS_NOUN_PROPER, 300, "斎藤"),
+                ("さいとう", MOZC_POS_NOUN_PROPER, MOZC_POS_NOUN_PROPER, 100, "斉藤"),
+            ],
+        );
+
+        let prefs = dict.lookup_prefix_candidates("おつ", 3);
+        assert_eq!(prefs.len(), 3);
+        assert_eq!(prefs[0], ("おつかれさま".to_string(), "お疲れ様".to_string()));
+        assert_eq!(prefs[1], ("おつかれ".to_string(), "お疲れ".to_string()));
+
+        // Reverse lookup picks lowest-cost reading and falls back for katakana
+        assert_eq!(dict.reverse_lookup_reading("斉藤"), Some("さいとう".to_string()));
+        assert_eq!(dict.reverse_lookup_reading("ラーメン"), Some("らーめん".to_string()));
+        assert_eq!(dict.reverse_lookup_reading("存在しない漢字語"), None);
+
+        // Bunsetsu segmentation attaches particles/auxiliaries & prefixes naturally
+        let bunsetsu = dict.segment_reading_into_bunsetsu("きょうはおてんきです", &[]);
+        assert_eq!(bunsetsu, vec!["きょうは", "おてんきです"]);
     }
 }

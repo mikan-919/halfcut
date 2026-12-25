@@ -271,18 +271,47 @@ pub fn active_loader_ref_count() -> u32 {
     LOADER_DLL_REF_COUNT.load(Ordering::Acquire)
 }
 
-/// Resolves the active side-by-side TSF implementation slot name (e.g. `"0.1.10-a1b2c3d4"`)
-/// under `install_root`, preferring `current_slot.txt` when its DLL exists on disk and falling
-/// back to the lexicographically newest `tsf/*/halfcut_win_tsf.dll` directory.
-pub fn resolve_target_slot(install_root: &Path) -> Option<(String, PathBuf)> {
+/// Returns the architecture subdirectory name under `tsf\<slot>\` for the current build target.
+pub const fn current_arch_subdir() -> &'static str {
+    if cfg!(target_arch = "x86") {
+        "x86"
+    } else if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        ""
+    }
+}
+
+fn find_slot_dll(slot_dir: &Path, arch_subdir: &str) -> Option<PathBuf> {
+    if !arch_subdir.is_empty() {
+        let arch_candidate = slot_dir.join(arch_subdir).join(HALFCUT_DLL_NAME);
+        if arch_candidate.is_file() {
+            return Some(arch_candidate);
+        }
+    }
+    let flat_candidate = slot_dir.join(HALFCUT_DLL_NAME);
+    if flat_candidate.is_file() {
+        return Some(flat_candidate);
+    }
+    None
+}
+
+/// Resolves the active side-by-side TSF implementation slot name (e.g. `"0.1.20-a1b2c3d4"`)
+/// under `install_root` for an explicit `arch_subdir` (`"x64"`, `"x86"`, `"arm64"`),
+/// preferring `tsf\<slot>\<arch>\halfcut_win_tsf.dll` with fallback to `tsf\<slot>\halfcut_win_tsf.dll`.
+pub fn resolve_target_slot_for_arch(
+    install_root: &Path,
+    arch_subdir: &str,
+) -> Option<(String, PathBuf)> {
     let slot_txt = install_root.join("current_slot.txt");
     if let Ok(raw) = std::fs::read_to_string(&slot_txt) {
         let slot = raw.trim();
-        if !slot.is_empty() {
-            let candidate = install_root.join("tsf").join(slot).join(HALFCUT_DLL_NAME);
-            if candidate.is_file() {
-                return Some((slot.to_owned(), candidate));
-            }
+        if !slot.is_empty()
+            && let Some(candidate) = find_slot_dll(&install_root.join("tsf").join(slot), arch_subdir)
+        {
+            return Some((slot.to_owned(), candidate));
         }
     }
 
@@ -297,8 +326,7 @@ pub fn resolve_target_slot(install_root: &Path) -> Option<(String, PathBuf)> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let dll = path.join(HALFCUT_DLL_NAME);
-        if dll.is_file() {
+        if let Some(dll) = find_slot_dll(&path, arch_subdir) {
             match &best {
                 Some((prev_name, _)) if prev_name.as_str() >= name => {}
                 _ => best = Some((name.to_owned(), dll)),
@@ -308,10 +336,75 @@ pub fn resolve_target_slot(install_root: &Path) -> Option<(String, PathBuf)> {
     best
 }
 
+/// Resolves the active side-by-side TSF implementation slot name for the current target architecture.
+pub fn resolve_target_slot(install_root: &Path) -> Option<(String, PathBuf)> {
+    resolve_target_slot_for_arch(install_root, current_arch_subdir())
+}
+
+/// Represents a previously deactivated slot DLL whose `DllCanUnloadNow()` has not yet returned `S_OK`.
+struct RetiredModule {
+    module_handle: *mut c_void,
+    can_unload_fn: Option<unsafe fn(*mut c_void) -> bool>,
+    release_module_fn: Option<unsafe fn(*mut c_void)>,
+}
+
+unsafe impl Send for RetiredModule {}
+
+impl RetiredModule {
+    /// Checks `DllCanUnloadNow() == S_OK` before freeing the module.
+    /// Returns `None` if freed safely, or `Some(self)` if references are still live.
+    unsafe fn try_unload(mut self) -> Option<Self> {
+        if self.module_handle.is_null() {
+            return None;
+        }
+        let can_unload = match self.can_unload_fn {
+            Some(check) => unsafe { check(self.module_handle) },
+            None => true,
+        };
+        if can_unload {
+            if let Some(free_fn) = self.release_module_fn {
+                unsafe {
+                    free_fn(self.module_handle);
+                }
+            }
+            self.module_handle = ptr::null_mut();
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+static PROCESS_RETIRED_MODULES: Mutex<Vec<RetiredModule>> = Mutex::new(Vec::new());
+
+fn reap_retired_vec(list: &mut Vec<RetiredModule>) {
+    let drained = std::mem::take(list);
+    for retired in drained {
+        if let Some(still_busy) = unsafe { retired.try_unload() } {
+            list.push(still_busy);
+        }
+    }
+}
+
+pub fn reap_process_retired_modules() {
+    if let Ok(mut global) = PROCESS_RETIRED_MODULES.lock() {
+        reap_retired_vec(&mut global);
+    }
+}
+
+fn park_process_retired(module: RetiredModule) {
+    if let Some(still_busy) = unsafe { module.try_unload() }
+        && let Ok(mut global) = PROCESS_RETIRED_MODULES.lock()
+    {
+        global.push(still_busy);
+    }
+}
+
 /// Owns a dynamically loaded `ITfTextInputProcessorEx` implementation instance and its backing module.
 pub struct LoadedInnerTip {
     pub tip_ex: *mut ITfTextInputProcessorEx,
     pub module_handle: *mut c_void,
+    can_unload_fn: Option<unsafe fn(*mut c_void) -> bool>,
     release_module_fn: Option<unsafe fn(*mut c_void)>,
 }
 
@@ -330,6 +423,25 @@ impl LoadedInnerTip {
         Self {
             tip_ex,
             module_handle,
+            can_unload_fn: None,
+            release_module_fn,
+        }
+    }
+
+    /// Creates a `LoadedInnerTip` with an explicit `DllCanUnloadNow` gate checked before calling `release_module_fn`.
+    ///
+    /// # Safety
+    /// `tip_ex` must be a valid non-null owned COM reference supporting `ITfTextInputProcessorEx`.
+    pub unsafe fn new_with_unload_check(
+        tip_ex: *mut ITfTextInputProcessorEx,
+        module_handle: *mut c_void,
+        can_unload_fn: Option<unsafe fn(*mut c_void) -> bool>,
+        release_module_fn: Option<unsafe fn(*mut c_void)>,
+    ) -> Self {
+        Self {
+            tip_ex,
+            module_handle,
+            can_unload_fn,
             release_module_fn,
         }
     }
@@ -348,7 +460,7 @@ impl LoadedInnerTip {
         }
     }
 
-    unsafe fn deactivate_and_drop(mut self) {
+    unsafe fn deactivate_and_retire(mut self) -> Option<RetiredModule> {
         if !self.tip_ex.is_null() {
             let ptr_raw = self.tip_ex as *mut c_void;
             unsafe {
@@ -357,14 +469,16 @@ impl LoadedInnerTip {
             }
             self.tip_ex = ptr::null_mut();
         }
-        if !self.module_handle.is_null() {
-            if let Some(free_fn) = self.release_module_fn {
-                unsafe {
-                    free_fn(self.module_handle);
-                }
-            }
-            self.module_handle = ptr::null_mut();
+        let hmod = std::mem::replace(&mut self.module_handle, ptr::null_mut());
+        if hmod.is_null() {
+            return None;
         }
+        let retired = RetiredModule {
+            module_handle: hmod,
+            can_unload_fn: self.can_unload_fn.take(),
+            release_module_fn: self.release_module_fn.take(),
+        };
+        unsafe { retired.try_unload() }
     }
 }
 
@@ -376,13 +490,14 @@ impl Drop for LoadedInnerTip {
             }
             self.tip_ex = ptr::null_mut();
         }
-        if !self.module_handle.is_null() {
-            if let Some(free_fn) = self.release_module_fn {
-                unsafe {
-                    free_fn(self.module_handle);
-                }
-            }
-            self.module_handle = ptr::null_mut();
+        let hmod = std::mem::replace(&mut self.module_handle, ptr::null_mut());
+        if !hmod.is_null() {
+            let retired = RetiredModule {
+                module_handle: hmod,
+                can_unload_fn: self.can_unload_fn.take(),
+                release_module_fn: self.release_module_fn.take(),
+            };
+            park_process_retired(retired);
         }
     }
 }
@@ -400,6 +515,16 @@ struct LoaderRuntimeState {
     focus_cookie: DWORD,
     loaded_slot: String,
     inner: Option<LoadedInnerTip>,
+    retired: Vec<RetiredModule>,
+}
+
+impl Drop for LoaderRuntimeState {
+    fn drop(&mut self) {
+        let remaining = std::mem::take(&mut self.retired);
+        for mod_entry in remaining {
+            park_process_retired(mod_entry);
+        }
+    }
 }
 
 unsafe impl Send for LoaderRuntimeState {}
@@ -450,6 +575,7 @@ impl LoaderTipProxy {
                 focus_cookie: TF_INVALID_COOKIE,
                 loaded_slot: String::new(),
                 inner: None,
+                retired: Vec::new(),
             }),
         }))
     }
@@ -462,6 +588,17 @@ impl LoaderTipProxy {
                 Some(g.loaded_slot.clone())
             }
         })
+    }
+
+    pub fn retired_module_count(&self) -> usize {
+        self.state.lock().map(|g| g.retired.len()).unwrap_or(0)
+    }
+
+    pub fn try_reap_retired(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            reap_retired_vec(&mut g.retired);
+        }
+        reap_process_retired_modules();
     }
 
     #[inline]
@@ -575,9 +712,13 @@ unsafe extern "system" fn loader_tip_activate_ex(
     let proxy = unsafe { &*outer };
 
     let (already_active, install_root) = match proxy.state.lock() {
-        Ok(g) => (!g.thread_mgr.is_null(), g.backend.install_root()),
+        Ok(mut g) => {
+            reap_retired_vec(&mut g.retired);
+            (!g.thread_mgr.is_null(), g.backend.install_root())
+        }
         Err(_) => return E_FAIL,
     };
+    reap_process_retired_modules();
     if already_active {
         unsafe {
             let _ = loader_tip_deactivate(this);
@@ -586,6 +727,7 @@ unsafe extern "system" fn loader_tip_activate_ex(
 
     let mut loaded_slot = String::new();
     let mut loaded_inner: Option<LoadedInnerTip> = None;
+    let mut failed_retired: Option<RetiredModule> = None;
     if let Some((slot, dll_path)) = resolve_target_slot(&install_root) {
         let load_res = proxy
             .state
@@ -598,9 +740,7 @@ unsafe extern "system" fn loader_tip_activate_ex(
                 loaded_slot = slot;
                 loaded_inner = Some(inner);
             } else {
-                unsafe {
-                    inner.deactivate_and_drop();
-                }
+                failed_retired = unsafe { inner.deactivate_and_retire() };
             }
         }
     }
@@ -629,16 +769,22 @@ unsafe extern "system" fn loader_tip_activate_ex(
     }
 
     let Ok(mut guard) = proxy.state.lock() else {
-        if let Some(inner) = loaded_inner {
-            unsafe {
-                inner.deactivate_and_drop();
-            }
+        if let Some(busy) = failed_retired {
+            park_process_retired(busy);
+        }
+        if let Some(inner) = loaded_inner
+            && let Some(busy) = unsafe { inner.deactivate_and_retire() }
+        {
+            park_process_retired(busy);
         }
         unsafe {
             com_release(ptim as *mut c_void);
         }
         return E_FAIL;
     };
+    if let Some(busy) = failed_retired {
+        guard.retired.push(busy);
+    }
     guard.thread_mgr = ptim;
     guard.tid = tid;
     guard.activate_flags = dw_flags;
@@ -666,13 +812,19 @@ unsafe extern "system" fn loader_tip_deactivate(this: *mut c_void) -> HRESULT {
     let cookie = std::mem::replace(&mut guard.focus_cookie, TF_INVALID_COOKIE);
     guard.loaded_slot.clear();
     let old_inner = guard.inner.take();
+    reap_retired_vec(&mut guard.retired);
     drop(guard);
 
-    if let Some(inner) = old_inner {
-        unsafe {
-            inner.deactivate_and_drop();
+    if let Some(inner) = old_inner
+        && let Some(busy) = unsafe { inner.deactivate_and_retire() }
+    {
+        if let Ok(mut g) = proxy.state.lock() {
+            g.retired.push(busy);
+        } else {
+            park_process_retired(busy);
         }
     }
+    reap_process_retired_modules();
 
     if !ptim.is_null() {
         if cookie != TF_INVALID_COOKIE
@@ -697,7 +849,8 @@ unsafe extern "system" fn loader_focus_on_set(this: *mut c_void) -> HRESULT {
     let proxy = unsafe { &*outer };
 
     let (install_root, current_slot, ptim, tid, flags) = match proxy.state.lock() {
-        Ok(g) => {
+        Ok(mut g) => {
+            reap_retired_vec(&mut g.retired);
             if g.thread_mgr.is_null() {
                 return S_OK;
             }
@@ -714,6 +867,7 @@ unsafe extern "system" fn loader_focus_on_set(this: *mut c_void) -> HRESULT {
         }
         Err(_) => return S_OK,
     };
+    reap_process_retired_modules();
 
     let Some((target_slot, dll_path)) = resolve_target_slot(&install_root) else {
         unsafe {
@@ -738,9 +892,13 @@ unsafe extern "system" fn loader_focus_on_set(this: *mut c_void) -> HRESULT {
             return S_OK;
         }
     };
-    if let Some(old) = old_inner {
-        unsafe {
-            old.deactivate_and_drop();
+    if let Some(old) = old_inner
+        && let Some(busy) = unsafe { old.deactivate_and_retire() }
+    {
+        if let Ok(mut g) = proxy.state.lock() {
+            g.retired.push(busy);
+        } else {
+            park_process_retired(busy);
         }
     }
 
@@ -764,14 +922,20 @@ unsafe extern "system" fn loader_focus_on_set(this: *mut c_void) -> HRESULT {
             } else {
                 keep_away = Some(new_inner);
             }
-            if let Some(orphan) = keep_away {
-                unsafe {
-                    orphan.deactivate_and_drop();
+            if let Some(orphan) = keep_away
+                && let Some(busy) = unsafe { orphan.deactivate_and_retire() }
+            {
+                if let Ok(mut g) = proxy.state.lock() {
+                    g.retired.push(busy);
+                } else {
+                    park_process_retired(busy);
                 }
             }
-        } else {
-            unsafe {
-                new_inner.deactivate_and_drop();
+        } else if let Some(busy) = unsafe { new_inner.deactivate_and_retire() } {
+            if let Ok(mut g) = proxy.state.lock() {
+                g.retired.push(busy);
+            } else {
+                park_process_retired(busy);
             }
         }
     }
@@ -1108,12 +1272,37 @@ mod win_loader {
         Ok(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
+    unsafe fn win32_can_unload_module(hmod: *mut c_void) -> bool {
+        if hmod.is_null() {
+            return true;
+        }
+        type DllCanUnloadNowFn = unsafe extern "system" fn() -> HRESULT;
+        let proc_ptr = unsafe { GetProcAddress(hmod, c"DllCanUnloadNow".as_ptr().cast()) };
+        if proc_ptr.is_null() {
+            return false;
+        }
+        let can_unload: DllCanUnloadNowFn = unsafe { std::mem::transmute(proc_ptr) };
+        unsafe { can_unload() == S_OK }
+    }
+
     unsafe fn free_win32_library(hmod: *mut c_void) {
         if !hmod.is_null() {
             unsafe {
                 let _ = FreeLibrary(hmod);
             }
         }
+    }
+
+    unsafe fn safe_free_or_retire_win32_module(hmod: *mut c_void) {
+        if hmod.is_null() {
+            return;
+        }
+        let retired = RetiredModule {
+            module_handle: hmod,
+            can_unload_fn: Some(win32_can_unload_module),
+            release_module_fn: Some(free_win32_library),
+        };
+        park_process_retired(retired);
     }
 
     struct Win32SlotLoaderBackend {
@@ -1126,12 +1315,22 @@ mod win_loader {
                 .ok()
                 .map(PathBuf::from)
                 .and_then(|dll_path| {
-                    let parent = dll_path.parent()?.to_path_buf();
-                    if parent.join("current_slot.txt").exists() || parent.join("tsf").is_dir() {
-                        Some(parent)
-                    } else {
-                        parent.parent().map(Path::to_path_buf)
+                    // Check up to 3 ancestor directories so both `tsf\halfcut_tsf_loader.dll`
+                    // and `tsf\<arch>\halfcut_tsf_loader.dll` (x86/x64/arm64) resolve `<InstallRoot>`.
+                    let mut cur = dll_path.parent()?;
+                    for _ in 0..3 {
+                        if cur.join("current_slot.txt").exists() || cur.join("tsf").is_dir() {
+                            return Some(cur.to_path_buf());
+                        }
+                        match cur.parent() {
+                            Some(next) => cur = next,
+                            None => break,
+                        }
                     }
+                    dll_path
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
                 })
                 .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\halfcut"));
             Self { root }
@@ -1159,7 +1358,7 @@ mod win_loader {
             let proc_ptr = unsafe { GetProcAddress(hmod, c"DllGetClassObject".as_ptr().cast()) };
             if proc_ptr.is_null() {
                 unsafe {
-                    let _ = FreeLibrary(hmod);
+                    safe_free_or_retire_win32_module(hmod);
                 }
                 return Err(CLASS_E_CLASSNOTAVAILABLE);
             }
@@ -1170,7 +1369,7 @@ mod win_loader {
                 unsafe { get_class_obj(&CLSID_HALFCUT_TIP, &IID_ICLASS_FACTORY, &mut cf_raw) };
             if hr_cf < 0 || cf_raw.is_null() {
                 unsafe {
-                    let _ = FreeLibrary(hmod);
+                    safe_free_or_retire_win32_module(hmod);
                 }
                 return Err(if hr_cf < 0 {
                     hr_cf
@@ -1194,15 +1393,16 @@ mod win_loader {
             }
             if hr_inst < 0 || tip_raw.is_null() {
                 unsafe {
-                    let _ = FreeLibrary(hmod);
+                    safe_free_or_retire_win32_module(hmod);
                 }
                 return Err(if hr_inst < 0 { hr_inst } else { E_NOINTERFACE });
             }
 
             Ok(unsafe {
-                LoadedInnerTip::new(
+                LoadedInnerTip::new_with_unload_check(
                     tip_raw as *mut ITfTextInputProcessorEx,
                     hmod,
+                    Some(win32_can_unload_module),
                     Some(free_win32_library),
                 )
             })
@@ -1730,6 +1930,7 @@ mod win_loader {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn DllCanUnloadNow() -> HRESULT {
+        reap_process_retired_modules();
         if active_loader_ref_count() == 0 {
             S_OK
         } else {
@@ -2066,8 +2267,11 @@ mod tests {
         unadvise_sink: mock_src_unadvise,
     };
 
+    static LOADER_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
     #[test]
     fn loader_proxy_activates_initial_slot_and_live_hot_swaps_on_thread_focus() {
+        let _guard = LOADER_TEST_MUTEX.lock().unwrap();
         let temp_root = std::env::temp_dir().join(format!(
             "halfcut_loader_test_{}_{}",
             std::process::id(),
@@ -2158,6 +2362,177 @@ mod tests {
             Some("release:0.1.11-bbbb2222")
         );
 
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn resolve_target_slot_supports_multi_arch_with_flat_fallback() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "halfcut_loader_arch_test_{}_{}",
+            std::process::id(),
+            42
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let slot_dir = temp_root.join("tsf").join("0.1.20-arch");
+        let x64_dir = slot_dir.join("x64");
+        let x86_dir = slot_dir.join("x86");
+        let arm64_dir = slot_dir.join("arm64");
+        std::fs::create_dir_all(&x64_dir).unwrap();
+        std::fs::create_dir_all(&x86_dir).unwrap();
+        std::fs::create_dir_all(&arm64_dir).unwrap();
+        std::fs::write(slot_dir.join(HALFCUT_DLL_NAME), b"flat").unwrap();
+        std::fs::write(x64_dir.join(HALFCUT_DLL_NAME), b"x64").unwrap();
+        std::fs::write(x86_dir.join(HALFCUT_DLL_NAME), b"x86").unwrap();
+        std::fs::write(arm64_dir.join(HALFCUT_DLL_NAME), b"arm64").unwrap();
+        std::fs::write(temp_root.join("current_slot.txt"), "0.1.20-arch\n").unwrap();
+
+        let (s, p) = resolve_target_slot_for_arch(&temp_root, "x64").unwrap();
+        assert_eq!(s, "0.1.20-arch");
+        assert_eq!(p, x64_dir.join(HALFCUT_DLL_NAME));
+
+        let (_, p) = resolve_target_slot_for_arch(&temp_root, "x86").unwrap();
+        assert_eq!(p, x86_dir.join(HALFCUT_DLL_NAME));
+
+        let (_, p) = resolve_target_slot_for_arch(&temp_root, "arm64").unwrap();
+        assert_eq!(p, arm64_dir.join(HALFCUT_DLL_NAME));
+
+        // Remove arm64 subdir DLL -> falls back to flat tsf/<slot>/halfcut_win_tsf.dll
+        std::fs::remove_file(arm64_dir.join(HALFCUT_DLL_NAME)).unwrap();
+        let (_, p) = resolve_target_slot_for_arch(&temp_root, "arm64").unwrap();
+        assert_eq!(p, slot_dir.join(HALFCUT_DLL_NAME));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn loader_defers_free_library_until_dll_can_unload_now_returns_s_ok() {
+        let _guard = LOADER_TEST_MUTEX.lock().unwrap();
+        use std::sync::atomic::AtomicBool;
+
+        struct FakeModule {
+            can_unload: AtomicBool,
+            freed_count: AtomicU32,
+        }
+
+        unsafe fn check_unload(hmod: *mut c_void) -> bool {
+            let m = unsafe { &*(hmod as *const FakeModule) };
+            m.can_unload.load(Ordering::Acquire)
+        }
+
+        unsafe fn free_mod(hmod: *mut c_void) {
+            let m = unsafe { &*(hmod as *const FakeModule) };
+            m.freed_count.fetch_add(1, Ordering::AcqRel);
+        }
+
+        struct GatedBackend {
+            root: PathBuf,
+            mod_a: *const FakeModule,
+            mod_b: *const FakeModule,
+            log: Arc<Mutex<HotSwapLog>>,
+        }
+        unsafe impl Send for GatedBackend {}
+        unsafe impl Sync for GatedBackend {}
+
+        impl SlotLoaderBackend for GatedBackend {
+            fn install_root(&self) -> PathBuf {
+                self.root.clone()
+            }
+            fn load_inner_tip(
+                &self,
+                slot: &str,
+                _dll_path: &Path,
+            ) -> Result<LoadedInnerTip, HRESULT> {
+                let hmod = if slot.contains("aaaa") {
+                    self.mod_a as *mut c_void
+                } else {
+                    self.mod_b as *mut c_void
+                };
+                let boxed = Box::into_raw(Box::new(MockInnerTip {
+                    vtbl: &MOCK_INNER_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    slot: slot.to_owned(),
+                    log: Arc::clone(&self.log),
+                }));
+                Ok(unsafe {
+                    LoadedInnerTip::new_with_unload_check(
+                        boxed as *mut ITfTextInputProcessorEx,
+                        hmod,
+                        Some(check_unload),
+                        Some(free_mod),
+                    )
+                })
+            }
+        }
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "halfcut_loader_retire_test_{}_{}",
+            std::process::id(),
+            777
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let slot_a_dir = temp_root.join("tsf").join("0.1.10-aaaa");
+        let slot_b_dir = temp_root.join("tsf").join("0.1.20-bbbb");
+        std::fs::create_dir_all(&slot_a_dir).unwrap();
+        std::fs::create_dir_all(&slot_b_dir).unwrap();
+        std::fs::write(slot_a_dir.join(HALFCUT_DLL_NAME), b"a").unwrap();
+        std::fs::write(slot_b_dir.join(HALFCUT_DLL_NAME), b"b").unwrap();
+        std::fs::write(temp_root.join("current_slot.txt"), "0.1.10-aaaa\n").unwrap();
+
+        let mod_a = Box::new(FakeModule {
+            can_unload: AtomicBool::new(false),
+            freed_count: AtomicU32::new(0),
+        });
+        let mod_b = Box::new(FakeModule {
+            can_unload: AtomicBool::new(true),
+            freed_count: AtomicU32::new(0),
+        });
+        let mod_a_ptr: *const FakeModule = &*mod_a;
+        let mod_b_ptr: *const FakeModule = &*mod_b;
+
+        let log = Arc::new(Mutex::new(HotSwapLog::default()));
+        let mut tm = MockTm {
+            vtbl: &MOCK_TM_VTBL,
+            src_vtbl: &MOCK_SRC_VTBL,
+            log: Arc::clone(&log),
+        };
+        let proxy = LoaderTipProxy::new_boxed_with_backend(Box::new(GatedBackend {
+            root: temp_root.clone(),
+            mod_a: mod_a_ptr,
+            mod_b: mod_b_ptr,
+            log: Arc::clone(&log),
+        }));
+        let tip_vtbl = unsafe { &**(proxy as *const *const ITfTextInputProcessorExVtbl) };
+        assert_eq!(
+            unsafe {
+                (tip_vtbl.activate_ex)(proxy as *mut c_void, (&raw mut tm) as *mut ITfThreadMgr, 1, 0)
+            },
+            S_OK
+        );
+
+        // Hot-swap to slot B while slot A still has live COM references (DllCanUnloadNow == S_FALSE)
+        std::fs::write(temp_root.join("current_slot.txt"), "0.1.20-bbbb\n").unwrap();
+        let focus_sink = log.lock().unwrap().advised_focus_sink.unwrap();
+        let fs_vtbl = unsafe { &**(focus_sink as *const *const ITfThreadFocusSinkVtbl) };
+        assert_eq!(unsafe { (fs_vtbl.on_set_thread_focus)(focus_sink) }, S_OK);
+        assert_eq!(mod_a.freed_count.load(Ordering::Acquire), 0);
+        assert_eq!(unsafe { (*proxy).retired_module_count() }, 1);
+
+        // Another focus event while slot A is still busy -> still not freed
+        assert_eq!(unsafe { (fs_vtbl.on_set_thread_focus)(focus_sink) }, S_OK);
+        assert_eq!(mod_a.freed_count.load(Ordering::Acquire), 0);
+        assert_eq!(unsafe { (*proxy).retired_module_count() }, 1);
+
+        // Now slot A finishes all COM refs -> next check frees it safely!
+        mod_a.can_unload.store(true, Ordering::Release);
+        assert_eq!(unsafe { (fs_vtbl.on_set_thread_focus)(focus_sink) }, S_OK);
+        assert_eq!(mod_a.freed_count.load(Ordering::Acquire), 1);
+        assert_eq!(unsafe { (*proxy).retired_module_count() }, 0);
+
+        unsafe {
+            let _ = (tip_vtbl.base.deactivate)(proxy as *mut c_void);
+            LoaderTipProxy::release_outer(proxy);
+        }
+        assert_eq!(mod_b.freed_count.load(Ordering::Acquire), 1);
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

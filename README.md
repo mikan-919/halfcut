@@ -21,9 +21,9 @@ Conventional Japanese IMEs (and two-stage neural rerankers) rely on a static dic
    - **`GOPA` + `ARL` + `ZBT` Integration**: Multi-hypothesis `Spin(4)` gauge operators (`GOPA`) for `<ALT>` candidates; adaptive reasoning loops (`ARL`); and zero-backprop 3-clock nullspace plasticity (`ZBT`) that learns proper nouns and code identifiers upon `<COMMIT>` across all apps in the session without grammar drift (`2.35 MiB` constant $O(1)$ session state for `mini-8m`).
 3. **Thin OS Frontends + Native WinUI 3 UI Host + Shared Resident Daemon (`halfcutd`)**:
    - **Windows 10/11**:
-     - **Permanent-CLSID Hot-Swapping TSF Loader (`halfcut_tsf_loader.dll`) + Core TSF TIP (`halfcut_win_tsf.dll`)**: Zero-dependency Rust COM DLLs (`0` GDI dependency) communicating over `127.0.0.1:41919` (`halfcut-ipc`) with `halfcutd.exe`.
-     - **Native WinUI 3 / Windows App SDK 1.8 Settings (`halfcut_settings.exe`, `MicaBackdrop`) & Resident Input Overlay Host (`halfcut_ui_host.exe`, `DesktopAcrylicBackdrop`, `127.0.0.1:41920`)**: Renders the non-activating candidate card, 6-pill forced-mode HUD, `Ctrl`×2 inline correction card, user dictionary manager, and 1-click self-updater using genuine Windows 11 XAML controls without polluting target processes.
-   - **Linux & CLI**: `halfcut-linux-bridge` (Fcitx5 / IBus / JSON-line adapter) and `halfcut` CLI (`convert`, `bench`, `verify`, `daemon-status`, `reload-model`, `self-update`, `daemon-stop`).
+     - **Permanent-CLSID Hot-Swapping Dual-Arch TSF Loader (`halfcut_tsf_loader.dll`, x64 + x86 WOW64) + Core TSF TIP (`halfcut_win_tsf.dll`)**: Zero-dependency Rust COM DLLs (`0` GDI dependency) with full `ITfCompartment` (`A`/`あ` taskbar sync), `ITfInputScope` (password/private auto-bypass), `ITfDisplayAttributeProvider`, `ITfFnReconversion`, `ITfUIElement` (fullscreen games), vertical writing, and surrounding-text support, communicating over user-isolated AppContainer-capable Windows Named Pipes (`\\.\pipe\halfcutd-<user_hash>`) with 32-byte per-user token authentication.
+     - **Native WinUI 3 / Windows App SDK 1.8 Settings (`halfcut_settings.exe`, `MicaBackdrop`) & Resident Input Overlay Host (`halfcut_ui_host.exe`, `DesktopAcrylicBackdrop`, Named Pipe)**: Renders paginated candidate cards (100+ single-kanji candidates, homophone usage annotations, prediction badges, vertical layout), 6-pill forced-mode HUD, `Ctrl`×2 inline correction card, 17-POS user dictionary manager (MS-IME/Mozc import & export), keymap/romaji/JIS-Kana/punctuation/incognito settings, and 1-click self-updater.
+   - **Linux & CLI**: `halfcut-linux-ime` (`halfcut-linux-bridge` + `packaging/linux/fcitx5-halfcut` Fcitx5 C++ addon & IBus component) and `halfcut` CLI (`convert`, `reconvert`, `config`, `import-dict`, `export-dict`, `reset-learning`, `bench`, `verify`, `daemon-status`, `reload-model`, `self-update`, `daemon-stop`).
 
 ## Windows 10/11 Installation & Zero-UAC Updates
 
@@ -93,7 +93,7 @@ cargo run --release -p halfcut-cli -- daemon-stop
 
 ```text
 halfcut/
-├── Cargo.toml                  # Zero-dep Rust 2024 workspace (v0.1.19)
+├── Cargo.toml                  # Zero-dep Rust 2024 workspace (v0.1.20)
 ├── README.md
 ├── SPEC.md                     # Architecture, byte protocol, and .hcpt spec
 ├── .github/workflows/

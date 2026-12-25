@@ -1,0 +1,7 @@
+[InputMethod]
+Name=Halfcut
+Icon=fcitx-halfcut
+Label=あ
+LangCode=ja
+Addon=halfcut
+Configurable=False

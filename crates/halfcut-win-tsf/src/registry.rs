@@ -244,6 +244,46 @@ pub const GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT: Guid = Guid::new(
     [0x9C, 0x69, 0xCF, 0x81, 0x89, 0x0F, 0x0E, 0xF5],
 );
 
+/// Display attribute provider category (`GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER`).
+pub const GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER: Guid = Guid::new(
+    0x046B_8C80,
+    0x1647,
+    0x40F7,
+    [0x9B, 0x21, 0xB9, 0x3B, 0x81, 0xAA, 0xBC, 0x1B],
+);
+
+/// Halfcut display attribute GUID for active unconverted input (dotted underline).
+pub const GUID_HALFCUT_ATTR_INPUT: Guid = Guid::new(
+    0x7A4C_5E12,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x01, 0x01],
+);
+
+/// Halfcut display attribute GUID for converted non-focused segment (solid underline).
+pub const GUID_HALFCUT_ATTR_CONVERTED: Guid = Guid::new(
+    0x7A4C_5E12,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x01, 0x02],
+);
+
+/// Halfcut display attribute GUID for converted focused segment (bold solid underline).
+pub const GUID_HALFCUT_ATTR_TARGET_CONVERTED: Guid = Guid::new(
+    0x7A4C_5E12,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x01, 0x03],
+);
+
+/// Halfcut candidate list UI element GUID (`ITfUIElement::GetGUID`).
+pub const GUID_HALFCUT_CANDIDATE_UIELEMENT: Guid = Guid::new(
+    0x7A4C_5E13,
+    0x9B31,
+    0x4F2D,
+    [0xA8, 0x62, 0x48, 0x61, 0x6C, 0x66, 0x02, 0x01],
+);
+
 /// Full set of TSF categories required for Windows 10/11 Win32 + UWP/Modern apps.
 pub const ALL_HALFCUT_TIP_CATEGORIES: &[Guid] = &[
     GUID_TFCAT_TIP_KEYBOARD,
@@ -253,6 +293,7 @@ pub const ALL_HALFCUT_TIP_CATEGORIES: &[Guid] = &[
     GUID_TFCAT_TIPCAP_COMLESS,
     GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
     GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
 ];
 
 /// Windows `LANGID` for Japanese (Japan).

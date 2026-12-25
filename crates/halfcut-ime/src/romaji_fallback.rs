@@ -1,6 +1,415 @@
 //! Deterministic Kunrei/Hepburn romaji-to-hiragana, hiragana-to-katakana,
 //! canonical romaji projection, and consonant-shorthand classification with zero dependencies.
 
+/// Punctuation conversion style for `,` and `.` in Japanese input mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PunctuationStyle {
+    /// `、` and `。` (standard Japanese).
+    #[default]
+    ToutenKuten,
+    /// `，` and `．` (academic / technical full-width comma and period).
+    CommaPeriod,
+    /// `、` and `．`.
+    ToutenPeriod,
+    /// `，` and `。`.
+    CommaKuten,
+}
+
+impl PunctuationStyle {
+    #[inline]
+    pub const fn comma(self) -> char {
+        match self {
+            Self::ToutenKuten | Self::ToutenPeriod => '、',
+            Self::CommaPeriod | Self::CommaKuten => '，',
+        }
+    }
+
+    #[inline]
+    pub const fn period(self) -> char {
+        match self {
+            Self::ToutenKuten | Self::CommaKuten => '。',
+            Self::CommaPeriod | Self::ToutenPeriod => '．',
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToutenKuten => "touten_kuten",
+            Self::CommaPeriod => "comma_period",
+            Self::ToutenPeriod => "touten_period",
+            Self::CommaKuten => "comma_kuten",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "touten_kuten" | "toutenkuten" | "、。" => Some(Self::ToutenKuten),
+            "comma_period" | "commaperiod" | "，．" => Some(Self::CommaPeriod),
+            "touten_period" | "toutenperiod" | "、．" => Some(Self::ToutenPeriod),
+            "comma_kuten" | "commakuten" | "，。" => Some(Self::CommaKuten),
+            _ => None,
+        }
+    }
+}
+
+/// Custom romaji-to-kana mapping table (e.g. AZIK or user-defined chords).
+/// Rules are normalized to lowercase keys and sorted longest-first for greedy matching.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomRomajiTable {
+    rules: Vec<(String, String)>,
+}
+
+impl CustomRomajiTable {
+    pub fn new() -> Self {
+        Self { rules: Vec::new() }
+    }
+
+    pub fn from_rules(rules: Vec<(String, String)>) -> Self {
+        let mut normalized: Vec<(String, String)> = Vec::with_capacity(rules.len());
+        for (raw_k, v) in rules {
+            let k = raw_k.trim().to_ascii_lowercase();
+            if k.is_empty() || v.is_empty() {
+                continue;
+            }
+            if let Some(existing) = normalized.iter_mut().find(|(ek, _)| ek == &k) {
+                existing.1 = v;
+            } else {
+                normalized.push((k, v));
+            }
+        }
+        normalized.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Self { rules: normalized }
+    }
+
+    pub fn from_tsv(content: &str) -> Self {
+        Self {
+            rules: parse_romaji_tsv(content),
+        }
+    }
+
+    pub fn rules(&self) -> &[(String, String)] {
+        &self.rules
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn load_from_file(path: &std::path::Path) -> Result<Self, String> {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Ok(Self::from_tsv(&content))
+    }
+}
+
+/// Parses a TSV custom romaji table (`key<TAB>output`), ignoring blank lines,
+/// `#` comments, and an optional leading UTF-8 BOM.
+/// Keys are lowercased, deduplicated (last entry wins), and sorted longest-first.
+pub fn parse_romaji_tsv(content: &str) -> Vec<(String, String)> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let mut rules: Vec<(String, String)> = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('\t') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim_matches(|c| c == '\r' || c == '\n');
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        if let Some(existing) = rules.iter_mut().find(|(k, _)| k == &key) {
+            existing.1 = val.to_string();
+        } else {
+            rules.push((key, val.to_string()));
+        }
+    }
+    rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    rules
+}
+
+/// Converts a single ASCII symbol character to its standard Japanese full-width symbol counterpart.
+#[inline]
+pub const fn ascii_to_fullwidth_symbol(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some('（'),
+        ')' => Some('）'),
+        ':' => Some('：'),
+        ';' => Some('；'),
+        '<' => Some('＜'),
+        '>' => Some('＞'),
+        '{' => Some('｛'),
+        '}' => Some('｝'),
+        '=' => Some('＝'),
+        '+' => Some('＋'),
+        '*' => Some('＊'),
+        '@' => Some('＠'),
+        '#' => Some('＃'),
+        '$' => Some('＄'),
+        '%' => Some('％'),
+        '&' => Some('＆'),
+        '\'' => Some('’'),
+        '"' => Some('”'),
+        '-' => Some('－'),
+        '.' => Some('．'),
+        ',' => Some('，'),
+        '[' => Some('［'),
+        ']' => Some('］'),
+        '?' => Some('？'),
+        '!' => Some('！'),
+        '/' => Some('／'),
+        '~' => Some('～'),
+        _ => None,
+    }
+}
+
+/// Expands ASCII symbol characters in `raw` into useful full-width/Japanese symbol candidate variants.
+/// Returns an empty `Vec` if `raw` contains no mappable ASCII symbols.
+pub fn fullwidth_symbol_variants(raw: &str) -> Vec<String> {
+    if !raw.chars().any(|c| ascii_to_fullwidth_symbol(c).is_some()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    // Variant 1: pure full-width symbol conversion
+    let fw: String = raw
+        .chars()
+        .map(|c| ascii_to_fullwidth_symbol(c).unwrap_or(c))
+        .collect();
+    if fw != raw {
+        out.push(fw);
+    }
+
+    // Variant 2: Japanese typographic punctuation/brackets variant
+    let jp: String = raw
+        .chars()
+        .map(|c| match c {
+            '-' => 'ー',
+            '.' => '。',
+            ',' => '、',
+            '[' => '「',
+            ']' => '」',
+            '/' => '・',
+            '~' => '〜',
+            other => ascii_to_fullwidth_symbol(other).unwrap_or(other),
+        })
+        .collect();
+    if jp != raw && !out.contains(&jp) {
+        out.push(jp);
+    }
+
+    // Variant 3: straight full-width apostrophe/quotation marks when quotes are present
+    if raw.contains('\'') || raw.contains('"') {
+        let straight: String = raw
+            .chars()
+            .map(|c| match c {
+                '\'' => '＇',
+                '"' => '＂',
+                other => ascii_to_fullwidth_symbol(other).unwrap_or(other),
+            })
+            .collect();
+        if straight != raw && !out.contains(&straight) {
+            out.push(straight);
+        }
+    }
+
+    out
+}
+
+/// Converts Romaji to Hiragana with explicit trailing-`n`, punctuation style, and custom rule overrides.
+/// Custom rules are matched longest-first and take priority over the built-in table (supporting AZIK, etc.).
+/// Also expands extended full-width symbols (`( ) : ; < > { } = + * @ # $ % & ' "`).
+pub fn romaji_to_hiragana_with_options(
+    raw: &str,
+    resolve_trailing_n: bool,
+    punct: PunctuationStyle,
+    custom_rules: &[(String, String)],
+) -> String {
+    convert_romaji_core(raw, resolve_trailing_n, punct, custom_rules, true)
+}
+
+/// Maps a JIS 106/109 physical ASCII key (plus `shift` state) to its standard kana character.
+/// Returns `Some('゛')` for `@` (dakuten), `Some('゜')` for `[` (handakuten),
+/// and combines standard small kana on Shift (`E`→`ぃ`, `Z`→`っ`, Shift+`3`..`9`→`ぁ`..`ょ`, Shift+`0`→`を`).
+pub fn jis_kana_from_ascii_key(ch: char, shift: bool) -> Option<char> {
+    if shift {
+        match ch.to_ascii_lowercase() {
+            '3' | '#' => return Some('ぁ'),
+            '4' | '$' => return Some('ぅ'),
+            '5' | '%' => return Some('ぇ'),
+            '6' | '&' => return Some('ぉ'),
+            '7' | '\'' => return Some('ゃ'),
+            '8' | '(' => return Some('ゅ'),
+            '9' | ')' => return Some('ょ'),
+            '0' => return Some('を'),
+            'e' => return Some('ぃ'),
+            'z' => return Some('っ'),
+            '[' | '{' => return Some('「'),
+            ']' | '}' => return Some('」'),
+            ',' | '<' => return Some('、'),
+            '.' | '>' => return Some('。'),
+            '/' | '?' => return Some('・'),
+            '_' | '\\' => return Some('ろ'),
+            '|' | '\u{00A5}' => return Some('ー'),
+            _ => {}
+        }
+    }
+
+    match ch {
+        // Already-shifted ASCII symbols (in case caller passes the shifted character with `shift = false`)
+        '#' => Some('ぁ'),
+        '$' => Some('ぅ'),
+        '%' => Some('ぇ'),
+        '&' => Some('ぉ'),
+        '\'' => Some('ゃ'),
+        '(' => Some('ゅ'),
+        ')' => Some('ょ'),
+        '{' => Some('「'),
+        '}' => Some('」'),
+        '<' => Some('、'),
+        '>' => Some('。'),
+        '?' => Some('・'),
+        'E' => Some('ぃ'),
+        'Z' => Some('っ'),
+        // Number row
+        '1' => Some('ぬ'),
+        '2' => Some('ふ'),
+        '3' => Some('あ'),
+        '4' => Some('う'),
+        '5' => Some('え'),
+        '6' => Some('お'),
+        '7' => Some('や'),
+        '8' => Some('ゆ'),
+        '9' => Some('よ'),
+        '0' => Some('わ'),
+        '-' => Some('ほ'),
+        '^' => Some('へ'),
+        '|' | '\u{00A5}' => Some('ー'),
+        // Top row (Q..P, @, [)
+        'q' | 'Q' => Some('た'),
+        'w' | 'W' => Some('て'),
+        'e' => Some('い'),
+        'r' | 'R' => Some('す'),
+        't' | 'T' => Some('か'),
+        'y' | 'Y' => Some('ん'),
+        'u' | 'U' => Some('な'),
+        'i' | 'I' => Some('に'),
+        'o' | 'O' => Some('ら'),
+        'p' | 'P' => Some('せ'),
+        '@' => Some('゛'),
+        '[' => Some('゜'),
+        // Home row (A..;, :, ])
+        'a' | 'A' => Some('ち'),
+        's' | 'S' => Some('と'),
+        'd' | 'D' => Some('し'),
+        'f' | 'F' => Some('は'),
+        'g' | 'G' => Some('き'),
+        'h' | 'H' => Some('く'),
+        'j' | 'J' => Some('ま'),
+        'k' | 'K' => Some('の'),
+        'l' | 'L' => Some('り'),
+        ';' => Some('れ'),
+        ':' => Some('け'),
+        ']' => Some('む'),
+        // Bottom row (Z../, Ro)
+        'z' => Some('つ'),
+        'x' | 'X' => Some('さ'),
+        'c' | 'C' => Some('そ'),
+        'v' | 'V' => Some('ひ'),
+        'b' | 'B' => Some('こ'),
+        'n' | 'N' => Some('み'),
+        'm' | 'M' => Some('も'),
+        ',' => Some('ね'),
+        '.' => Some('る'),
+        '/' => Some('め'),
+        '_' | '\\' => Some('ろ'),
+        _ => None,
+    }
+}
+
+/// Combines a base kana character with a dakuten (`゛`/`\u{3099}`) or handakuten (`゜`/`\u{309A}`) mark.
+pub fn combine_dakuten(prev: char, mark: char) -> Option<char> {
+    match mark {
+        '゛' | '\u{3099}' => match prev {
+            // Hiragana
+            'か' => Some('が'),
+            'き' => Some('ぎ'),
+            'く' => Some('ぐ'),
+            'け' => Some('げ'),
+            'こ' => Some('ご'),
+            'さ' => Some('ざ'),
+            'し' => Some('じ'),
+            'す' => Some('ず'),
+            'せ' => Some('ぜ'),
+            'そ' => Some('ぞ'),
+            'た' => Some('だ'),
+            'ち' => Some('ぢ'),
+            'つ' => Some('づ'),
+            'て' => Some('で'),
+            'と' => Some('ど'),
+            'は' => Some('ば'),
+            'ひ' => Some('び'),
+            'ふ' => Some('ぶ'),
+            'へ' => Some('べ'),
+            'ほ' => Some('ぼ'),
+            'う' => Some('ゔ'),
+            'ゝ' => Some('ゞ'),
+            // Katakana
+            'カ' => Some('ガ'),
+            'キ' => Some('ギ'),
+            'ク' => Some('グ'),
+            'ケ' => Some('ゲ'),
+            'コ' => Some('ゴ'),
+            'サ' => Some('ザ'),
+            'シ' => Some('ジ'),
+            'ス' => Some('ズ'),
+            'セ' => Some('ゼ'),
+            'ソ' => Some('ゾ'),
+            'タ' => Some('ダ'),
+            'チ' => Some('ヂ'),
+            'ツ' => Some('ヅ'),
+            'テ' => Some('デ'),
+            'ト' => Some('ド'),
+            'ハ' => Some('バ'),
+            'ヒ' => Some('ビ'),
+            'フ' => Some('ブ'),
+            'ヘ' => Some('ベ'),
+            'ホ' => Some('ボ'),
+            'ウ' => Some('ヴ'),
+            'ワ' => Some('ヷ'),
+            'ヰ' => Some('ヸ'),
+            'ヱ' => Some('ヹ'),
+            'ヲ' => Some('ヺ'),
+            'ヽ' => Some('ヾ'),
+            _ => None,
+        },
+        '゜' | '\u{309A}' => match prev {
+            // Hiragana
+            'は' => Some('ぱ'),
+            'ひ' => Some('ぴ'),
+            'ふ' => Some('ぷ'),
+            'へ' => Some('ぺ'),
+            'ほ' => Some('ぽ'),
+            // Katakana
+            'ハ' => Some('パ'),
+            'ヒ' => Some('ピ'),
+            'フ' => Some('プ'),
+            'ヘ' => Some('ペ'),
+            'ホ' => Some('ポ'),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Converts Romaji to Hiragana for live `Composing` display.
 ///
 /// Keeps a trailing lone `'n'` as `'n'` while typing (so typing `'n'` then `'a'` seamlessly
@@ -104,20 +513,76 @@ pub fn has_unparsed_lowercase_consonants(raw_input: &str, converted_yomi: &str) 
 }
 
 fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
+    convert_romaji_core(
+        input,
+        resolve_trailing_n,
+        PunctuationStyle::ToutenKuten,
+        &[],
+        false,
+    )
+}
+
+fn match_custom_rule<'a>(
+    lower_chars: &[char],
+    pos: usize,
+    custom_rules: &'a [(String, String)],
+) -> Option<(usize, &'a str)> {
+    if custom_rules.is_empty() {
+        return None;
+    }
+    let remaining = &lower_chars[pos..];
+    let mut best: Option<(usize, &'a str)> = None;
+    for (raw_key, val) in custom_rules {
+        if raw_key.is_empty() || val.is_empty() {
+            continue;
+        }
+        let key_chars: Vec<char> = raw_key.chars().collect();
+        if key_chars.len() > remaining.len() {
+            continue;
+        }
+        if best.is_some_and(|(best_len, _)| key_chars.len() <= best_len) {
+            continue;
+        }
+        if key_chars
+            .iter()
+            .zip(remaining.iter())
+            .all(|(kc, rc)| kc.to_ascii_lowercase() == *rc)
+        {
+            best = Some((key_chars.len(), val.as_str()));
+        }
+    }
+    best
+}
+
+fn convert_romaji_core(
+    input: &str,
+    resolve_trailing_n: bool,
+    punct: PunctuationStyle,
+    custom_rules: &[(String, String)],
+    expand_extra_symbols: bool,
+) -> String {
     // Preserve intentional uppercase ASCII runs (e.g., "Rust", "GitHub", "IME") verbatim while
     // converting lowercase romaji runs into Hiragana.
     let chars: Vec<char> = input.chars().collect();
-    let has_any_lower_vowel_or_punct = chars.iter().any(|&c| {
-        (c.is_ascii_lowercase() && is_vowel(c))
-            || matches!(
-                c,
-                '-' | '.' | ',' | '[' | ']' | '\'' | '?' | '!' | '/' | '~'
-            )
-    }) || chars.windows(2).any(|w| {
-        (w[0].eq_ignore_ascii_case(&'n') && w[1].eq_ignore_ascii_case(&'n'))
-            || (w[0].eq_ignore_ascii_case(&'x') && w[1].eq_ignore_ascii_case(&'n'))
-            || match_z_symbol(w[0], w[1]).is_some()
-    });
+    let lower_chars: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+
+    let has_custom_match = !custom_rules.is_empty()
+        && (0..lower_chars.len()).any(|idx| match_custom_rule(&lower_chars, idx, custom_rules).is_some());
+
+    let has_any_lower_vowel_or_punct = has_custom_match
+        || chars.iter().any(|&c| {
+            (c.is_ascii_lowercase() && is_vowel(c))
+                || matches!(
+                    c,
+                    '-' | '.' | ',' | '[' | ']' | '\'' | '?' | '!' | '/' | '~'
+                )
+                || (expand_extra_symbols && ascii_to_fullwidth_symbol(c).is_some())
+        })
+        || chars.windows(2).any(|w| {
+            (w[0].eq_ignore_ascii_case(&'n') && w[1].eq_ignore_ascii_case(&'n'))
+                || (w[0].eq_ignore_ascii_case(&'x') && w[1].eq_ignore_ascii_case(&'n'))
+                || match_z_symbol(w[0], w[1]).is_some()
+        });
 
     if !has_any_lower_vowel_or_punct {
         return input.to_string();
@@ -138,7 +603,14 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
             continue;
         }
 
-        let c0 = chars[i].to_ascii_lowercase();
+        // Longest-match custom romaji table rules take priority over built-in mappings.
+        if let Some((consumed, replacement)) = match_custom_rule(&lower_chars, i, custom_rules) {
+            out.push_str(replacement);
+            i += consumed;
+            continue;
+        }
+
+        let c0 = lower_chars[i];
         match c0 {
             '-' => {
                 out.push('ー');
@@ -146,12 +618,12 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
                 continue;
             }
             '.' => {
-                out.push('。');
+                out.push(punct.period());
                 i += 1;
                 continue;
             }
             ',' => {
-                out.push('、');
+                out.push(punct.comma());
                 i += 1;
                 continue;
             }
@@ -272,6 +744,14 @@ fn convert_romaji_impl(input: &str, resolve_trailing_n: bool) -> String {
 
         if let Some(kana) = match_1(c0) {
             out.push_str(kana);
+            i += 1;
+            continue;
+        }
+
+        if expand_extra_symbols
+            && let Some(fw) = ascii_to_fullwidth_symbol(chars[i])
+        {
+            out.push(fw);
             i += 1;
             continue;
         }
@@ -398,11 +878,65 @@ fn digraph_kana_romaji(a: char, b: char) -> Option<&'static str> {
         ('り', 'ゅ') => Some("ryu"),
         ('り', 'ょ') => Some("ryo"),
         ('て', 'ぃ') => Some("thi"),
+        ('て', 'ゃ') => Some("tha"),
+        ('て', 'ゅ') => Some("thu"),
+        ('て', 'ぇ') => Some("the"),
+        ('て', 'ょ') => Some("tho"),
         ('で', 'ぃ') => Some("dhi"),
+        ('で', 'ゃ') => Some("dha"),
+        ('で', 'ゅ') => Some("dhu"),
+        ('で', 'ぇ') => Some("dhe"),
+        ('で', 'ょ') => Some("dho"),
         ('ふ', 'ぁ') => Some("fa"),
         ('ふ', 'ぃ') => Some("fi"),
         ('ふ', 'ぇ') => Some("fe"),
         ('ふ', 'ぉ') => Some("fo"),
+        ('ふ', 'ゃ') => Some("fya"),
+        ('ふ', 'ゅ') => Some("fyu"),
+        ('ふ', 'ょ') => Some("fyo"),
+        ('う', 'ぁ') => Some("wha"),
+        ('う', 'ぃ') => Some("wi"),
+        ('う', 'ぇ') => Some("we"),
+        ('う', 'ぉ') => Some("who"),
+        ('ゔ', 'ぁ') => Some("va"),
+        ('ゔ', 'ぃ') => Some("vi"),
+        ('ゔ', 'ぇ') => Some("ve"),
+        ('ゔ', 'ぉ') => Some("vo"),
+        ('ゔ', 'ゃ') => Some("vya"),
+        ('ゔ', 'ゅ') => Some("vyu"),
+        ('ゔ', 'ょ') => Some("vyo"),
+        ('つ', 'ぁ') => Some("tsa"),
+        ('つ', 'ぃ') => Some("tsi"),
+        ('つ', 'ぇ') => Some("tse"),
+        ('つ', 'ぉ') => Some("tso"),
+        ('と', 'ぁ') => Some("twa"),
+        ('と', 'ぃ') => Some("twi"),
+        ('と', 'ぅ') => Some("twu"),
+        ('と', 'ぇ') => Some("twe"),
+        ('と', 'ぉ') => Some("two"),
+        ('ど', 'ぁ') => Some("dwa"),
+        ('ど', 'ぃ') => Some("dwi"),
+        ('ど', 'ぅ') => Some("dwu"),
+        ('ど', 'ぇ') => Some("dwe"),
+        ('ど', 'ぉ') => Some("dwo"),
+        ('く', 'ぁ') => Some("qwa"),
+        ('く', 'ぃ') => Some("qwi"),
+        ('く', 'ぅ') => Some("qwu"),
+        ('く', 'ぇ') => Some("qwe"),
+        ('く', 'ぉ') => Some("qwo"),
+        ('く', 'ゃ') => Some("qya"),
+        ('く', 'ゅ') => Some("qyu"),
+        ('く', 'ょ') => Some("qyo"),
+        ('ぐ', 'ぁ') => Some("gwa"),
+        ('ぐ', 'ぃ') => Some("gwi"),
+        ('ぐ', 'ぅ') => Some("gwu"),
+        ('ぐ', 'ぇ') => Some("gwe"),
+        ('ぐ', 'ぉ') => Some("gwo"),
+        ('す', 'ぁ') => Some("swa"),
+        ('す', 'ぃ') => Some("swi"),
+        ('す', 'ぅ') => Some("swu"),
+        ('す', 'ぇ') => Some("swe"),
+        ('す', 'ぉ') => Some("swo"),
         _ => None,
     }
 }
@@ -478,6 +1012,8 @@ fn single_kana_romaji(c: char) -> &'static str {
         'れ' => "re",
         'ろ' => "ro",
         'わ' => "wa",
+        'ゐ' => "wyi",
+        'ゑ' => "wye",
         'を' => "wo",
         'ん' => "n",
         'ー' => "-",
@@ -501,6 +1037,9 @@ fn single_kana_romaji(c: char) -> &'static str {
         'ゃ' => "xya",
         'ゅ' => "xyu",
         'ょ' => "xyo",
+        'ゎ' => "xwa",
+        'ヵ' => "xka",
+        'ヶ' => "xke",
         'ゔ' => "vu",
         _ => "",
     }
@@ -545,10 +1084,38 @@ fn match_3(a: char, b: char, c: char) -> Option<&'static str> {
         ('t', 'h', 'u') => Some("てゅ"),
         ('t', 'h', 'e') => Some("てぇ"),
         ('t', 'h', 'o') => Some("てょ"),
+        ('t', 'w', 'a') => Some("とぁ"),
+        ('t', 'w', 'i') => Some("とぃ"),
         ('t', 'w', 'u') => Some("とぅ"),
+        ('t', 'w', 'e') => Some("とぇ"),
+        ('t', 'w', 'o') => Some("とぉ"),
+        ('d', 'w', 'a') => Some("どぁ"),
+        ('d', 'w', 'i') => Some("どぃ"),
         ('d', 'w', 'u') => Some("どぅ"),
+        ('d', 'w', 'e') => Some("どぇ"),
+        ('d', 'w', 'o') => Some("どぉ"),
         ('k', 'w', 'a') => Some("くぁ"),
+        ('k', 'w', 'i') => Some("くぃ"),
+        ('k', 'w', 'e') => Some("くぇ"),
+        ('k', 'w', 'o') => Some("くぉ"),
         ('g', 'w', 'a') => Some("ぐぁ"),
+        ('g', 'w', 'i') => Some("ぐぃ"),
+        ('g', 'w', 'u') => Some("ぐぅ"),
+        ('g', 'w', 'e') => Some("ぐぇ"),
+        ('g', 'w', 'o') => Some("ぐぉ"),
+        ('q', 'w', 'a') => Some("くぁ"),
+        ('q', 'w', 'i') => Some("くぃ"),
+        ('q', 'w', 'u') => Some("くぅ"),
+        ('q', 'w', 'e') => Some("くぇ"),
+        ('q', 'w', 'o') => Some("くぉ"),
+        ('q', 'y', 'a') => Some("くゃ"),
+        ('q', 'y', 'u') => Some("くゅ"),
+        ('q', 'y', 'o') => Some("くょ"),
+        ('s', 'w', 'a') => Some("すぁ"),
+        ('s', 'w', 'i') => Some("すぃ"),
+        ('s', 'w', 'u') => Some("すぅ"),
+        ('s', 'w', 'e') => Some("すぇ"),
+        ('s', 'w', 'o') => Some("すぉ"),
         ('k', 'y', 'a') => Some("きゃ"),
         ('k', 'y', 'i') => Some("きぃ"),
         ('k', 'y', 'u') => Some("きゅ"),
@@ -605,20 +1172,29 @@ fn match_3(a: char, b: char, c: char) -> Option<&'static str> {
         ('r', 'y', 'e') => Some("りぇ"),
         ('r', 'y', 'o') => Some("りょ"),
         ('f', 'y', 'a') => Some("ふゃ"),
+        ('f', 'y', 'i') => Some("ふぃ"),
         ('f', 'y', 'u') => Some("ふゅ"),
+        ('f', 'y', 'e') => Some("ふぇ"),
         ('f', 'y', 'o') => Some("ふょ"),
         ('v', 'y', 'a') => Some("ゔゃ"),
+        ('v', 'y', 'i') => Some("ゔぃ"),
         ('v', 'y', 'u') => Some("ゔゅ"),
+        ('v', 'y', 'e') => Some("ゔぇ"),
         ('v', 'y', 'o') => Some("ゔょ"),
         ('w', 'h', 'a') => Some("うぁ"),
         ('w', 'h', 'i') => Some("うぃ"),
+        ('w', 'h', 'u') => Some("う"),
         ('w', 'h', 'e') => Some("うぇ"),
         ('w', 'h', 'o') => Some("うぉ"),
+        ('w', 'y', 'i') => Some("ゐ"),
+        ('w', 'y', 'e') => Some("ゑ"),
         ('x', 't', 'u') | ('l', 't', 'u') => Some("っ"),
         ('x', 'y', 'a') | ('l', 'y', 'a') => Some("ゃ"),
         ('x', 'y', 'u') | ('l', 'y', 'u') => Some("ゅ"),
         ('x', 'y', 'o') | ('l', 'y', 'o') => Some("ょ"),
         ('x', 'w', 'a') | ('l', 'w', 'a') => Some("ゎ"),
+        ('x', 'k', 'a') | ('l', 'k', 'a') => Some("ヵ"),
+        ('x', 'k', 'e') | ('l', 'k', 'e') => Some("ヶ"),
         _ => None,
     }
 }
@@ -833,5 +1409,131 @@ mod tests {
         assert_eq!(romaji_to_hiragana_best_effort("nnna"), "んな");
         assert_eq!(romaji_to_hiragana_best_effort("konnnichiha"), "こんにちは");
         assert_eq!(romaji_to_hiragana_best_effort("annnai"), "あんない");
+    }
+
+    #[test]
+    fn converts_extended_romaji_and_reverse_roundtrip() {
+        let cases = [
+            ("wyi", "ゐ"),
+            ("wye", "ゑ"),
+            ("xka", "ヵ"),
+            ("lka", "ヵ"),
+            ("xke", "ヶ"),
+            ("lke", "ヶ"),
+            ("whu", "う"),
+            ("fyi", "ふぃ"),
+            ("fye", "ふぇ"),
+            ("vyi", "ゔぃ"),
+            ("vye", "ゔぇ"),
+            ("qwa", "くぁ"),
+            ("qwi", "くぃ"),
+            ("qwu", "くぅ"),
+            ("qwe", "くぇ"),
+            ("qwo", "くぉ"),
+            ("qya", "くゃ"),
+            ("qyu", "くゅ"),
+            ("qyo", "くょ"),
+            ("twa", "とぁ"),
+            ("twi", "とぃ"),
+            ("twe", "とぇ"),
+            ("two", "とぉ"),
+            ("dwa", "どぁ"),
+            ("dwi", "どぃ"),
+            ("dwe", "どぇ"),
+            ("dwo", "どぉ"),
+            ("kwi", "くぃ"),
+            ("kwe", "くぇ"),
+            ("kwo", "くぉ"),
+            ("gwi", "ぐぃ"),
+            ("gwu", "ぐぅ"),
+            ("gwe", "ぐぇ"),
+            ("gwo", "ぐぉ"),
+            ("swa", "すぁ"),
+            ("swi", "すぃ"),
+            ("swu", "すぅ"),
+            ("swe", "すぇ"),
+            ("swo", "すぉ"),
+        ];
+        for (rom, expected) in cases {
+            assert_eq!(
+                romaji_to_hiragana_for_convert(rom),
+                expected,
+                "failed for `{rom}`"
+            );
+        }
+
+        for kana in [
+            "ゐ", "ゑ", "ヵ", "ヶ", "ゎ", "うぃ", "うぇ", "ゔぁ", "ゔぃ", "ゔ", "ゔぇ", "ゔぉ",
+        ] {
+            let rom = hiragana_to_canonical_romaji(kana);
+            assert_eq!(
+                romaji_to_hiragana_for_convert(&rom),
+                kana,
+                "roundtrip failed for `{kana}` via `{rom}`"
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_styles_custom_rules_and_fullwidth_symbols() {
+        assert_eq!(
+            romaji_to_hiragana_with_options("a,b.", true, PunctuationStyle::ToutenKuten, &[]),
+            "あ、b。"
+        );
+        assert_eq!(
+            romaji_to_hiragana_with_options("a,i.", true, PunctuationStyle::CommaPeriod, &[]),
+            "あ，い．"
+        );
+        assert_eq!(
+            romaji_to_hiragana_with_options("a,i.", true, PunctuationStyle::ToutenPeriod, &[]),
+            "あ、い．"
+        );
+        assert_eq!(
+            romaji_to_hiragana_with_options("a,i.", true, PunctuationStyle::CommaKuten, &[]),
+            "あ，い。"
+        );
+        // Existing best_effort / for_convert keep legacy symbol behavior
+        assert_eq!(romaji_to_hiragana_best_effort("(a)"), "(あ)");
+        // New options function expands extra fullwidth symbols while keeping `n'` -> `ん`
+        assert_eq!(
+            romaji_to_hiragana_with_options("(kon'ya)+1=2", true, PunctuationStyle::ToutenKuten, &[]),
+            "（こんや）＋1＝2"
+        );
+        assert_eq!(
+            fullwidth_symbol_variants("(a)"),
+            vec!["（a）"]
+        );
+        assert!(fullwidth_symbol_variants("hello").is_empty());
+
+        let tsv = "\u{FEFF}# AZIK sample\n;\tん\nkd\tこん\nkda\tこんだ\n";
+        let table = CustomRomajiTable::from_tsv(tsv);
+        assert_eq!(table.len(), 3);
+        assert_eq!(
+            romaji_to_hiragana_with_options("kda;kd", true, PunctuationStyle::ToutenKuten, table.rules()),
+            "こんだんこん"
+        );
+    }
+
+    #[test]
+    fn jis_kana_layout_and_dakuten_combine() {
+        assert_eq!(jis_kana_from_ascii_key('1', false), Some('ぬ'));
+        assert_eq!(jis_kana_from_ascii_key('q', false), Some('た'));
+        assert_eq!(jis_kana_from_ascii_key('a', false), Some('ち'));
+        assert_eq!(jis_kana_from_ascii_key('e', false), Some('い'));
+        assert_eq!(jis_kana_from_ascii_key('e', true), Some('ぃ'));
+        assert_eq!(jis_kana_from_ascii_key('z', false), Some('つ'));
+        assert_eq!(jis_kana_from_ascii_key('z', true), Some('っ'));
+        assert_eq!(jis_kana_from_ascii_key('0', true), Some('を'));
+        assert_eq!(jis_kana_from_ascii_key('@', false), Some('゛'));
+        assert_eq!(jis_kana_from_ascii_key('[', false), Some('゜'));
+        assert_eq!(jis_kana_from_ascii_key('_', false), Some('ろ'));
+
+        assert_eq!(combine_dakuten('か', '゛'), Some('が'));
+        assert_eq!(combine_dakuten('は', '゜'), Some('ぱ'));
+        assert_eq!(combine_dakuten('う', '゛'), Some('ゔ'));
+        assert_eq!(combine_dakuten('カ', '゛'), Some('ガ'));
+        assert_eq!(combine_dakuten('ハ', '゜'), Some('パ'));
+        assert_eq!(combine_dakuten('ウ', '゛'), Some('ヴ'));
+        assert_eq!(combine_dakuten('あ', '゛'), None);
     }
 }

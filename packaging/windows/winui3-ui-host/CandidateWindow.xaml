@@ -9,37 +9,52 @@
         <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <!-- Row 0: Interactive 6-Pill Forced-Mode Bar ([漢字] [かな] [カナ] [半ｶﾅ] [全英] [半英]) -->
-    <Grid x:Name="ModeBarGrid" Grid.Row="0" Padding="8,6,8,6" ColumnSpacing="4">
+    <!-- Row 0: Optional Prediction Badge + Interactive 6-Pill Forced-Mode Bar ([漢字] [かな] [カナ] [半ｶﾅ] [全英] [半英]) -->
+    <Grid Grid.Row="0" Padding="8,6,8,6" ColumnSpacing="0">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
             <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
-        <ToggleButton x:Name="ModePill0" Grid.Column="0" Content="漢字" IsTabStop="False"
-                      HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                      MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
-        <ToggleButton x:Name="ModePill1" Grid.Column="1" Content="かな" IsTabStop="False"
-                      HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                      MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
-        <ToggleButton x:Name="ModePill2" Grid.Column="2" Content="カナ" IsTabStop="False"
-                      HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                      MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
-        <ToggleButton x:Name="ModePill3" Grid.Column="3" Content="半ｶﾅ" IsTabStop="False"
-                      HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                      MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
-        <ToggleButton x:Name="ModePill4" Grid.Column="4" Content="全英" IsTabStop="False"
-                      HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                      MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
-        <ToggleButton x:Name="ModePill5" Grid.Column="5" Content="半英" IsTabStop="False"
-                      HorizontalAlignment="Stretch" VerticalAlignment="Center"
-                      MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+        <Border x:Name="CandPredBadge" Grid.Column="0"
+                Visibility="Collapsed"
+                Margin="0,0,6,0" Padding="6,2" CornerRadius="5"
+                VerticalAlignment="Center"
+                Background="{ThemeResource AccentFillColorDefaultBrush}">
+            <TextBlock Text="予測" FontSize="10.5" FontWeight="SemiBold"
+                       VerticalAlignment="Center"
+                       Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+        </Border>
+        <Grid x:Name="ModeBarGrid" Grid.Column="1" ColumnSpacing="4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <ToggleButton x:Name="ModePill0" Grid.Column="0" Content="漢字" IsTabStop="False"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                          MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+            <ToggleButton x:Name="ModePill1" Grid.Column="1" Content="かな" IsTabStop="False"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                          MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+            <ToggleButton x:Name="ModePill2" Grid.Column="2" Content="カナ" IsTabStop="False"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                          MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+            <ToggleButton x:Name="ModePill3" Grid.Column="3" Content="半ｶﾅ" IsTabStop="False"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                          MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+            <ToggleButton x:Name="ModePill4" Grid.Column="4" Content="全英" IsTabStop="False"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                          MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+            <ToggleButton x:Name="ModePill5" Grid.Column="5" Content="半英" IsTabStop="False"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                          MinWidth="0" MinHeight="24" Padding="4,3" CornerRadius="6" FontSize="11.5"/>
+        </Grid>
     </Grid>
 
-    <!-- Row 1: Candidate List (1..9) + Footer Counter (Collapsed in compact Forced-Mode HUD mode) -->
+    <!-- Row 1: Candidate List (1..9 per page) with optional annotations + Footer Paging Counter & Buttons -->
     <StackPanel x:Name="CandBodyPanel" Grid.Row="1" Spacing="0">
         <Border Height="1" Margin="8,0,8,4"
                 Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
@@ -54,12 +69,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent0" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge0" Width="20" Height="20" CornerRadius="5"
@@ -74,6 +90,10 @@
                         <TextBlock x:Name="CandText0" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn0" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -87,12 +107,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent1" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge1" Width="20" Height="20" CornerRadius="5"
@@ -107,6 +128,10 @@
                         <TextBlock x:Name="CandText1" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn1" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -120,12 +145,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent2" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge2" Width="20" Height="20" CornerRadius="5"
@@ -140,6 +166,10 @@
                         <TextBlock x:Name="CandText2" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn2" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -153,12 +183,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent3" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge3" Width="20" Height="20" CornerRadius="5"
@@ -173,6 +204,10 @@
                         <TextBlock x:Name="CandText3" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn3" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -186,12 +221,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent4" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge4" Width="20" Height="20" CornerRadius="5"
@@ -206,6 +242,10 @@
                         <TextBlock x:Name="CandText4" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn4" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -219,12 +259,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent5" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge5" Width="20" Height="20" CornerRadius="5"
@@ -239,6 +280,10 @@
                         <TextBlock x:Name="CandText5" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn5" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -252,12 +297,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent6" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge6" Width="20" Height="20" CornerRadius="5"
@@ -272,6 +318,10 @@
                         <TextBlock x:Name="CandText6" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn6" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -285,12 +335,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent7" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge7" Width="20" Height="20" CornerRadius="5"
@@ -305,6 +356,10 @@
                         <TextBlock x:Name="CandText7" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn7" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -318,12 +373,13 @@
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                         Padding="8,4" MinHeight="32" CornerRadius="6"
                         Background="Transparent" BorderThickness="0">
-                    <Grid ColumnSpacing="10">
+                    <Grid ColumnSpacing="0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" Margin="0,0,10,0" VerticalAlignment="Center">
                             <Border x:Name="CandAccent8" Width="3" Height="16" CornerRadius="1.5" Opacity="0"
                                     Background="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center"/>
                             <Border x:Name="CandBadge8" Width="20" Height="20" CornerRadius="5"
@@ -338,6 +394,10 @@
                         <TextBlock x:Name="CandText8" Grid.Column="1" Text="" FontSize="14.5"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        <TextBlock x:Name="CandAnn8" Grid.Column="2" Text="" FontSize="11.5"
+                                   MaxWidth="190" Margin="10,0,2,0" Visibility="Collapsed"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </Grid>
                 </Button>
             </Grid>
@@ -346,9 +406,10 @@
         <Border Height="1" Margin="8,4,8,0"
                 Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
 
-        <Grid Padding="12,5,12,6" ColumnSpacing="8">
+        <Grid Padding="12,4,8,5" ColumnSpacing="6">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <TextBlock Grid.Column="0"
@@ -364,6 +425,22 @@
                        FontWeight="SemiBold"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                        VerticalAlignment="Center"/>
+            <StackPanel x:Name="CandPageNavPanel" Grid.Column="2"
+                        Orientation="Horizontal" Spacing="2"
+                        Visibility="Collapsed" VerticalAlignment="Center">
+                <Button x:Name="CandPrevPageBtn" IsTabStop="False"
+                        Content="▲" FontSize="9.5"
+                        Width="22" Height="20" MinWidth="0" MinHeight="0"
+                        Padding="0" CornerRadius="4"
+                        Background="Transparent" BorderThickness="0"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                <Button x:Name="CandNextPageBtn" IsTabStop="False"
+                        Content="▼" FontSize="9.5"
+                        Width="22" Height="20" MinWidth="0" MinHeight="0"
+                        Padding="0" CornerRadius="4"
+                        Background="Transparent" BorderThickness="0"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+            </StackPanel>
         </Grid>
     </StackPanel>
 </Grid>

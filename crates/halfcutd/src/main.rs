@@ -1,4 +1,5 @@
-#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
+#![cfg_attr(not(any(target_os = "windows", unix)), forbid(unsafe_code))]
+#![cfg_attr(any(target_os = "windows", unix), deny(unsafe_code))]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(target_os = "windows")]
@@ -11,13 +12,43 @@ use std::time::Duration;
 use halfcut_engine::HalfcutEngine;
 use halfcut_format::ZbtSessionDelta;
 use halfcut_ipc::{IpcClient, IpcRequest, IpcResponse, default_endpoint};
-#[cfg(target_os = "windows")]
-use halfcutd::RunningDaemon;
 use halfcutd::{
-    DaemonConfig, default_user_delta_path, discover_default_model_path, run_server_with_model_path,
+    DaemonConfig, RunningDaemon, default_auth_token, default_user_delta_path,
+    discover_default_model_path,
 };
 
 const DEFAULT_MICRO_SEED: u64 = 20261220;
+
+#[cfg(unix)]
+mod unix_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_signal(_sig: i32) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    }
+
+    #[allow(unsafe_code)]
+    pub fn install_shutdown_handlers() {
+        unsafe extern "C" {
+            fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        // SAFETY: `handle_signal` only performs an atomic store to a static AtomicBool,
+        // which is async-signal-safe per POSIX.
+        unsafe {
+            let _ = signal(SIGTERM, handle_signal);
+            let _ = signal(SIGINT, handle_signal);
+        }
+    }
+
+    pub fn is_shutdown_requested() -> bool {
+        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+    }
+}
 
 struct CliArgs {
     endpoint: String,
@@ -105,7 +136,7 @@ fn print_usage() {
     eprintln!(
         "Usage: halfcutd [OPTIONS]\n\
          Options:\n\
-           --endpoint <addr>          TCP addr (default: 127.0.0.1:41919) or unix:// path\n\
+           --endpoint <addr>          IPC endpoint (default: Named Pipe on Windows / Unix socket on Unix)\n\
            --model <path.hcpt>        Load model checkpoint (.hcpt)\n\
            --micro                    Initialize random micro engine (default if no .hcpt found)\n\
            --default-user-delta       Load & auto-save per-user ZBT delta in LOCALAPPDATA / XDG_DATA_HOME\n\
@@ -129,6 +160,17 @@ fn is_already_serving(endpoint: &str) -> bool {
         return matches!(client.call(&IpcRequest::Ping), Ok(IpcResponse::Pong));
     }
     false
+}
+
+fn apply_platform_timezone(daemon: &RunningDaemon) {
+    #[cfg(target_os = "windows")]
+    if let Some(offset_secs) = win_tray::detect_windows_tz_offset_secs() {
+        if let Ok(mut guard) = daemon.core.lock() {
+            guard.set_tz_offset_secs(offset_secs);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = daemon;
 }
 
 fn run() -> Result<(), String> {
@@ -171,6 +213,9 @@ fn run() -> Result<(), String> {
             default_path.to_string_lossy().into_owned(),
         )
     } else {
+        eprintln!(
+            "halfcutd: warning: no .hcpt model checkpoint found (searched HALFCUT_MODEL, models/, executable ancestors, LOCALAPPDATA/ProgramFiles); falling back to untrained random micro engine (seed {DEFAULT_MICRO_SEED})"
+        );
         (
             HalfcutEngine::new_random_micro(DEFAULT_MICRO_SEED),
             format!("<micro:{DEFAULT_MICRO_SEED}>"),
@@ -182,7 +227,7 @@ fn run() -> Result<(), String> {
     if cli.default_user_delta
         && let Some(default_delta) = default_user_delta_path()
     {
-        if load_delta.is_none() && default_delta.is_file() {
+        if load_delta.is_none() {
             load_delta = Some(default_delta.clone());
         }
         if auto_save_delta.is_none() {
@@ -190,27 +235,61 @@ fn run() -> Result<(), String> {
         }
     }
 
-    if let Some(ref delta_path) = load_delta
-        && delta_path.is_file()
-    {
-        let delta = ZbtSessionDelta::load_from_file(delta_path).map_err(|e| e.to_string())?;
-        let _ = engine.import_zbt_delta(&delta);
+    if let Some(ref delta_path) = load_delta {
+        match ZbtSessionDelta::load_from_file_or_backup(delta_path) {
+            Ok(Some(delta)) => {
+                if let Err(err) = engine.import_zbt_delta(&delta) {
+                    eprintln!(
+                        "halfcutd: warning: failed to import ZBT delta {}: {err}",
+                        delta_path.display()
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "halfcutd: warning: failed to load ZBT delta {}: {err}; continuing with clean state",
+                    delta_path.display()
+                );
+            }
+        }
     }
 
     let config = DaemonConfig {
         endpoint: cli.endpoint,
         auto_save_delta,
+        auth_token: default_auth_token(),
     };
+
+    let daemon = RunningDaemon::start(config, engine, model_label)
+        .map_err(|e| format!("halfcutd failed: {e}"))?;
+    apply_platform_timezone(&daemon);
 
     #[cfg(target_os = "windows")]
     if !cli.no_tray {
-        let daemon = RunningDaemon::start(config, engine, model_label)
-            .map_err(|e| format!("halfcutd failed: {e}"))?;
         return win_tray::run_with_system_tray(daemon, cli.open_settings);
     }
 
-    run_server_with_model_path(config, engine, model_label)
-        .map_err(|e| format!("halfcutd failed: {e}"))
+    #[cfg(unix)]
+    {
+        unix_signal::install_shutdown_handlers();
+        while !daemon.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            if unix_signal::is_shutdown_requested() {
+                eprintln!("halfcutd: received shutdown signal; saving user state and exiting");
+                daemon.request_shutdown_and_save();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        daemon.join();
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        daemon.join();
+        Ok(())
+    }
 }
 
 fn main() -> ExitCode {

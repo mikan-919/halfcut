@@ -4,7 +4,7 @@ param(
     [string]$ZipPath,
     [Parameter(Mandatory = $true)]
     [string]$OutExe,
-    [string]$Version = "0.1.19"
+    [string]$Version = "0.1.20"
 )
 
 Set-StrictMode -Version Latest

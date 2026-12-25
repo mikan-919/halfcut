@@ -144,8 +144,11 @@ if (-not (Test-IsAdmin)) {
 
 # 1. Stop halfcutd.exe, halfcut_settings.exe, and halfcut_ui_host.exe gracefully.
 $CliExe = Join-Path $InstallRoot "bin\halfcut.exe"
-if (Test-Path $CliExe) {
-    try { & $CliExe daemon-stop | Out-Null } catch {}
+if ((Test-Path -LiteralPath $CliExe) -and (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue)) {
+    try { & $CliExe daemon-stop 2>$null | Out-Null } catch {}
+    if (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) {
+        try { & $CliExe daemon-stop --daemon "127.0.0.1:41919" 2>$null | Out-Null } catch {}
+    }
 }
 Start-Sleep -Milliseconds 150
 Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -165,20 +168,32 @@ if (Test-Path -LiteralPath $HklmUninstall) {
     Remove-Item -LiteralPath $HklmUninstall -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 3. Unregister TSF loader and all TSF DLL slots via regsvr32 /u /s.
+# 3. Unregister 64-bit and 32-bit (WOW64) TSF loaders and all TSF DLL slots via regsvr32 /u /s.
+$Sys32Regsvr32 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
+if (-not (Test-Path -LiteralPath $Sys32Regsvr32)) { $Sys32Regsvr32 = "regsvr32.exe" }
+$Wow64Regsvr32 = Join-Path $env:SystemRoot "SysWOW64\regsvr32.exe"
 $TsfRoot = Join-Path $InstallRoot "tsf"
 if (Test-Path $TsfRoot) {
     $LoaderDll = Join-Path $TsfRoot "halfcut_tsf_loader.dll"
     if (Test-Path $LoaderDll) {
-        Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$LoaderDll`"") -Wait | Out-Null
+        Start-Process -FilePath $Sys32Regsvr32 -ArgumentList @("/u", "/s", "`"$LoaderDll`"") -Wait | Out-Null
+    }
+    $X86LoaderDll = Join-Path $TsfRoot "x86\halfcut_tsf_loader.dll"
+    if ((Test-Path -LiteralPath $X86LoaderDll) -and (Test-Path -LiteralPath $Wow64Regsvr32)) {
+        Start-Process -FilePath $Wow64Regsvr32 -ArgumentList @("/u", "/s", "`"$X86LoaderDll`"") -Wait | Out-Null
     }
     foreach ($Dll in Get-ChildItem -Path $TsfRoot -Filter "halfcut_win_tsf.dll" -Recurse -File -ErrorAction SilentlyContinue) {
-        Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$($Dll.FullName)`"") -Wait | Out-Null
+        $RegExe = if (($Dll.FullName -match '\\x86\\') -and (Test-Path -LiteralPath $Wow64Regsvr32)) {
+            $Wow64Regsvr32
+        } else {
+            $Sys32Regsvr32
+        }
+        Start-Process -FilePath $RegExe -ArgumentList @("/u", "/s", "`"$($Dll.FullName)`"") -Wait | Out-Null
     }
 }
 $FlatDll = Join-Path $InstallRoot "bin\halfcut_win_tsf.dll"
 if (Test-Path $FlatDll) {
-    Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/u", "/s", "`"$FlatDll`"") -Wait | Out-Null
+    Start-Process -FilePath $Sys32Regsvr32 -ArgumentList @("/u", "/s", "`"$FlatDll`"") -Wait | Out-Null
 }
 
 # 4. Remove files; if any TSF DLL is still mapped inside open GUI processes, schedule cleanup on reboot.

@@ -1,6 +1,10 @@
 //! Fcitx5 addon config and IBus component XML generators (zero external dependencies).
 
-pub fn generate_fcitx5_addon_conf(binary_path: &str, socket_path: &str) -> String {
+pub const HALFCUT_REPO_URL: &str = "https://github.com/mikan-919/halfcut";
+pub const HALFCUT_LINUX_BIN_NAME: &str = "halfcut-linux-ime";
+
+pub fn generate_fcitx5_addon_conf(binary_path: &str, endpoint: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
     format!(
         "[Addon]\n\
          Name=Halfcut\n\
@@ -8,7 +12,7 @@ pub fn generate_fcitx5_addon_conf(binary_path: &str, socket_path: &str) -> Strin
          Category=InputMethod\n\
          Library=libhalfcut_bridge\n\
          Type=SharedLibrary\n\
-         Version=0.1.0\n\
+         Version={version}\n\
          OnDemand=True\n\
          Configurable=True\n\
          \n\
@@ -17,24 +21,27 @@ pub fn generate_fcitx5_addon_conf(binary_path: &str, socket_path: &str) -> Strin
          \n\
          [Halfcut]\n\
          BridgeBinary={binary}\n\
-         DaemonSocket={socket}\n\
-         Protocol=jsonl-stdio\n",
+         BridgeArgs=--fcitx5-stdio\n\
+         DaemonSocket={endpoint}\n\
+         Protocol=jsonl-stdio\n\
+         Homepage={HALFCUT_REPO_URL}\n",
         binary = sanitize_ini_value(binary_path),
-        socket = sanitize_ini_value(socket_path),
+        endpoint = sanitize_ini_value(endpoint),
     )
 }
 
-pub fn generate_ibus_component_xml(binary_path: &str, socket_path: &str) -> String {
+pub fn generate_ibus_component_xml(binary_path: &str, endpoint: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
          <component>\n\
            <name>org.freedesktop.IBus.Halfcut</name>\n\
            <description>Halfcut O(1) Neural Japanese IME</description>\n\
-           <exec>{binary} --daemon {socket}</exec>\n\
-           <version>0.1.0</version>\n\
+           <exec>{binary} --ibus --endpoint {endpoint}</exec>\n\
+           <version>{version}</version>\n\
            <author>Halfcut Project</author>\n\
            <license>MIT OR Apache-2.0</license>\n\
-           <homepage>https://example.invalid/halfcut</homepage>\n\
+           <homepage>{HALFCUT_REPO_URL}</homepage>\n\
            <textdomain>ibus-halfcut</textdomain>\n\
            <engines>\n\
              <engine>\n\
@@ -51,7 +58,7 @@ pub fn generate_ibus_component_xml(binary_path: &str, socket_path: &str) -> Stri
            </engines>\n\
          </component>\n",
         binary = xml_escape(binary_path),
-        socket = xml_escape(socket_path),
+        endpoint = xml_escape(endpoint),
     )
 }
 

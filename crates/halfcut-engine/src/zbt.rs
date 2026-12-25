@@ -11,6 +11,8 @@ use crate::helpers::{load_vec_opt, sigmoid};
 pub const NIBBLE_ROWS: usize = 16 + 256;
 pub const EPISODIC_KEY_CAP: usize = 64;
 pub const EPISODIC_VAL_CAP: usize = 128;
+pub const MIN_EPISODIC_SLOTS: usize = 256;
+pub const MAX_SUPPRESSED: usize = 256;
 const EPISODIC_ROW_FLOATS: usize = 3 + EPISODIC_KEY_CAP + EPISODIC_VAL_CAP;
 
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +53,9 @@ pub struct ZbtState {
     pub episodic_ring: Vec<EpisodicSlot>,
     pub episodic_cursor: usize,
 
+    pub suppressed: Vec<(Vec<u8>, String)>,
+    suppressed_cursor: usize,
+
     pub prot_d3: Option<Vec<f32>>,
     pub prot_d3_rank: usize,
     pub prot_d2: Option<Vec<f32>>,
@@ -60,6 +65,7 @@ pub struct ZbtState {
 impl ZbtState {
     pub fn new(spec: &Galois03aArchSpec) -> Self {
         let r = (spec.r_fast as usize).max(1);
+        let ep_cap = r.max(MIN_EPISODIC_SLOTS);
         let d_trunk = spec.d_trunk as usize;
         let d_byte = spec.d_byte as usize;
         Self {
@@ -72,8 +78,10 @@ impl ZbtState {
             ctx_b: vec![0.0; r * d_trunk],
             nibble_a: vec![0.0; NIBBLE_ROWS * r],
             nibble_b: vec![0.0; r * d_byte],
-            episodic_ring: vec![EpisodicSlot::default(); r],
+            episodic_ring: vec![EpisodicSlot::default(); ep_cap],
             episodic_cursor: 0,
+            suppressed: Vec::new(),
+            suppressed_cursor: 0,
             prot_d3: None,
             prot_d3_rank: 0,
             prot_d2: None,
@@ -85,8 +93,21 @@ impl ZbtState {
         (self.ctx_a.len() + self.ctx_b.len() + self.nibble_a.len() + self.nibble_b.len())
             * core::mem::size_of::<f32>()
             + self.episodic_ring.len() * core::mem::size_of::<EpisodicSlot>()
+            + self.suppressed.len() * core::mem::size_of::<(Vec<u8>, String)>()
             + core::mem::size_of::<usize>()
             + core::mem::size_of::<u64>()
+    }
+
+    pub fn clear_all(&mut self) {
+        self.ctx_a.fill(0.0);
+        self.ctx_b.fill(0.0);
+        self.nibble_a.fill(0.0);
+        self.nibble_b.fill(0.0);
+        self.episodic_ring.fill(EpisodicSlot::default());
+        self.episodic_cursor = 0;
+        self.suppressed.clear();
+        self.suppressed_cursor = 0;
+        self.commit_count = 0;
     }
 
     pub fn from_hcpt(bundle: &HcptBundle) -> Result<Self, String> {
@@ -212,12 +233,68 @@ impl ZbtState {
         }
     }
 
+    pub fn is_suppressed(&self, raw_keys: &[u8], surface: &str) -> bool {
+        self.suppressed.iter().any(|(k, v)| {
+            let key_match = k.is_empty() || k.as_slice() == raw_keys;
+            let val_match = v.is_empty() || v == surface;
+            key_match && val_match
+        })
+    }
+
+    fn push_suppressed(&mut self, raw_keys: &[u8], surface: &str) {
+        if raw_keys.is_empty() && surface.is_empty() {
+            return;
+        }
+        if self
+            .suppressed
+            .iter()
+            .any(|(k, v)| k.as_slice() == raw_keys && v == surface)
+        {
+            return;
+        }
+        let entry = (raw_keys.to_vec(), surface.to_string());
+        if self.suppressed.len() < MAX_SUPPRESSED {
+            self.suppressed.push(entry);
+        } else {
+            let idx = self.suppressed_cursor % MAX_SUPPRESSED;
+            self.suppressed[idx] = entry;
+            self.suppressed_cursor = (idx + 1) % MAX_SUPPRESSED;
+        }
+    }
+
+    pub fn forget_entry(&mut self, raw_keys: &[u8], surface: &str) -> bool {
+        if raw_keys.is_empty() && surface.is_empty() {
+            return false;
+        }
+        let mut removed = false;
+        for slot in &mut self.episodic_ring {
+            if slot.hits == 0 {
+                continue;
+            }
+            let slot_key = &slot.key[..slot.key_len as usize];
+            let Ok(slot_val) = core::str::from_utf8(&slot.val[..slot.val_len as usize]) else {
+                continue;
+            };
+            let key_matches = raw_keys.is_empty() || slot_key == raw_keys;
+            let val_matches = surface.is_empty() || slot_val == surface;
+            if key_matches && val_matches {
+                *slot = EpisodicSlot::default();
+                removed = true;
+            }
+        }
+        self.push_suppressed(raw_keys, surface);
+        removed
+    }
+
     pub fn record_episodic(&mut self, raw_keys: &[u8], chosen_utf8: &str) {
         let chosen_bytes = chosen_utf8.as_bytes();
-        if raw_keys.is_empty()
+        let cap = self.episodic_ring.len();
+        if cap == 0
+            || raw_keys.is_empty()
             || chosen_bytes.is_empty()
             || raw_keys.len() > EPISODIC_KEY_CAP
             || chosen_bytes.len() > EPISODIC_VAL_CAP
+            || self.is_suppressed(raw_keys, chosen_utf8)
         {
             return;
         }
@@ -233,7 +310,7 @@ impl ZbtState {
             }
         }
 
-        let idx = self.episodic_cursor % self.r_fast;
+        let idx = self.episodic_cursor % cap;
         let mut entry = EpisodicSlot {
             key_len: raw_keys.len() as u8,
             val_len: chosen_bytes.len() as u8,
@@ -244,20 +321,25 @@ impl ZbtState {
         entry.key[..raw_keys.len()].copy_from_slice(raw_keys);
         entry.val[..chosen_bytes.len()].copy_from_slice(chosen_bytes);
         self.episodic_ring[idx] = entry;
-        self.episodic_cursor = (idx + 1) % self.r_fast;
+        self.episodic_cursor = (idx + 1) % cap;
     }
 
     /// Strongly records an explicit user feedback correction `(raw_keys -> chosen_utf8)`,
     /// evicting any conflicting prior episodic mapping for `raw_keys` and boosting hit count.
+    /// Also lifts any prior suppression matching the exact `(raw_keys, chosen_utf8)` pair.
     pub fn teach_episodic(&mut self, raw_keys: &[u8], chosen_utf8: &str, boost_hits: u32) {
         let chosen_bytes = chosen_utf8.as_bytes();
-        if raw_keys.is_empty()
+        let cap = self.episodic_ring.len();
+        if cap == 0
+            || raw_keys.is_empty()
             || chosen_bytes.is_empty()
             || raw_keys.len() > EPISODIC_KEY_CAP
             || chosen_bytes.len() > EPISODIC_VAL_CAP
         {
             return;
         }
+        self.suppressed
+            .retain(|(k, v)| !(k.as_slice() == raw_keys && v == chosen_utf8));
         let add_hits = boost_hits.max(1);
         let mut matched = false;
         for slot in &mut self.episodic_ring {
@@ -279,7 +361,7 @@ impl ZbtState {
         if matched {
             return;
         }
-        let idx = self.episodic_cursor % self.r_fast;
+        let idx = self.episodic_cursor % cap;
         let mut entry = EpisodicSlot {
             key_len: raw_keys.len() as u8,
             val_len: chosen_bytes.len() as u8,
@@ -290,7 +372,7 @@ impl ZbtState {
         entry.key[..raw_keys.len()].copy_from_slice(raw_keys);
         entry.val[..chosen_bytes.len()].copy_from_slice(chosen_bytes);
         self.episodic_ring[idx] = entry;
-        self.episodic_cursor = (idx + 1) % self.r_fast;
+        self.episodic_cursor = (idx + 1) % cap;
     }
 
     pub fn lookup_episodic(&self, raw_keys: &[u8]) -> Vec<(String, u32)> {
@@ -303,6 +385,7 @@ impl ZbtState {
                 && slot.key_len as usize == raw_keys.len()
                 && &slot.key[..raw_keys.len()] == raw_keys
                 && let Ok(s) = core::str::from_utf8(&slot.val[..slot.val_len as usize])
+                && !self.is_suppressed(raw_keys, s)
             {
                 matches.push((s.to_string(), slot.hits));
             }
@@ -311,12 +394,49 @@ impl ZbtState {
         matches
     }
 
+    pub fn lookup_episodic_prefix(
+        &self,
+        raw_prefix: &[u8],
+        max_results: usize,
+    ) -> Vec<(String, String)> {
+        if raw_prefix.is_empty() || raw_prefix.len() > EPISODIC_KEY_CAP || max_results == 0 {
+            return Vec::new();
+        }
+        let cap = self.episodic_ring.len();
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(u32, usize, String, String)> = Vec::new();
+        for (idx, slot) in self.episodic_ring.iter().enumerate() {
+            let klen = slot.key_len as usize;
+            if slot.hits > 0
+                && klen >= raw_prefix.len()
+                && &slot.key[..raw_prefix.len()] == raw_prefix
+                && let Ok(k_str) = core::str::from_utf8(&slot.key[..klen])
+                && let Ok(v_str) = core::str::from_utf8(&slot.val[..slot.val_len as usize])
+                && !self.is_suppressed(&slot.key[..klen], v_str)
+            {
+                let age = (self.episodic_cursor + cap - 1 - idx) % cap;
+                if !ranked.iter().any(|(_, _, k, v)| k == k_str && v == v_str) {
+                    ranked.push((slot.hits, age, k_str.to_string(), v_str.to_string()));
+                }
+            }
+        }
+        ranked.sort_by_key(|(hits, age, _, _)| (std::cmp::Reverse(*hits), *age));
+        ranked
+            .into_iter()
+            .take(max_results)
+            .map(|(_, _, k, v)| (k, v))
+            .collect()
+    }
+
     pub fn episodic_hits(&self, raw_keys: &[u8], target_utf8: &str) -> u32 {
         let target_bytes = target_utf8.as_bytes();
         if raw_keys.is_empty()
             || target_bytes.is_empty()
             || raw_keys.len() > EPISODIC_KEY_CAP
             || target_bytes.len() > EPISODIC_VAL_CAP
+            || self.is_suppressed(raw_keys, target_utf8)
         {
             return 0;
         }
@@ -430,7 +550,8 @@ impl ZbtState {
     }
 
     pub fn export_delta(&self) -> ZbtSessionDelta {
-        let mut ep_floats = vec![0.0f32; self.r_fast * EPISODIC_ROW_FLOATS];
+        let ep_cap = self.episodic_ring.len();
+        let mut ep_floats = vec![0.0f32; ep_cap * EPISODIC_ROW_FLOATS];
         for (idx, slot) in self.episodic_ring.iter().enumerate() {
             let base = idx * EPISODIC_ROW_FLOATS;
             ep_floats[base] = slot.key_len as f32;
@@ -459,7 +580,7 @@ impl ZbtState {
             ),
             TensorRecord::from_f32(
                 "zbt.episodic_ring",
-                vec![self.r_fast, EPISODIC_ROW_FLOATS],
+                vec![ep_cap, EPISODIC_ROW_FLOATS],
                 &ep_floats,
             ),
         ];
@@ -504,8 +625,24 @@ impl ZbtState {
         self.ctx_b = get("zbt.ctx_b", self.r_fast * self.d_trunk)?;
         self.nibble_a = get("zbt.nibble_a", NIBBLE_ROWS * self.r_fast)?;
         self.nibble_b = get("zbt.nibble_b", self.r_fast * self.d_byte)?;
-        if let Ok(ep_floats) = get("zbt.episodic_ring", self.r_fast * EPISODIC_ROW_FLOATS) {
-            for (idx, slot) in self.episodic_ring.iter_mut().enumerate() {
+        if let Some(rec) = delta
+            .adapters
+            .iter()
+            .find(|t| t.name == "zbt.episodic_ring")
+            && let Ok(ep_floats) = rec.decode_to_f32()
+            && ep_floats.len().is_multiple_of(EPISODIC_ROW_FLOATS)
+        {
+            let target_cap = self
+                .episodic_ring
+                .len()
+                .max(self.r_fast.max(MIN_EPISODIC_SLOTS));
+            let saved_rows = ep_floats.len() / EPISODIC_ROW_FLOATS;
+            self.episodic_ring.clear();
+            self.episodic_ring
+                .resize(target_cap, EpisodicSlot::default());
+            let copy_rows = saved_rows.min(target_cap);
+            for idx in 0..copy_rows {
+                let slot = &mut self.episodic_ring[idx];
                 let base = idx * EPISODIC_ROW_FLOATS;
                 slot.key_len = (ep_floats[base] as u8).min(EPISODIC_KEY_CAP as u8);
                 slot.val_len = (ep_floats[base + 1] as u8).min(EPISODIC_VAL_CAP as u8);
@@ -517,7 +654,7 @@ impl ZbtState {
                     slot.val[v] = ep_floats[base + 3 + EPISODIC_KEY_CAP + v] as u8;
                 }
             }
-            self.episodic_cursor = (delta.commit_count as usize) % self.r_fast;
+            self.episodic_cursor = (delta.commit_count as usize) % target_cap;
         }
         self.commit_count = delta.commit_count;
         Ok(())

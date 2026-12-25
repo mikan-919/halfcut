@@ -2,8 +2,17 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
 
 pub const HCPT_MAGIC: [u8; 8] = *b"HCPT03A1";
 pub const HCPT_VERSION: u32 = 1;
@@ -623,13 +632,98 @@ impl ZbtSessionDelta {
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), FormatError> {
         let encoded = self.encode()?;
-        fs::write(path, encoded)?;
+        let bak_path = sibling_path(path, ".bak");
+        if path.exists() {
+            let existing_valid = fs::read(path)
+                .ok()
+                .and_then(|bytes| Self::decode(&bytes).ok())
+                .is_some();
+            if existing_valid || !bak_path.exists() {
+                fs::copy(path, &bak_path)?;
+            }
+        }
+
+        let pid = std::process::id();
+        let (tmp_path, mut tmp_file) = loop {
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = sibling_path(path, &format!(".tmp-{pid}-{seq}"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(FormatError::Io(e)),
+            }
+        };
+
+        if let Err(e) = tmp_file.write_all(&encoded).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(FormatError::Io(e));
+        }
+        drop(tmp_file);
+
+        if let Err(rename_err) = fs::rename(&tmp_path, path) {
+            if cfg!(windows) && path.exists() {
+                let prev_path = sibling_path(path, ".prev");
+                let _ = fs::remove_file(&prev_path);
+                if let Err(e) = fs::rename(path, &prev_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(FormatError::Io(e));
+                }
+                match fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&prev_path);
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&prev_path, path);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(FormatError::Io(e));
+                    }
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(FormatError::Io(rename_err));
+            }
+        }
+
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+
         Ok(())
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, FormatError> {
         let bytes = fs::read(path)?;
         Self::decode(&bytes)
+    }
+
+    pub fn load_from_file_or_backup(path: &Path) -> Result<Option<Self>, FormatError> {
+        let bak_path = sibling_path(path, ".bak");
+        let main_exists = match Self::load_from_file(path) {
+            Ok(delta) => return Ok(Some(delta)),
+            Err(FormatError::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(FormatError::Io(e)) => return Err(FormatError::Io(e)),
+            Err(_) => true,
+        };
+
+        if let Ok(backup) = Self::load_from_file(&bak_path) {
+            return Ok(Some(backup));
+        }
+
+        if main_exists {
+            let corrupt_path = sibling_path(path, ".corrupt");
+            let _ = fs::remove_file(&corrupt_path);
+            let _ = fs::rename(path, &corrupt_path);
+        }
+
+        Ok(None)
     }
 }
 
@@ -1034,5 +1128,102 @@ mod tests {
         let loaded = HcptBundle::load_from_file(&path).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(loaded.step, 99);
+    }
+
+    #[test]
+    fn zbt_atomic_save_creates_backup_and_leaves_no_tmp() {
+        let d1 = ZbtSessionDelta {
+            preset: "micro-gradcheck".to_string(),
+            r_fast: 16,
+            commit_count: 1,
+            adapters: vec![TensorRecord::from_f32("a", vec![2], &[1.0, 2.0])],
+        };
+        let d2 = ZbtSessionDelta {
+            preset: "micro-gradcheck".to_string(),
+            r_fast: 16,
+            commit_count: 2,
+            adapters: vec![TensorRecord::from_f32("a", vec![2], &[3.0, 4.0])],
+        };
+        let dir = temp_path("zbt_atomic_dir");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_zbt.hczbt");
+        let bak_path = sibling_path(&path, ".bak");
+
+        d1.save_to_file(&path).unwrap();
+        assert!(!bak_path.exists());
+        d2.save_to_file(&path).unwrap();
+        assert!(bak_path.exists());
+
+        let loaded_main = ZbtSessionDelta::load_from_file(&path).unwrap();
+        let loaded_bak = ZbtSessionDelta::load_from_file(&bak_path).unwrap();
+        assert_eq!(loaded_main.commit_count, 2);
+        assert_eq!(loaded_bak.commit_count, 1);
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|n| n.contains(".tmp-")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zbt_load_or_backup_recovers_and_quarantines_corrupt() {
+        let d1 = ZbtSessionDelta {
+            preset: "micro-gradcheck".to_string(),
+            r_fast: 16,
+            commit_count: 10,
+            adapters: vec![TensorRecord::from_f32("a", vec![2], &[1.0, 2.0])],
+        };
+        let d2 = ZbtSessionDelta {
+            preset: "micro-gradcheck".to_string(),
+            r_fast: 16,
+            commit_count: 20,
+            adapters: vec![TensorRecord::from_f32("a", vec![2], &[3.0, 4.0])],
+        };
+        let dir = temp_path("zbt_recover_dir");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_zbt.hczbt");
+        let bak_path = sibling_path(&path, ".bak");
+        let corrupt_path = sibling_path(&path, ".corrupt");
+
+        // Missing file -> Ok(None)
+        assert!(ZbtSessionDelta::load_from_file_or_backup(&path)
+            .unwrap()
+            .is_none());
+
+        // Valid save twice -> main=20, bak=10
+        d1.save_to_file(&path).unwrap();
+        d2.save_to_file(&path).unwrap();
+
+        // Corrupt main -> recovers from .bak (commit_count=10)
+        fs::write(&path, b"corrupted-main").unwrap();
+        let recovered = ZbtSessionDelta::load_from_file_or_backup(&path)
+            .unwrap()
+            .expect("should recover from backup");
+        assert_eq!(recovered.commit_count, 10);
+
+        // Next save must NOT overwrite good .bak with corrupt main
+        let d3 = ZbtSessionDelta {
+            preset: "micro-gradcheck".to_string(),
+            r_fast: 16,
+            commit_count: 30,
+            adapters: vec![TensorRecord::from_f32("a", vec![2], &[5.0, 6.0])],
+        };
+        d3.save_to_file(&path).unwrap();
+        assert_eq!(ZbtSessionDelta::load_from_file(&bak_path).unwrap().commit_count, 10);
+        assert_eq!(ZbtSessionDelta::load_from_file(&path).unwrap().commit_count, 30);
+
+        // Corrupt both main and .bak -> renames main to .corrupt and returns Ok(None)
+        fs::write(&path, b"corrupted-main-2").unwrap();
+        fs::write(&bak_path, b"corrupted-bak").unwrap();
+        assert!(ZbtSessionDelta::load_from_file_or_backup(&path)
+            .unwrap()
+            .is_none());
+        assert!(!path.exists());
+        assert!(corrupt_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

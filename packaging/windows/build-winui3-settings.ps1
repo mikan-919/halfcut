@@ -119,7 +119,7 @@ cl.exe /nologo /std:c++20 /EHsc /utf-8 /O2 /W3 /bigobj ^
   /Fe:"$BuiltExe" ^
   /Fo:"$BuildTmp\main.obj" ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$BuildTmp\app.manifest" ^
-  "$BuildTmp\resource.res" "$BootstrapLib" WindowsApp.lib ws2_32.lib winhttp.lib user32.lib gdi32.lib shell32.lib
+  "$BuildTmp\resource.res" "$BootstrapLib" WindowsApp.lib ws2_32.lib winhttp.lib user32.lib gdi32.lib shell32.lib comdlg32.lib advapi32.lib
 "@
 $BatPath = Join-Path $BuildTmp "compile_winui3.bat"
 Set-Content -Encoding ASCII -Path $BatPath -Value $BatContent

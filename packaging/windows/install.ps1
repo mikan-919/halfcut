@@ -80,6 +80,64 @@ function Test-CanZeroUacUpdate([string]$Root) {
     }
 }
 
+function Test-X86LoaderRegistered([string]$Root) {
+    if ([string]::IsNullOrWhiteSpace($Root) -or -not (Test-Path -LiteralPath $Root)) {
+        return $false
+    }
+    $ExpectedX86Loader = [IO.Path]::GetFullPath((Join-Path $Root "tsf\x86\halfcut_tsf_loader.dll"))
+    if (-not (Test-Path -LiteralPath $ExpectedX86Loader)) {
+        return $false
+    }
+    $InprocKeyX86 = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Classes\CLSID\{7A4C5E10-9B31-4F2D-A862-1148616C6601}\InprocServer32"
+    if (-not (Test-Path -LiteralPath $InprocKeyX86)) {
+        return $false
+    }
+    try {
+        $RegLoader = (Get-Item -LiteralPath $InprocKeyX86).GetValue("")
+        if ([string]::IsNullOrWhiteSpace($RegLoader)) {
+            return $false
+        }
+        return ([IO.Path]::GetFullPath([string]$RegLoader) -ieq $ExpectedX86Loader)
+    } catch {
+        return $false
+    }
+}
+
+function Stop-HalfcutDaemonAndUi([string]$ExistingCli, [string]$FallbackCli = "") {
+    # Try daemon-stop on both the default endpoint (Named Pipe on v0.1.20+, TCP on legacy v0.1.19)
+    # and the legacy TCP endpoint (127.0.0.1:41919) so upgrading from either transport flushes ZBT cleanly.
+    $CliCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($ExistingCli) -and (Test-Path -LiteralPath $ExistingCli)) {
+        $CliCandidates += $ExistingCli
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FallbackCli) -and (Test-Path -LiteralPath $FallbackCli) -and ($FallbackCli -ine $ExistingCli)) {
+        $CliCandidates += $FallbackCli
+    }
+    foreach ($Cli in $CliCandidates) {
+        if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue)) { break }
+        try { & $Cli daemon-stop 2>$null | Out-Null } catch {}
+        if (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) {
+            try { & $Cli daemon-stop --daemon "127.0.0.1:41919" 2>$null | Out-Null } catch {}
+        }
+        if (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) {
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    for ($WaitIdx = 0; $WaitIdx -lt 10; $WaitIdx++) {
+        if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($WaitIdx = 0; $WaitIdx -lt 10; $WaitIdx++) {
+        if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) -and
+            -not (Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue) -and
+            -not (Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
 function Copy-HalfcutFileLockSafe([string]$Src, [string]$Dst) {
     $Parent = Split-Path -Parent $Dst
     $Leaf = Split-Path -Leaf $Dst
@@ -361,9 +419,18 @@ function Start-HalfcutUserSession([string]$Root, [bool]$ConfigureAutoStart, [boo
             Join-Path $Root "tsf\$ActiveSlot\halfcut_win_tsf.dll"
         }
         Sync-HalfcutWinUserLanguageList
+        $Sys32Regsvr32 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
+        if (-not (Test-Path -LiteralPath $Sys32Regsvr32)) { $Sys32Regsvr32 = "regsvr32.exe" }
+        $Wow64Regsvr32 = Join-Path $env:SystemRoot "SysWOW64\regsvr32.exe"
         if (Test-Path $RegTargetDll) {
             try {
-                Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/n", "/i:refresh", "`"$RegTargetDll`"") -Wait | Out-Null
+                Start-Process -FilePath $Sys32Regsvr32 -ArgumentList @("/s", "/n", "/i:refresh", "`"$RegTargetDll`"") -Wait | Out-Null
+            } catch {}
+        }
+        $X86LoaderDll = Join-Path $Root "tsf\x86\halfcut_tsf_loader.dll"
+        if ((Test-Path -LiteralPath $X86LoaderDll) -and (Test-Path -LiteralPath $Wow64Regsvr32)) {
+            try {
+                Start-Process -FilePath $Wow64Regsvr32 -ArgumentList @("/s", "/n", "/i:refresh", "`"$X86LoaderDll`"") -Wait | Out-Null
             } catch {}
         }
         if (-not $Silent) {
@@ -443,6 +510,19 @@ if (-not $IsAdminNow -and -not $ZeroUacFastPath) {
                         Copy-Item -Force $BSrc (Join-Path $TempBin $B)
                     }
                 }
+                $PreBinX86 = Join-Path $PreBin "x86"
+                if (Test-Path -LiteralPath $PreBinX86) {
+                    $TempBinX86 = Join-Path $TempBin "x86"
+                    foreach ($Bx in @("halfcut_tsf_loader.dll", "halfcut_win_tsf.dll")) {
+                        $BxSrc = Join-Path $PreBinX86 $Bx
+                        if (Test-Path -LiteralPath $BxSrc) {
+                            if (-not (Test-Path -LiteralPath $TempBinX86)) {
+                                New-Item -ItemType Directory -Force -Path $TempBinX86 | Out-Null
+                            }
+                            Copy-Item -Force $BxSrc (Join-Path $TempBinX86 $Bx)
+                        }
+                    }
+                }
                 $PreModels = Resolve-ModelDir $ResolvedSourceDir
                 if ($PreModels) {
                     foreach ($M in Get-ChildItem -Path $PreModels -File -ErrorAction SilentlyContinue | Where-Object {
@@ -505,18 +585,29 @@ if (-not $IsAdminNow -and -not $ZeroUacFastPath) {
 }
 
 if ($ZeroUacFastPath) {
-    Write-Host "[Halfcut] Zero-UAC fast-path update active (permanent TSF loader registered & $InstallRoot writable)."
+    $ZeroUacX86Ready = Test-X86LoaderRegistered -Root $InstallRoot
+    if ($ZeroUacX86Ready) {
+        Write-Host "[Halfcut] Zero-UAC fast-path update active (x64 + x86 WOW64 TSF loaders registered & $InstallRoot writable)."
+    } else {
+        Write-Host "[Halfcut] Zero-UAC fast-path update active (permanent TSF loader registered & $InstallRoot writable)."
+    }
 }
 
 $BinSrc = Resolve-BinaryDir $ResolvedSourceDir
 $ModelSrc = Resolve-ModelDir $ResolvedSourceDir
 
-$Version = "0.1.19"
+$Version = "0.1.20"
+$PrimaryArchSubdir = "x64"
 $ManifestFile = Join-Path $ResolvedSourceDir "manifest.json"
 if (Test-Path $ManifestFile) {
     try {
         $M = Get-Content -Raw $ManifestFile | ConvertFrom-Json
         if ($M.version) { $Version = [string]$M.version }
+        if ($M.PSObject.Properties["arch"] -and ([string]$M.arch -ieq "arm64")) {
+            $PrimaryArchSubdir = "arm64"
+        } elseif ($M.PSObject.Properties["target"] -and ([string]$M.target -like "aarch64-*")) {
+            $PrimaryArchSubdir = "arm64"
+        }
     } catch {}
 }
 
@@ -529,22 +620,20 @@ $DestModels = Join-Path $InstallRoot "models"
 $DestTsfRoot = Join-Path $InstallRoot "tsf"
 $DestSlotDir = Join-Path $DestTsfRoot $SlotId
 $DestDll = Join-Path $DestSlotDir "halfcut_win_tsf.dll"
+$DestSlotPrimaryArchDir = Join-Path $DestSlotDir $PrimaryArchSubdir
+$DestDllPrimaryArch = Join-Path $DestSlotPrimaryArchDir "halfcut_win_tsf.dll"
+
+$X86DllSrc = Join-Path $BinSrc "x86\halfcut_win_tsf.dll"
+$X86LoaderSrc = Join-Path $BinSrc "x86\halfcut_tsf_loader.dll"
+$HasX86Bin = (Test-Path -LiteralPath $X86DllSrc) -and (Test-Path -LiteralPath $X86LoaderSrc)
+$DestSlotX86Dir = Join-Path $DestSlotDir "x86"
+$DestDllX86 = Join-Path $DestSlotX86Dir "halfcut_win_tsf.dll"
+$DestTsfX86Dir = Join-Path $DestTsfRoot "x86"
+$DestLoaderX86Dll = Join-Path $DestTsfX86Dir "halfcut_tsf_loader.dll"
 
 # 1. Gracefully stop any running halfcutd.exe (flushing user ZBT delta) before replacing executables.
 $ExistingCli = Join-Path $DestBin "halfcut.exe"
-if (Test-Path $ExistingCli) {
-    try { & $ExistingCli daemon-stop | Out-Null } catch {}
-}
-Start-Sleep -Milliseconds 150
-Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-for ($WaitIdx = 0; $WaitIdx -lt 10; $WaitIdx++) {
-    if (-not (Get-Process -Name "halfcutd" -ErrorAction SilentlyContinue) -and
-        -not (Get-Process -Name "halfcut_settings" -ErrorAction SilentlyContinue) -and
-        -not (Get-Process -Name "halfcut_ui_host" -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 50
-}
+Stop-HalfcutDaemonAndUi -ExistingCli $ExistingCli -FallbackCli (Join-Path $BinSrc "halfcut.exe")
 
 # Normalize legacy uppercase install/data directories (`Halfcut` -> `halfcut`) on NTFS when unlocked.
 Repair-HalfcutDirectoryCase -TargetPath $InstallRoot
@@ -556,6 +645,7 @@ if ($env:LOCALAPPDATA) {
 New-Item -ItemType Directory -Force -Path $DestBin | Out-Null
 New-Item -ItemType Directory -Force -Path $DestModels | Out-Null
 New-Item -ItemType Directory -Force -Path $DestSlotDir | Out-Null
+New-Item -ItemType Directory -Force -Path $DestSlotPrimaryArchDir | Out-Null
 
 Copy-HalfcutFileLockSafe -Src (Join-Path $BinSrc "halfcutd.exe") -Dst (Join-Path $DestBin "halfcutd.exe")
 Copy-HalfcutFileLockSafe -Src (Join-Path $BinSrc "halfcut.exe") -Dst (Join-Path $DestBin "halfcut.exe")
@@ -565,6 +655,8 @@ foreach ($WinUiAsset in @("halfcut_settings.exe", "halfcut_ui_host.exe", "Micros
         Copy-HalfcutFileLockSafe -Src $AssetSrc -Dst (Join-Path $DestBin $WinUiAsset)
     }
 }
+# Copy 64-bit TSF DLL into both tsf\<slot>\<arch>\ and flat tsf\<slot>\ so already-loaded v0.1.19 loaders can hot-swap.
+Copy-HalfcutFileLockSafe -Src $DllSrc -Dst $DestDllPrimaryArch
 Copy-HalfcutFileLockSafe -Src $DllSrc -Dst $DestDll
 
 $LoaderSrc = Join-Path $BinSrc "halfcut_tsf_loader.dll"
@@ -573,6 +665,14 @@ $RegTargetDll = $DestDll
 if (Test-Path $LoaderSrc) {
     Copy-HalfcutFileLockSafe -Src $LoaderSrc -Dst $DestLoaderDll
     $RegTargetDll = $DestLoaderDll
+}
+
+if ($HasX86Bin) {
+    New-Item -ItemType Directory -Force -Path $DestSlotX86Dir | Out-Null
+    New-Item -ItemType Directory -Force -Path $DestTsfX86Dir | Out-Null
+    Copy-HalfcutFileLockSafe -Src $X86DllSrc -Dst $DestDllX86
+    Copy-HalfcutFileLockSafe -Src $X86LoaderSrc -Dst $DestLoaderX86Dll
+    Write-Host "[Halfcut] Deployed 32-bit WOW64 TSF slot: $DestDllX86"
 }
 
 $ScriptRootPath = (Resolve-Path $PSScriptRoot).ProviderPath
@@ -622,6 +722,8 @@ $EffectiveUserSid = if ($GrantUserSid -match '^S-1-5-21-') {
 }
 
 if ($IsAdminNow) {
+    # Grant AppContainer SIDs Read+Execute ONLY (*S-1-15-2-1, *S-1-15-2-2) and grant Modify ONLY to the
+    # installing user SID (never broad groups such as Users or Everyone).
     $IcaclsArgs = @(
         $InstallRoot,
         "/grant", "*S-1-15-2-1:(OI)(CI)(RX)",
@@ -632,11 +734,27 @@ if ($IsAdminNow) {
     }
     $IcaclsArgs += @("/T", "/Q")
     & icacls.exe @IcaclsArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "[Halfcut] icacls exited with code $LASTEXITCODE while updating ACLs under $InstallRoot."
+    }
 
-    # Register permanent Halfcut TSF proxy loader (`halfcut_tsf_loader.dll`) in HKLM.
-    $RegProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$RegTargetDll`"") -Wait -PassThru
+    $Sys32Regsvr32 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
+    if (-not (Test-Path -LiteralPath $Sys32Regsvr32)) { $Sys32Regsvr32 = "regsvr32.exe" }
+    $Wow64Regsvr32 = Join-Path $env:SystemRoot "SysWOW64\regsvr32.exe"
+
+    # Register permanent Halfcut TSF proxy loader (`halfcut_tsf_loader.dll`) in HKLM (64-bit).
+    $RegProc = Start-Process -FilePath $Sys32Regsvr32 -ArgumentList @("/s", "`"$RegTargetDll`"") -Wait -PassThru
     if ($RegProc.ExitCode -ne 0) {
         throw "regsvr32.exe failed with exit code $($RegProc.ExitCode) for $RegTargetDll"
+    }
+
+    # Register 32-bit WOW64 TSF proxy loader (`tsf\x86\halfcut_tsf_loader.dll`) in HKLM\SOFTWARE\WOW6432Node\Classes\CLSID.
+    if ((Test-Path -LiteralPath $DestLoaderX86Dll) -and (Test-Path -LiteralPath $Wow64Regsvr32)) {
+        $RegX86Proc = Start-Process -FilePath $Wow64Regsvr32 -ArgumentList @("/s", "`"$DestLoaderX86Dll`"") -Wait -PassThru
+        if ($RegX86Proc.ExitCode -ne 0) {
+            throw "SysWOW64\regsvr32.exe failed with exit code $($RegX86Proc.ExitCode) for $DestLoaderX86Dll"
+        }
+        Write-Host "[Halfcut] Registered 32-bit WOW64 TSF loader: $DestLoaderX86Dll"
     }
 }
 
@@ -647,11 +765,16 @@ Register-HalfcutDesktopEntries -Root $InstallRoot -AppVersion $Version -UserSid 
 foreach ($OldLoader in Get-ChildItem -Path $DestTsfRoot -Filter "*.old-*" -File -ErrorAction SilentlyContinue) {
     Remove-Item -Force $OldLoader.FullName -ErrorAction SilentlyContinue
 }
+if (Test-Path -LiteralPath $DestTsfX86Dir) {
+    foreach ($OldX86Loader in Get-ChildItem -Path $DestTsfX86Dir -Filter "*.old-*" -File -ErrorAction SilentlyContinue) {
+        Remove-Item -Force $OldX86Loader.FullName -ErrorAction SilentlyContinue
+    }
+}
 foreach ($OldBin in Get-ChildItem -Path $DestBin -Filter "*.old-*" -File -ErrorAction SilentlyContinue) {
     Remove-Item -Force $OldBin.FullName -ErrorAction SilentlyContinue
 }
 foreach ($Dir in Get-ChildItem -Path $DestTsfRoot -Directory -ErrorAction SilentlyContinue) {
-    if ($Dir.Name -ne $SlotId) {
+    if ($Dir.Name -ne $SlotId -and $Dir.Name -ine "x86" -and $Dir.Name -ine "x64" -and $Dir.Name -ine "arm64") {
         Remove-Item -Recurse -Force $Dir.FullName -ErrorAction SilentlyContinue
     }
 }
